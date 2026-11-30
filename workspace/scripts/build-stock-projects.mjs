@@ -7,7 +7,7 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile }
 import { createRequire, isBuiltin } from 'node:module'
 import { dirname, extname, isAbsolute, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { getPluginDependenciesRoot, getStockRoot, linkStockModules, prepareStock, stockModule, supportedDshRange } from '../../scripts/stock-tools.mjs'
+import { getPluginDependenciesRoot, getStockRoot, linkStockModules, prepareStock, stockModule } from '../../scripts/stock-tools.mjs'
 import { linkProjectDependencies, projectDependencyInputs } from '../../scripts/project-dependencies.mjs'
 
 const workspace = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -15,6 +15,7 @@ const repository = dirname(workspace)
 // Package prompts are canonical; reject an unsynchronized runtime projection.
 execFileSync(process.execPath, [resolve(repository, 'scripts/sync-agent-prompts.mjs'), '--check'], { stdio: 'inherit' })
 const original = JSON.parse(await readFile(resolve(workspace, 'packages/projects/package.json'), 'utf8'))
+const supportedDshRange = original.engines.dsh
 // The manifest owns the installable package identity. Keep Cordis, Typert and
 // the browser factory aligned for both local archives and public npm packages.
 const packageName = original.name
@@ -108,7 +109,7 @@ await cp(resolve(repository, 'LICENSE'), resolve(project, 'LICENSE'))
 await cp(resolve(repository, 'THIRD_PARTY_NOTICES.md'), resolve(project, 'THIRD_PARTY_NOTICES.md'))
 const originalNotice = await readFile(resolve(workspace, 'packages/projects/NOTICE.md'), 'utf8')
 await writeFile(resolve(project, 'NOTICE.md'), originalNotice
-  + `\nPublic build ${version} uses DeepSeek Harness ${stockInputs.version} (${stockCommit}). This package targets only ${supportedDshRange}. Original upstream grants and source records remain under lib/notices.\n`)
+  + `\nPublic build ${version} uses DeepSeek Harness ${stockInputs.version} (${stockCommit}). The declared DSH host range is ${supportedDshRange}. Original upstream grants and source records remain under lib/notices.\n`)
 const hostConfig = {
   compilerOptions: {
     target: 'ES2024', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true,

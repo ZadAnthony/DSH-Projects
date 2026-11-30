@@ -9,8 +9,6 @@ export const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..'
 export const workspaceRoot = resolve(projectRoot, 'workspace')
 export const requiredStockCommit = '38a6a5c965aa99ab525161efb7cc5cf1fe62fced'
 export const supportedStockSources = Object.freeze({ '0.2.2-rc.3': requiredStockCommit })
-// This public source build targets only the selected rc.3 release.
-export const supportedDshRange = '0.2.2-rc.3'
 
 export function getStockRoot() {
   return resolve(process.env.DSH_PROJECTS_STOCK_ROOT

@@ -4,7 +4,7 @@ import { cp, mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getPluginDependenciesRoot, getStockRoot, linkStockModules, prepareStock,
-  projectRoot, stockIdentity, supportedDshRange, stockModule,
+  projectRoot, stockIdentity, stockModule,
   workspaceRoot as workspace } from './stock-tools.mjs'
 
 const stock = getStockRoot()
@@ -16,7 +16,8 @@ export async function runWorkspace(command, args = process.argv.slice(2)) {
   const manifest = JSON.parse(readFileSync(resolve(workspace, 'packages/projects/package.json'), 'utf8'))
   if (command === 'info') {
     console.log(JSON.stringify({ version: manifest.version, workspace, node: process.execPath,
-      source: resolve(workspace, 'packages/projects/src/stock'), selectedSdk: stockIdentity(stock), supportedDshRange,
+      source: resolve(workspace, 'packages/projects/src/stock'), selectedSdk: stockIdentity(stock),
+      supportedDshRange: manifest.engines.dsh,
       pluginDependencies: getPluginDependenciesRoot(), buildRoot, delivery: resolve(projectRoot, 'README.md') }, null, 2))
     return
   }
