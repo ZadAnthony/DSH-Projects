@@ -1,10 +1,10 @@
 {
   "name": "dsh-projects-zad",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": false,
   "type": "module",
   "engines": {
-    "dsh": "0.2.2-rc.3"
+    "dsh": ">=0.2.2-rc.3"
   },
   "main": "./lib/index.js",
   "types": "./lib/types/stock/index.d.ts",
