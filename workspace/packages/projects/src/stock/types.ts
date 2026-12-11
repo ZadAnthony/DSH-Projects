@@ -6,3 +6,13 @@ export type { ProjectInstructions, SessionInstructions, SettingsWriteResult } fr
 export type * from './ui-host/types.ts'
 export type * from '../public-types.ts'
 export type { ProjectConfigurationStatus } from './facade.ts'
+export type {
+  ProjectObservabilitySink,
+  ProjectObservabilityEvent,
+  ProjectModelCallEvent,
+  ProjectRequestDispatchEvent,
+  ProjectToolInvocationEvent,
+  ProjectTurnSettledEvent,
+  ProjectMemoryBatchEvent,
+  ProjectSessionManagerEvent,
+} from './observability.ts'

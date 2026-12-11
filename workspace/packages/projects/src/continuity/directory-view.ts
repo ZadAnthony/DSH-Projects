@@ -1,7 +1,7 @@
 /** Disposable query view: directory facts choose positions; only selected records carry bodies. */
 import { TOOL_OUTCOME_UNKNOWN, type SessionEvent } from '@deepseek-ai/dsh-session'
-import type { RetainedNativeDirectory } from '../source-reader.ts'
-import type { ProjectsCoreAccess } from '../core-access.ts'
+import type { RetainedNativeDirectory } from '../sources/source-reader.ts'
+import type { ProjectsCoreAccess } from '../core/core-access.ts'
 import { projectRecordSemanticType } from '../stock/recording/records.ts'
 import type { ProjectRecordLocator } from '../stock/persistence/types.ts'
 

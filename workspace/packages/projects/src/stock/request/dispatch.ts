@@ -4,7 +4,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { PreparedRequestContext } from './harness.ts'
 import type { RequestDispatchData, RequestHistoryImport } from './types.ts'
 import { validateRequestHistoryImport } from './projection.ts'
-import { captureProjectDispatch, projectRequestFacts, priorProjectDeliveryIds, type ProjectRequestPayload, type ProjectRequestPayloadStore } from './records.ts'
+import { captureProjectDispatch, dispatchFacts, latestProjectDispatch, projectRequestFacts, priorProjectDeliveryIds, type ProjectRequestPayload, type ProjectRequestPayloadStore } from './records.ts'
+import { emitProjectObservability, hasProjectObservabilitySink } from '../observability.ts'
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
@@ -81,31 +82,121 @@ export async function prepareProjectRequest(
   return value
 }
 
+export interface ProjectDispatchObservability {
+  readonly ctx: Context
+  readonly role?: 'work' | 'memory' | 'manager'
+  readonly frontChanged?: boolean
+  readonly startsSeries?: boolean
+}
+
+function diffCurrentBlocks(
+  previous: SessionEvent<'projects/request-dispatch-v2'> | undefined,
+  currentBlocks: readonly { readonly producer: string; readonly key: string; readonly contentDigest: string }[],
+): readonly string[] {
+  if (previous === undefined) return currentBlocks.map(block => `${block.producer}:${block.key}`)
+  const prior = new Map<string, string>()
+  for (const block of dispatchFacts(previous).currentBlocks) {
+    prior.set(`${block.producer}\0${block.key}`, block.contentDigest)
+  }
+  const changed: string[] = []
+  for (const block of currentBlocks) {
+    if (prior.get(`${block.producer}\0${block.key}`) !== block.contentDigest) {
+      changed.push(`${block.producer}:${block.key}`)
+    }
+  }
+  return changed
+}
+
 /** Project calls are legal hand-built requests; no AgentLoop-private marker is used. */
-export function commitProjectDispatch(session: Session, request: GenerateOptions, position: { turn: number; step: number; attempt: number }, context?: RequestDispatchData, preset?: ProjectPresetIdentity, store?: ProjectRequestPayloadStore, capture?: (payload: ProjectRequestPayload) => void): SessionEvent<'projects/request-dispatch-v2'> {
+export function commitProjectDispatch(session: Session, request: GenerateOptions, position: { turn: number; step: number; attempt: number }, context?: RequestDispatchData, preset?: ProjectPresetIdentity, store?: ProjectRequestPayloadStore, capture?: (payload: ProjectRequestPayload) => void, observability?: ProjectDispatchObservability): SessionEvent<'projects/request-dispatch-v2'> {
   if (store === undefined) throw new Error('PROJECT_REQUEST_PAYLOAD_STORE_UNAVAILABLE')
   const { signal: _signal, sessionId: _sessionId, ...snapshot } = request
   const dispatchId = randomUUID(), prefixLength = session.seq
-  validateDispatch({ version: 1, dispatchId, ...position, prefixLength, request: snapshot, ...context === undefined ? {} : { context }, ...preset === undefined ? {} : { preset } })
+  if (!integer(position.turn, 1) || !integer(position.step, 1) || !integer(position.attempt, 1) || !integer(prefixLength, 0)) throw new Error('invalid projects/request-dispatch-v2')
+  validateRequest(snapshot)
+  if (context !== undefined) validateContext(context, snapshot, prefixLength)
+  if (preset !== undefined) validatePreset(preset)
   let captured: ProjectRequestPayload | undefined
   const payload = store.stagePayload(session.id, { codec: 'projects-request/v2', value: { request: snapshot, ...context === undefined ? {} : { context }, ...preset === undefined ? {} : { preset } }, capture: value => { captured = value as ProjectRequestPayload } })
   if (captured === undefined) throw new Error('PROJECT_REQUEST_CAPTURE_UNAVAILABLE')
   capture?.(captured)
+  const previous = observability !== undefined && hasProjectObservabilitySink(observability.ctx) ? latestProjectDispatch(session) : undefined
   const data = { version: 2 as const, representation: 'recorded' as const, dispatchId, ...position, prefixLength, payload, facts: projectRequestFacts(captured, priorProjectDeliveryIds(session)), ...preset === undefined ? {} : { preset } }
-  return captureProjectDispatch(session, dispatchId, captured, () => session.append('projects/request-dispatch-v2', data))
+  const event = captureProjectDispatch(session, dispatchId, captured, () => session.append('projects/request-dispatch-v2', data))
+  if (observability !== undefined && hasProjectObservabilitySink(observability.ctx)) {
+    const changedBlockKeys = diffCurrentBlocks(previous, data.facts.currentBlocks)
+    emitProjectObservability(observability.ctx, {
+      kind: 'request.dispatch',
+      timestampMs: Date.now(),
+      dispatchId,
+      ...(payload.owner?.projectId === undefined ? {} : { projectId: payload.owner.projectId }),
+      ...(payload.owner?.logicalSessionId === undefined ? {} : { logicalSessionId: payload.owner.logicalSessionId }),
+      carrierId: session.id,
+      ...(observability.role === undefined ? {} : { role: observability.role }),
+      purpose: 'conversation',
+      turn: position.turn,
+      step: position.step,
+      attempt: position.attempt,
+      provider: snapshot.provider,
+      model: snapshot.model,
+      ...(data.facts.systemContentDigest === undefined ? {} : { systemContentDigest: data.facts.systemContentDigest }),
+      ...(observability.frontChanged === undefined ? {} : { frontChanged: observability.frontChanged }),
+      ...(observability.startsSeries === undefined ? {} : { startsSeries: observability.startsSeries }),
+      messageCount: snapshot.messages.length,
+      toolCount: snapshot.tools?.length ?? 0,
+      currentBlockCount: data.facts.currentBlocks.length,
+      newCurrentBlockCount: changedBlockKeys.length,
+      changedBlockKeys,
+      omissionCount: data.facts.omissions.length,
+      deliveryCount: data.facts.deliveries.length,
+    })
+  }
+  return event
 }
 
-export function commitProjectAuxiliaryDispatch(session: Session, request: GenerateOptions, owner: { compactionId: string; attempt: number }, context: RequestDispatchData, preset?: ProjectPresetIdentity, store?: ProjectRequestPayloadStore, capture?: (payload: ProjectRequestPayload) => void): SessionEvent<'projects/auxiliary-dispatch-v2'> {
+export function commitProjectAuxiliaryDispatch(session: Session, request: GenerateOptions, owner: { compactionId: string; attempt: number }, context: RequestDispatchData, preset?: ProjectPresetIdentity, store?: ProjectRequestPayloadStore, capture?: (payload: ProjectRequestPayload) => void, observability?: ProjectDispatchObservability): SessionEvent<'projects/auxiliary-dispatch-v2'> {
   if (store === undefined) throw new Error('PROJECT_REQUEST_PAYLOAD_STORE_UNAVAILABLE')
   const { signal: _signal, sessionId: _sessionId, ...snapshot } = request
   const dispatchId = randomUUID(), prefixLength = session.seq
-  validateAuxiliary({ version: 1, dispatchId, purpose: 'compaction', ...owner, prefixLength, request: snapshot, context, ...preset === undefined ? {} : { preset } })
+  if (typeof owner.compactionId !== 'string' || !owner.compactionId || !integer(owner.attempt, 1) || !integer(prefixLength, 0)) throw new Error('invalid Projects auxiliary dispatch')
+  validateRequest(snapshot)
+  validateContext(context, snapshot, prefixLength)
+  if (preset !== undefined) validatePreset(preset)
   let captured: ProjectRequestPayload | undefined
   const payload = store.stagePayload(session.id, { codec: 'projects-request/v2', value: { request: snapshot, context, ...preset === undefined ? {} : { preset } }, capture: value => { captured = value as ProjectRequestPayload } })
   if (captured === undefined) throw new Error('PROJECT_REQUEST_CAPTURE_UNAVAILABLE')
   capture?.(captured)
+  const previous = observability !== undefined && hasProjectObservabilitySink(observability.ctx) ? latestProjectDispatch(session) : undefined
   const data = { version: 2 as const, representation: 'recorded' as const, dispatchId, purpose: 'compaction' as const, ...owner, prefixLength, payload, facts: projectRequestFacts(captured), ...preset === undefined ? {} : { preset } }
-  return captureProjectDispatch(session, dispatchId, captured, () => session.append('projects/auxiliary-dispatch-v2', data))
+  const event = captureProjectDispatch(session, dispatchId, captured, () => session.append('projects/auxiliary-dispatch-v2', data))
+  if (observability !== undefined && hasProjectObservabilitySink(observability.ctx)) {
+    const changedBlockKeys = diffCurrentBlocks(previous, data.facts.currentBlocks)
+    emitProjectObservability(observability.ctx, {
+      kind: 'request.dispatch',
+      timestampMs: Date.now(),
+      dispatchId,
+      ...(payload.owner?.projectId === undefined ? {} : { projectId: payload.owner.projectId }),
+      ...(payload.owner?.logicalSessionId === undefined ? {} : { logicalSessionId: payload.owner.logicalSessionId }),
+      carrierId: session.id,
+      ...(observability.role === undefined ? {} : { role: observability.role }),
+      purpose: 'compaction',
+      compactionId: owner.compactionId,
+      attempt: owner.attempt,
+      provider: snapshot.provider,
+      model: snapshot.model,
+      ...(data.facts.systemContentDigest === undefined ? {} : { systemContentDigest: data.facts.systemContentDigest }),
+      ...(observability.frontChanged === undefined ? {} : { frontChanged: observability.frontChanged }),
+      ...(observability.startsSeries === undefined ? {} : { startsSeries: observability.startsSeries }),
+      messageCount: snapshot.messages.length,
+      toolCount: snapshot.tools?.length ?? 0,
+      currentBlockCount: data.facts.currentBlocks.length,
+      newCurrentBlockCount: changedBlockKeys.length,
+      changedBlockKeys,
+      omissionCount: data.facts.omissions.length,
+      deliveryCount: data.facts.deliveries.length,
+    })
+  }
+  return event
 }
 /** Rebind only the runtime carriers of a snapshot already detached and frozen by persistence. */
 export function bindCapturedProjectRequest(snapshot: ProjectRequestSnapshot, session: Session, signal: AbortSignal): GenerateOptions {
@@ -200,14 +291,6 @@ function validatePreset(value: unknown): void {
   const data=record(value,['id','generation'])
   if(typeof data.id!=='string'||!data.id||typeof data.generation!=='string'||!data.generation)throw new Error('invalid actual Project preset identity')
 }
-const validateDispatch = (value: unknown): void => {
-    const data = record(value, ['version', 'dispatchId', 'turn', 'step', 'attempt', 'prefixLength', 'request'], ['context', 'preset'])
-    if (data.version !== 1 || typeof data.dispatchId !== 'string' || !data.dispatchId || !integer(data.turn, 1) || !integer(data.step, 1) || !integer(data.attempt, 1) || !integer(data.prefixLength, 0)) throw new Error('invalid projects/request-dispatch')
-    validateRequest(data.request)
-    if(data.context!==undefined)validateContext(data.context,data.request as ProjectRequestSnapshot,data.prefixLength as number)
-    if(data.preset!==undefined)validatePreset(data.preset)
-}
-
 const validateSettled = (value: unknown): void => {
     const data = record(value, ['turn', 'throughSeq'])
     if (!integer(data.turn, 1) || !integer(data.throughSeq, 0)) throw new Error('invalid projects/turn-settled')
@@ -222,28 +305,16 @@ const validateRaw = (value: unknown): void => {
     if (data.phase !== 'return' && Object.hasOwn(data, 'value') || data.phase !== 'throw' && Object.hasOwn(data, 'error')) throw new Error('Project raw phase fields conflict')
 }
 export function validateProjectToolRaw(value: unknown): void { validateRaw(value) }
-const validateAuxiliary = (value: unknown): void => {
-  const data=record(value,['version','dispatchId','purpose','compactionId','attempt','prefixLength','request','context'],['preset'])
-  if(data.version!==1||data.purpose!=='compaction'||typeof data.dispatchId!=='string'||typeof data.compactionId!=='string'||!integer(data.attempt,1)||!integer(data.prefixLength,0))throw new Error('invalid Projects auxiliary dispatch')
-  validateRequest(data.request)
-  validateContext(data.context,data.request as ProjectRequestSnapshot,data.prefixLength as number)
-  if(data.preset!==undefined)validatePreset(data.preset)
-}
 const validateReferencedDispatch = (value: unknown, auxiliary: boolean): void => {
   const data = record(value, ['version', 'representation', 'dispatchId', 'prefixLength', 'payload', 'facts', ...(auxiliary ? ['purpose', 'compactionId', 'attempt'] : ['turn', 'step', 'attempt'])], ['preset'])
-  if (data.version !== 2 || !['recorded', 'legacy-derived'].includes(String(data.representation)) || typeof data.dispatchId !== 'string' || !data.dispatchId || !integer(data.prefixLength, 0) || !integer(data.attempt, 1)) throw new Error('invalid referenced Project dispatch')
+  if (data.version !== 2 || data.representation !== 'recorded' || typeof data.dispatchId !== 'string' || !data.dispatchId || !integer(data.prefixLength, 0) || !integer(data.attempt, 1)) throw new Error('invalid referenced Project dispatch')
   if (auxiliary ? data.purpose !== 'compaction' || typeof data.compactionId !== 'string' || !data.compactionId : !integer(data.turn, 1) || !integer(data.step, 1)) throw new Error('invalid referenced Project dispatch owner')
   const payload = data.payload as Record<string, unknown>
-  if (!payload || !['projects-payload', 'projects-legacy-record'].includes(String(payload.kind)) || payload.version !== 1 || typeof payload.codec !== 'string') throw new Error('invalid referenced Project payload')
-  if (data.representation === 'recorded' ? payload.kind !== 'projects-payload' || payload.codec !== 'projects-request/v2' : payload.kind !== 'projects-legacy-record' || payload.codec !== 'projects-request/v1') throw new Error('invalid Project dispatch representation')
-  const payloadShape = payload.kind === 'projects-payload'
-    ? record(payload, ['kind', 'version', 'codec', 'id', 'digest', 'bytes', 'owner'], ['inheritedFrom'])
-    : record(payload, ['kind', 'version', 'codec', 'owner', 'seq', 'type', 'time', 'byteStart', 'byteEnd', 'rawLineDigest', 'eventDigest'])
+  if (!payload || payload.kind !== 'projects-payload' || payload.version !== 1 || payload.codec !== 'projects-request/v2') throw new Error('invalid referenced Project payload')
+  const payloadShape = record(payload, ['kind', 'version', 'codec', 'id', 'digest', 'bytes', 'owner'], ['inheritedFrom'])
   const payloadOwner = record(payloadShape.owner, ['projectId', 'logicalSessionId', 'carrierId', 'createdAt'])
   if (['projectId', 'logicalSessionId', 'carrierId'].some(key => typeof payloadOwner[key] !== 'string' || !payloadOwner[key]) || !integer(payloadOwner.createdAt, 0)) throw new Error('invalid Project payload owner')
-  if (payload.kind === 'projects-payload') {
-    if (typeof payload.id !== 'string' || !/^[0-9a-f-]{36}$/.test(payload.id) || !/^sha256:[0-9a-f]{64}$/.test(String(payload.digest)) || !integer(payload.bytes, 0)) throw new Error('invalid Project payload file reference')
-  } else if (!integer(payload.seq, 0) || typeof payload.type !== 'string' || !Number.isSafeInteger(payload.time) || !integer(payload.byteStart, 0) || !integer(payload.byteEnd, 0) || (payload.byteEnd as number) <= (payload.byteStart as number) || !/^sha256:[0-9a-f]{64}$/.test(String(payload.rawLineDigest)) || !/^sha256:[0-9a-f]{64}$/.test(String(payload.eventDigest))) throw new Error('invalid Project legacy reference')
+  if (typeof payload.id !== 'string' || !/^[0-9a-f-]{36}$/.test(payload.id) || !/^sha256:[0-9a-f]{64}$/.test(String(payload.digest)) || !integer(payload.bytes, 0)) throw new Error('invalid Project payload file reference')
   if (payload.inheritedFrom !== undefined) {
     const inherited = record(payload.inheritedFrom, ['carrierId', 'createdAt', 'seq', 'eventDigest', 'payloadDigest'])
     if (typeof inherited.carrierId !== 'string' || !inherited.carrierId || !integer(inherited.createdAt, 0) || !integer(inherited.seq, 0) || !/^sha256:[0-9a-f]{64}$/.test(String(inherited.eventDigest)) || !/^sha256:[0-9a-f]{64}$/.test(String(inherited.payloadDigest))) throw new Error('invalid inherited Project payload locator')
@@ -281,11 +352,9 @@ const validateDispatchV2 = (value: unknown): void => validateReferencedDispatch(
 const validateAuxiliaryV2 = (value: unknown): void => validateReferencedDispatch(value, true)
 const validateHistoryImport = (value: unknown): void => { validateRequestHistoryImport(value as RequestHistoryImport) }
 export function installProjectDriverSchemas(persistence: ProjectSchemaPersistence): void {
-  persistence.registerProjectEventSchema('projects/auxiliary-dispatch', validateAuxiliary)
   persistence.registerProjectEventSchema('projects/auxiliary-dispatch-v2', validateAuxiliaryV2)
   persistence.registerProjectEventSchema('projects/request-dispatch-v2', validateDispatchV2)
   persistence.registerProjectEventSchema('projects/history-import', validateHistoryImport)
-  persistence.registerProjectEventSchema('projects/request-dispatch', validateDispatch)
   persistence.registerProjectEventSchema('projects/turn-settled', validateSettled)
   persistence.registerProjectEventSchema('projects/tool-raw', validateRaw)
 }

@@ -2,7 +2,7 @@
 import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/surface'
-import type { RetainedNativeDirectory } from '../source-reader.ts'
+import type { RetainedNativeDirectory } from '../sources/source-reader.ts'
 import type { ProjectRecordLocator } from '../stock/persistence/types.ts'
 import { canonicalJson, jsonFrozen, validateInvocation } from './contract.ts'
 import type { CommunicationInvocationSource } from './contract.ts'

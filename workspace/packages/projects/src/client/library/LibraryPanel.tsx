@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 
-import type { NativeProjectSource } from '../../source-types.ts'
+import type { NativeProjectSource } from '../../shared/source-types.ts'
 import type {
   LibraryClientActions, LibraryEntry, LibraryFileLocation, LibraryListing, LibraryOpenResult, LibraryTarget,
-} from '../../library-contract.ts'
+} from '../../library/library-contract.ts'
 import { RefreshButton } from '../WorkflowControls.tsx'
 import type { ReadingScrollPosition, TextReadingView } from '../workflow-reading.ts'
 import { isMarkdownFile, TextReadingContent, TextReadingControls } from '../TextReading.tsx'

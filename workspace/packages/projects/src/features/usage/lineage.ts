@@ -6,7 +6,7 @@ import { foldSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
 import { sameOwnedCreationHeader } from '../../stock/control/identity.ts'
 import type {} from '../../stock/read/index.ts'
 import type { SubagentCatalogEntry } from '@deepseek-ai/dsh-subagent'
-import type { ProjectSession, SessionOwnedLifecycle } from '../../records-types.ts'
+import type { ProjectSession, SessionOwnedLifecycle } from '../../records/records-types.ts'
 import type { UsageChildIdentity, UsageGap } from './contract.ts'
 import { readNativeUsageObservation } from './native.ts'
 

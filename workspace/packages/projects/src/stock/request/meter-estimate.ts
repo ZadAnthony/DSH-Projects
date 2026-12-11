@@ -33,14 +33,28 @@ SOFTWARE.
 import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
 import type { EpochHeader } from '@deepseek-ai/dsh-session'
 
-/** Fixed text-density estimate used until exact tokenization is needed. */
+/** Fixed ASCII text-density estimate (~4 ASCII chars/token). */
 const CHARS_PER_TOKEN = 4
+
+/** Non-ASCII / CJK text-density estimate (~1.5 chars/token). */
+const NON_ASCII_CHARS_PER_TOKEN = 1.5
 
 /** Per-block structural overhead for JSON framing and type tags. */
 const BLOCK_OVERHEAD = 4
 
 /** Role-field framing overhead added to every priced message. */
 export const ROLE_OVERHEAD = 4
+
+function estimateTextTokens(text: string): number {
+  if (text.length === 0) return 0
+  let asciiChars = 0
+  let nonAsciiChars = 0
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) <= 0x7f) asciiChars++
+    else nonAsciiChars++
+  }
+  return Math.ceil(asciiChars / CHARS_PER_TOKEN + nonAsciiChars / NON_ASCII_CHARS_PER_TOKEN)
+}
 
 /**
  * Structural JSON price of one block outside the typed pricing arms: the
@@ -53,9 +67,9 @@ export const ROLE_OVERHEAD = 4
 export function estimateStructuralBlock(block: ContentBlock): number {
   if (block.type === 'image') {
     const { offloaded: _offloaded, ...reference } = block
-    return BLOCK_OVERHEAD + Math.ceil(JSON.stringify(reference).length / CHARS_PER_TOKEN)
+    return BLOCK_OVERHEAD + estimateTextTokens(JSON.stringify(reference))
   }
-  return BLOCK_OVERHEAD + Math.ceil(JSON.stringify(block).length / CHARS_PER_TOKEN)
+  return BLOCK_OVERHEAD + estimateTextTokens(JSON.stringify(block))
 }
 
 /**
@@ -69,11 +83,11 @@ export function estimateContent(blocks: readonly ContentBlock[]): number {
     switch (block.type) {
       case 'text':
       case 'reasoning':
-        tokens += Math.ceil(block.text.length / CHARS_PER_TOKEN) + BLOCK_OVERHEAD
+        tokens += estimateTextTokens(block.text) + BLOCK_OVERHEAD
         break
       case 'tool-call':
-        tokens += Math.ceil(block.name.length / CHARS_PER_TOKEN)
-          + Math.ceil(block.arguments.length / CHARS_PER_TOKEN)
+        tokens += estimateTextTokens(block.name)
+          + estimateTextTokens(block.arguments)
           + BLOCK_OVERHEAD
         break
       default:
@@ -96,11 +110,16 @@ export function estimateContent(blocks: readonly ContentBlock[]): number {
  */
 export function estimateSystemMessage(message: Message): number {
   if (message.content.length === 0) return 0
-  let characters = 0
+  let asciiChars = 0
+  let nonAsciiChars = 0
   for (const block of message.content) {
-    characters += block.type === 'text' ? block.text.length : JSON.stringify(block).length
+    const text = block.type === 'text' ? block.text : JSON.stringify(block)
+    for (let i = 0; i < text.length; i++) {
+      if (text.charCodeAt(i) <= 0x7f) asciiChars++
+      else nonAsciiChars++
+    }
   }
-  return Math.ceil(characters / CHARS_PER_TOKEN) + ROLE_OVERHEAD
+  return Math.ceil(asciiChars / CHARS_PER_TOKEN + nonAsciiChars / NON_ASCII_CHARS_PER_TOKEN) + ROLE_OVERHEAD
 }
 
 /**
@@ -122,5 +141,5 @@ export function estimateMessage(message: Message): number {
  */
 export function estimateToolsTokens(header: EpochHeader | undefined): number {
   if (header?.tools === undefined || header.tools.length === 0) return 0
-  return Math.ceil(JSON.stringify(header.tools).length / CHARS_PER_TOKEN) + BLOCK_OVERHEAD
+  return estimateTextTokens(JSON.stringify(header.tools)) + BLOCK_OVERHEAD
 }

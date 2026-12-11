@@ -1,4 +1,4 @@
-import { nativeProjectSourceKey } from '../../native-source.ts'
+import { nativeProjectSourceKey } from '../../shared/native-source.ts'
 import type { OverviewSourceRef, OverviewSourceView } from './contract.ts'
 
 /** 定位比较只使用合同字段，不依赖 JSON 属性顺序。 */

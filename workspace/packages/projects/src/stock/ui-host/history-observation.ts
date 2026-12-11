@@ -5,8 +5,6 @@ import type { SessionPageRequest, SessionProjectionValues, SessionWireEvent } fr
 import type { ProjectDirectoryObservation } from '../read/index.ts'
 import { ProjectSessionPersistence } from '../persistence/index.ts'
 import { sameOwnedCreationHeader } from '../control/identity.ts'
-import { transformProjectDispatchForRun } from '../request/records.ts'
-import { transformProjectRawForRun } from '../recording/records.ts'
 import type { ProjectRecordDirectory } from '../persistence/types.ts'
 import type { ProjectionCheckpoint } from '@deepseek-ai/dsh-session-projection'
 import { projectUiHistoryEvent, uiMetadataRecord } from './history-wire.ts'
@@ -74,7 +72,6 @@ export async function uiHistoryProjections(ctx: Context, observation: ProjectDir
     bytes = anchor === undefined ? 0 : directory.records[anchor.seq]!.byteEnd - directory.records[anchor.seq]!.byteStart
   }
   const cold = await persistence.readForRun(directory.header.id,
-    (event, original) => transformProjectRawForRun(transformProjectDispatchForRun(event, original), original),
     { through: observation.cut, ...(signal === undefined ? {} : { signal }), visit: event => {
       const row = directory.records[event.seq]!, size = row.byteEnd - row.byteStart
       if (events.length > (snapshot === undefined ? 0 : 1) && (events.length >= 128 || bytes + size > 256 * 1024)) fold()

@@ -1,6 +1,6 @@
 /** Lossless request-only source interning for partial native-history manifests. */
 import { canonicalJson } from '../communication/contract.ts'
-import { decodeNativeProjectSource } from '../native-source.ts'
+import { decodeNativeProjectSource } from '../shared/native-source.ts'
 
 type RecordValue = Record<string, unknown>
 const GUIDANCE = 'nativeSourceRef and relatedSourceRefs[] are zero-based indexes into sourceTable. Each entry is the original complete source object; copy sourceTable[ref] unchanged when a source is needed. bodySourceAt is a JSON Pointer inside that same item. delivery.same_page.source remains the complete original source: call project_history with that action and source unchanged. Refs are not source objects and do not mean the original body was delivered. All original ranges, limitations and partial status still apply.'

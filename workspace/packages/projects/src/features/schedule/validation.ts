@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { decodeNativeProjectSource } from '../../native-source.ts'
+import { decodeNativeProjectSource } from '../../shared/native-source.ts'
 
 const text = z.string().min(1)
 const timeZone = text
@@ -76,5 +76,9 @@ export const runNowInputSchema = z.object({
 }).strict()
 export const saveInputSchema = z.object({ id: text.optional(), expectedRevision: z.number().int().positive().optional(),
   sessionId: text, title: text, prompt: text, rule: ruleSchema, enabled: z.boolean(),
-}).strict()
+}).strict().superRefine((value, ctx) => {
+  if ((value.id === undefined) !== (value.expectedRevision === undefined)) {
+    ctx.addIssue({ code: 'custom', message: '编辑计划必须同时提供 id 与 expectedRevision；新建计划两者皆省。' })
+  }
+})
 export type ScheduleState = z.infer<typeof stateSchema>

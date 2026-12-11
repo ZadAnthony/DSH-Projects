@@ -1,6 +1,6 @@
 /** Main-carrier evaluation identities and results; storage remains in its existing owners. */
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
-import type { SourceRef } from '../records-types.ts'
+import type { SourceRef } from '../records/records-types.ts'
 
 /** Exact durable turn identity, independent of display turn numbering. */
 export interface SettledTurnKey {

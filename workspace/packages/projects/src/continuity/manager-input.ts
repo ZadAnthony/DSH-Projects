@@ -1,7 +1,7 @@
 /** The manager's bounded input is selected before any visible-history projection. */
 import { createHash } from 'node:crypto'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type { NativeEventSource } from '../source-reference-types.ts'
+import type { NativeEventSource } from '../shared/source-reference-types.ts'
 import { readContinuitySource, type ContinuityDirectory } from './directory-view.ts'
 import type { ProjectRecordLocator } from '../stock/persistence/types.ts'
 import type { MainContinuityHistoryOptions, MainHistoryDirectory } from './history-types.ts'
@@ -228,7 +228,97 @@ export function fitManagerInput(input: MainManagerInput, budget: number): MainMa
   return { ...input, currentInputs, replies, complete: input.complete && currentInputs.every(input => input.complete) && replies.every(reply => reply.complete) }
 }
 export function managerInputSources(input: MainManagerInput): NativeEventSource[] { return [...input.currentInputs, ...input.replies.flatMap(turn => turn.reply === undefined ? [] : [turn.reply])].flatMap(message => message.content.map(part => part.source)) }
+
+export type RenderedManagerExcerpt =
+  | { readonly sourceIndex: number; readonly text: string }
+  | { readonly sourceIndex: number; readonly block: Record<string, unknown> }
+  | { readonly sourceIndex: number; readonly encoding: 'canonical-json-fragment'; readonly text: string; readonly range: ManagerExcerpt['range']; readonly selected_range: ManagerExcerpt['selected_range'] }
+
+export interface RenderedManagerMessage {
+  readonly eventSeq: number
+  readonly time: number
+  readonly producer: Readonly<Record<string, string | number | boolean>>
+  readonly read?: { readonly action: 'read_content'; readonly source: NativeEventSource }
+  readonly content: readonly RenderedManagerExcerpt[]
+  readonly complete: boolean
+  readonly limitations?: readonly string[]
+}
+
+export interface RenderedMainManagerInput {
+  readonly requestedTurns: 3
+  readonly currentInputs: readonly RenderedManagerMessage[]
+  readonly replies: readonly { readonly key: SettledTurnKey; readonly reply?: RenderedManagerMessage; readonly status: 'available' | 'no-outward-reply'; readonly complete: boolean }[]
+  readonly directory: Omit<MainHistoryDirectory, 'limitations'> & { readonly limitations?: readonly string[] }
+  readonly carrierCount: number
+  readonly directoryComplete: boolean
+  readonly selectionComplete: boolean
+  readonly complete: boolean
+  readonly limitations: readonly string[]
+}
+
+/** Deduplicate NativeEventSource against top-level `sources` and avoid double-escaping complete blocks. */
+export function renderManagerHistory(input: MainManagerInput): RenderedMainManagerInput {
+  let nextSourceIndex = 0
+  const renderExcerpt = (excerpt: ManagerExcerpt): RenderedManagerExcerpt => {
+    const sourceIndex = nextSourceIndex++
+    if (excerpt.range.end === excerpt.selected_range.end) {
+      try {
+        const parsed: unknown = JSON.parse(excerpt.text)
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          const obj = parsed as Record<string, unknown>
+          if (obj.type === 'text' && typeof obj.text === 'string' && Object.keys(obj).length === 2) {
+            return { sourceIndex, text: obj.text }
+          }
+          return { sourceIndex, block: obj }
+        }
+      } catch { /* fall through to fragment form */ }
+    }
+    return { sourceIndex, encoding: excerpt.encoding, text: excerpt.text, range: excerpt.range, selected_range: excerpt.selected_range }
+  }
+  const renderMessage = (message: ManagerMessage): RenderedManagerMessage => ({
+    eventSeq: message.eventSeq,
+    time: message.time,
+    producer: message.producer,
+    ...(!message.complete && message.content.length === 0 ? { read: message.read } : {}),
+    content: message.content.map(renderExcerpt),
+    complete: message.complete,
+    ...(message.limitations.length === 0 ? {} : { limitations: message.limitations }),
+  })
+  const currentInputs = input.currentInputs.map(renderMessage)
+  const replies = input.replies.map(turn => ({
+    key: turn.key,
+    ...(turn.reply === undefined ? {} : { reply: renderMessage(turn.reply) }),
+    status: turn.status,
+    complete: turn.complete,
+  }))
+  const { limitations: dirLimitations, ...dirRest } = input.directory
+  return {
+    requestedTurns: input.requestedTurns,
+    currentInputs,
+    replies,
+    directory: { ...dirRest, ...(dirLimitations.length === 0 ? {} : { limitations: dirLimitations }) },
+    carrierCount: input.carrierCount,
+    directoryComplete: input.directoryComplete,
+    selectionComplete: input.selectionComplete,
+    complete: input.complete,
+    limitations: input.limitations,
+  }
+}
+
+/** Reconstruct the exact canonical-json-fragment string for a rendered excerpt (for read deduplication). */
+export function canonicalManagerExcerptText(excerpt: Record<string, unknown>): string | undefined {
+  if (excerpt.encoding === 'canonical-json-fragment' && typeof excerpt.text === 'string') return excerpt.text
+  if (typeof excerpt.text === 'string' && excerpt.encoding === undefined) return Array.from(canonicalChunks({ type: 'text', text: excerpt.text })).join('')
+  if (typeof excerpt.block === 'object' && excerpt.block !== null && !Array.isArray(excerpt.block)) return Array.from(canonicalChunks(excerpt.block)).join('')
+  return undefined
+}
 function bodyPoints(message: ManagerMessage): number { return message.content.reduce((sum, part) => sum + points(part.text), 0) }
+export function managerInputBodyPoints(input: MainManagerInput): number {
+  let total = 0
+  for (const message of input.currentInputs) total += bodyPoints(message)
+  for (const turn of input.replies) if (turn.reply !== undefined) total += bodyPoints(turn.reply)
+  return total
+}
 
 /** Check metadata/transport size before enqueue or serializing a whole result. */
 export function assertManagerJsonBudget(value: unknown, maximum: number): void {

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { mintNativeProjectSource, nativeSourceDigest } from '../native-source-host.ts'
-import { validateCurrentSource } from '../memory-store.ts'
-import type { MemoryExplicitRequest, MemoryRequestContextSource, MemoryRequestPort, MemoryRequestResult } from '../memory-request.ts'
+import { nativeSourceDigest } from '../shared/native-source-host.ts'
+import { validateCurrentSource } from '../memory/memory-store.ts'
+import type { MemoryExplicitRequest, MemoryRequestContextSource, MemoryRequestPort, MemoryRequestResult } from '../memory/memory-types.ts'
 import { MEMORY_BATCH_CHARACTERS, MEMORY_BATCH_TURNS, cutLocator, memoryCoverage, projectPendingMemory } from './projection.ts'
 import { assertMemoryBotState, MemoryBotStateConflictError, mutateMemoryBotState, readMemoryBotState } from './state.ts'
 import type {
@@ -10,7 +10,44 @@ import type {
 } from './types.ts'
 
 type DeletionCut = { committed: boolean }
-type Handle = { tail: Promise<unknown>; closed: boolean; deletionCuts: Set<DeletionCut>; completion?: Promise<MemoryBatchSettlement>; active?: { controller: AbortController; completion: Promise<MemoryBatchSettlement> } }
+interface BatchRetryState {
+  failures: number
+  nextRetryAtMs: number
+  quarantined: boolean
+}
+interface PendingCheckTimer {
+  timer: ReturnType<typeof setTimeout>
+  readonly promise: Promise<MemoryBatchCheck>
+  readonly resolve: (value: MemoryBatchCheck | PromiseLike<MemoryBatchCheck>) => void
+}
+type Handle = {
+  tail: Promise<unknown>
+  closed: boolean
+  deletionCuts: Set<DeletionCut>
+  retries: Map<string, BatchRetryState>
+  activityDebounce?: PendingCheckTimer
+  explicitMerge?: PendingCheckTimer
+  completion?: Promise<MemoryBatchSettlement>
+  active?: { controller: AbortController; completion: Promise<MemoryBatchSettlement> }
+}
+
+export interface MemoryBatchRetryPolicy {
+  /** Backoff delays (ms) indexed by (consecutiveFailures - 1). Default: [0, 5_000, 15_000, 45_000]. */
+  readonly backoffMs?: readonly number[]
+  /** Maximum retries after the initial failure before quarantine. Default: 3. */
+  readonly maxRetries?: number
+  /** Clock source for deterministic backoff scheduling. Default: Date.now. */
+  readonly now?: () => number
+  /** Project-level debounce delay (ms) for ordinary activity triggers. Default: 2_000. */
+  readonly activityDebounceMs?: number
+  /** Short merge window (ms) to coalesce back-to-back explicit requests into one batch. Default: 300. */
+  readonly explicitMergeMs?: number
+}
+
+const DEFAULT_RETRY_BACKOFF_MS: readonly number[] = [0, 5_000, 15_000, 45_000]
+const DEFAULT_MAX_RETRIES = 3
+const DEFAULT_ACTIVITY_DEBOUNCE_MS = 2_000
+const DEFAULT_EXPLICIT_MERGE_MS = 300
 
 /** 删除准备只拥有本次关闭；已提交责任不会被普通resume解除。 */
 export interface MemoryBatchDeletionPreparation {
@@ -23,11 +60,33 @@ export interface MemoryBatchDeletionPreparation {
 export class ProjectMemoryBatchOwner implements MemoryRequestPort {
   private readonly handles = new Map<string, Handle>()
   private closing = false
-  constructor(private readonly core: MemoryBotCorePort) {}
+  private readonly backoffMs: readonly number[]
+  private readonly maxRetries: number
+  private readonly now: () => number
+  private readonly activityDebounceMs: number
+  private readonly explicitMergeMs: number
+  constructor(private readonly core: MemoryBotCorePort, retryPolicy?: MemoryBatchRetryPolicy) {
+    this.backoffMs = retryPolicy?.backoffMs ?? DEFAULT_RETRY_BACKOFF_MS
+    this.maxRetries = retryPolicy?.maxRetries ?? DEFAULT_MAX_RETRIES
+    this.now = retryPolicy?.now ?? Date.now
+    const activityDebounceMs = retryPolicy?.activityDebounceMs ?? DEFAULT_ACTIVITY_DEBOUNCE_MS
+    const explicitMergeMs = retryPolicy?.explicitMergeMs ?? DEFAULT_EXPLICIT_MERGE_MS
+    if (!Number.isSafeInteger(activityDebounceMs) || activityDebounceMs < 0 || activityDebounceMs > 2_147_483_647) {
+      throw new Error('Memory activity debounce must be a non-negative platform-supported millisecond integer.')
+    }
+    if (!Number.isSafeInteger(explicitMergeMs) || explicitMergeMs < 0 || explicitMergeMs > 2_147_483_647) {
+      throw new Error('Memory explicit merge window must be a non-negative platform-supported millisecond integer.')
+    }
+    this.activityDebounceMs = activityDebounceMs
+    this.explicitMergeMs = explicitMergeMs
+  }
 
   async activity(projectId: string, activity: MemoryBotActivity): Promise<MemoryBatchCheck> {
     if (!isRealActivity(activity)) return { kind: 'skipped', reason: 'unsupported-activity' }
-    return this.check(projectId)
+    const handle = this.handle(projectId)
+    if (this.isClosed(handle)) return { kind: 'skipped', reason: 'closed' }
+    if (this.activityDebounceMs === 0) return this.check(projectId)
+    return this.scheduleActivityCheck(projectId, handle)
   }
 
   async accept(request: MemoryExplicitRequest, signal?: AbortSignal): Promise<MemoryRequestResult> {
@@ -49,9 +108,10 @@ export class ProjectMemoryBatchOwner implements MemoryRequestPort {
           state.requests.push({ ...normalized, ...frozen, requestId })
         }, signal)
         checkNow = handle.active === undefined
+        if (checkNow && this.explicitMergeMs > 0) this.scheduleExplicitMerge(request.projectId, handle)
         return { kind: 'accepted', requestId }
       })
-      if (result.kind === 'accepted' && checkNow) await this.check(request.projectId, 'new-explicit')
+      if (result.kind === 'accepted' && checkNow && this.explicitMergeMs === 0) await this.check(request.projectId, 'new-explicit')
       return result
     } catch (error) { return { kind: 'failed', message: errorText(error) } }
   }
@@ -61,23 +121,34 @@ export class ProjectMemoryBatchOwner implements MemoryRequestPort {
     this.core.discardProbe?.(projectId)
     const handle = this.handle(projectId)
     return this.serial(handle, async () => {
+      handle.retries.clear()
       const project = await this.resolve(projectId)
       this.core.discardProbe?.(projectId)
       return readMemoryBotState(project.projectDirectory, projectId)
     })
   }
 
-  /** 只等待现有批次，不形成活动，也不启动后续批次。 */
+  /** 只等待现有批次与已排队的防抖/合并窗口，不形成活动，也不启动后续批次。 */
   async whenIdle(projectId: string): Promise<MemoryBatchSettlement | undefined> {
     const handle = this.handle(projectId)
     let result: MemoryBatchSettlement | undefined
     for (;;) {
       await handle.tail
+      const pendingTimer = handle.explicitMerge?.promise ?? handle.activityDebounce?.promise
+      if (pendingTimer !== undefined) {
+        await pendingTimer
+        continue
+      }
       const completion = handle.completion
       if (completion === undefined) return result
       result = await completion
       await handle.tail
-      if (handle.completion === completion && handle.active === undefined) return result
+      if (
+        handle.completion === completion
+        && handle.active === undefined
+        && handle.explicitMerge === undefined
+        && handle.activityDebounce === undefined
+      ) return result
     }
   }
 
@@ -90,9 +161,11 @@ export class ProjectMemoryBatchOwner implements MemoryRequestPort {
     const handle = this.handle(projectId)
     const cut: DeletionCut = { committed: false }
     handle.deletionCuts.add(cut)
+    this.cancelPendingTimers(handle)
     handle.active?.controller.abort()
     const drained = (async () => {
       await handle.tail
+      this.cancelPendingTimers(handle)
       handle.active?.controller.abort()
       this.core.discardProbe?.(projectId)
       return handle.completion
@@ -121,8 +194,10 @@ export class ProjectMemoryBatchOwner implements MemoryRequestPort {
     this.core.discardProbe?.(projectId)
     const handle = this.handle(projectId)
     handle.closed = true
+    this.cancelPendingTimers(handle)
     handle.active?.controller.abort()
     await handle.tail
+    this.cancelPendingTimers(handle)
     handle.active?.controller.abort()
     this.core.discardProbe?.(projectId)
     return handle.completion
@@ -131,9 +206,65 @@ export class ProjectMemoryBatchOwner implements MemoryRequestPort {
   /** 所有项目原批次结算后，统一交回退出失败。 */
   async close(): Promise<void> {
     this.closing = true
+    for (const handle of this.handles.values()) this.cancelPendingTimers(handle)
     const settled = await Promise.allSettled([...this.handles.keys()].map(projectId => this.suspend(projectId, 'exit')))
     const failures = settled.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
     if (failures.length > 0) throw new AggregateError(failures, '记忆后台退出结算未确认。')
+  }
+
+  private scheduleActivityCheck(projectId: string, handle: Handle): Promise<MemoryBatchCheck> {
+    const existing = handle.activityDebounce
+    if (existing !== undefined) clearTimeout(existing.timer)
+    const slot: PendingCheckTimer = existing ?? (() => {
+      const deferred = Promise.withResolvers<MemoryBatchCheck>()
+      void deferred.promise.catch(() => undefined)
+      return { timer: undefined as unknown as ReturnType<typeof setTimeout>, promise: deferred.promise, resolve: deferred.resolve }
+    })()
+    const timer = setTimeout(() => {
+      if (handle.activityDebounce !== slot) return
+      const checkPromise = this.check(projectId)
+      delete handle.activityDebounce
+      slot.resolve(checkPromise)
+    }, this.activityDebounceMs)
+    timer.unref()
+    slot.timer = timer
+    handle.activityDebounce = slot
+    return slot.promise
+  }
+
+  private scheduleExplicitMerge(projectId: string, handle: Handle): void {
+    if (this.isClosed(handle)) return
+    const existing = handle.explicitMerge
+    if (existing !== undefined) clearTimeout(existing.timer)
+    const slot: PendingCheckTimer = existing ?? (() => {
+      const deferred = Promise.withResolvers<MemoryBatchCheck>()
+      void deferred.promise.catch(() => undefined)
+      return { timer: undefined as unknown as ReturnType<typeof setTimeout>, promise: deferred.promise, resolve: deferred.resolve }
+    })()
+    const timer = setTimeout(() => {
+      if (handle.explicitMerge !== slot) return
+      const checkPromise = this.check(projectId, 'new-explicit')
+      delete handle.explicitMerge
+      slot.resolve(checkPromise)
+    }, this.explicitMergeMs)
+    timer.unref()
+    slot.timer = timer
+    handle.explicitMerge = slot
+  }
+
+  private cancelPendingTimers(handle: Handle): void {
+    if (handle.activityDebounce !== undefined) {
+      const pending = handle.activityDebounce
+      delete handle.activityDebounce
+      clearTimeout(pending.timer)
+      pending.resolve({ kind: 'skipped', reason: 'closed' })
+    }
+    if (handle.explicitMerge !== undefined) {
+      const pending = handle.explicitMerge
+      delete handle.explicitMerge
+      clearTimeout(pending.timer)
+      pending.resolve({ kind: 'skipped', reason: 'closed' })
+    }
   }
 
   private async check(projectId: string, mode: 'activity' | 'new-explicit' = 'activity'): Promise<MemoryBatchCheck> {
@@ -150,27 +281,35 @@ export class ProjectMemoryBatchOwner implements MemoryRequestPort {
         let frozen: FrozenMemoryBatch | undefined
         let pending: MemoryBatchInput['pending'] = { visibleCharacters: 0, completeTurns: 0, messages: [] }
         const batches = state.pendingBatches ??= []
+        const now = this.now()
+        this.pruneRetries(handle, batches)
+        let deferredPending = false
         if (freshRequests.length > 0) {
           frozen = { batchId: randomUUID(), kind: 'explicit', cuts: [], requestIds: freshRequests.map(request => request.requestId),
             coverage: { sources: freshRequests.flatMap(request => [request.source, ...request.contextSources]), digest: nativeSourceDigest(freshRequests.map(request => [request.frozenOriginal, request.frozenContext])) } }
           for (const request of freshRequests) request.attempted = true
           batches.push(frozen)
-        } else if (mode === 'activity') frozen = batches[0]
-        if (frozen?.kind === 'explicit' && frozen.legacy) {
-          const cuts = await this.core.readSavedCuts(project, frozen.cuts.length === 0 ? undefined : frozen.cuts)
-          for (const request of state.requests.filter(request => frozen!.requestIds.includes(request.requestId))) {
-            const exact = legacyRequestAtCut(projectId, request, cuts)
-            Object.assign(request, exact, await this.freezeRequest(project, exact, new AbortController().signal))
+        } else if (mode === 'activity') {
+          const eligibleIndex = batches.findIndex(batch => this.isBatchEligible(handle, batch.batchId, now))
+          if (eligibleIndex >= 0) {
+            frozen = batches[eligibleIndex]!
+            if (eligibleIndex > 0) {
+              batches.splice(eligibleIndex, 1)
+              batches.unshift(frozen)
+            }
+          } else if (batches.length > 0) {
+            deferredPending = true
+            // An ordinary batch already owns state.processed; never create a second overlapping ordinary batch.
+            if (batches.some(batch => batch.kind !== 'explicit')) return { kind: 'skipped', reason: 'backoff' }
           }
-          const requests = state.requests.filter(request => frozen!.requestIds.includes(request.requestId))
-          frozen.coverage = { sources: requests.flatMap(request => [request.source, ...request.contextSources]), digest: nativeSourceDigest(requests.map(request => [request.frozenOriginal, request.frozenContext])) }
-          delete frozen.legacy
         }
         if (frozen?.kind !== 'explicit') {
           if (mode === 'new-explicit' && frozen === undefined) return { kind: 'skipped', reason: 'below-threshold' }
           if (frozen === undefined && this.core.probePendingMemory !== undefined) {
             const candidate = await this.core.probePendingMemory(project, state.processed)
-            if (candidate.completeTurns < MEMORY_BATCH_TURNS && candidate.visibleCharacters < MEMORY_BATCH_CHARACTERS) return { kind: 'skipped', reason: 'below-threshold' }
+            if (candidate.completeTurns < MEMORY_BATCH_TURNS && candidate.visibleCharacters < MEMORY_BATCH_CHARACTERS) {
+              return { kind: 'skipped', reason: deferredPending ? 'backoff' : 'below-threshold' }
+            }
           }
           // A candidate is never a durable cut. Recompute from exact saved input,
           // including retries whose old frozen range is below the current threshold.
@@ -180,20 +319,13 @@ export class ProjectMemoryBatchOwner implements MemoryRequestPort {
           pending = saved?.pending ?? projectPendingMemory(projectId, cuts as readonly SavedWorkCut[], state.processed, frozen === undefined ? 2 : frozen.projectionVersion ?? 1)
           const coverage = memoryCoverage(pending)
           if (frozen === undefined) {
-            if (pending.completeTurns < MEMORY_BATCH_TURNS && pending.visibleCharacters < MEMORY_BATCH_CHARACTERS) return { kind: 'skipped', reason: 'below-threshold' }
+            if (pending.completeTurns < MEMORY_BATCH_TURNS && pending.visibleCharacters < MEMORY_BATCH_CHARACTERS) {
+              return { kind: 'skipped', reason: deferredPending ? 'backoff' : 'below-threshold' }
+            }
             frozen = { batchId: randomUUID(), kind: 'ordinary', projectionVersion: 2, cuts: cuts.filter(cut => !('role' in cut) || cut.role !== 'memory').map(cutLocator), requestIds: [], coverage }
             batches.push(frozen)
           } else if (frozen.coverage !== undefined && frozen.coverage.digest !== coverage.digest) throw new Error('冻结交流的实际内容或范围已变化，未替换原批输入。')
           else frozen.coverage = coverage
-          if (frozen.legacy) {
-            for (const request of state.requests.filter(request => frozen!.requestIds.includes(request.requestId))) {
-              if (request.frozenOriginal === undefined) {
-                const exact = legacyRequestAtCut(projectId, request, await this.core.readSavedCuts(project, frozen.cuts))
-                Object.assign(request, exact, await this.freezeRequest(project, exact, new AbortController().signal))
-              }
-            }
-            delete frozen.legacy
-          }
         }
         state.frozen = batches[0]
         await this.writeState(project, 'prepare', latest => {
@@ -267,6 +399,7 @@ export class ProjectMemoryBatchOwner implements MemoryRequestPort {
               if (latest.frozen === undefined) delete latest.frozen
               return settlement.status === 'completed' && selected.kind !== 'explicit' ? latest.processed.map(cutLocator) : undefined
             })
+            this.recordRetryOutcome(handle, selected.batchId, settlement.status)
             if (processed !== undefined) {
               try { await this.core.advanceProcessed?.(projectId, processed) }
               catch {
@@ -284,6 +417,12 @@ export class ProjectMemoryBatchOwner implements MemoryRequestPort {
         }).finally(() => { if (handle.active?.controller === controller) delete handle.active })
         // 持久失败仍由completion拒绝表达，不能假报已停止/已保存；防止未订阅调用的未处理拒绝。
         void completion.catch(() => undefined)
+        if (handle.activityDebounce !== undefined) {
+          const staleActivity = handle.activityDebounce
+          delete handle.activityDebounce
+          clearTimeout(staleActivity.timer)
+          staleActivity.resolve({ kind: 'skipped', reason: 'busy' })
+        }
         handle.completion = completion
         handle.active = { controller, completion }
         return { kind: 'started', batchId: selected.batchId, completion }
@@ -326,8 +465,40 @@ export class ProjectMemoryBatchOwner implements MemoryRequestPort {
 
   private handle(projectId: string): Handle {
     let handle = this.handles.get(projectId)
-    if (handle === undefined) { handle = { tail: Promise.resolve(), closed: false, deletionCuts: new Set() }; this.handles.set(projectId, handle) }
+    if (handle === undefined) { handle = { tail: Promise.resolve(), closed: false, deletionCuts: new Set(), retries: new Map() }; this.handles.set(projectId, handle) }
     return handle
+  }
+
+  private isBatchEligible(handle: Handle, batchId: string, now: number): boolean {
+    const retry = handle.retries.get(batchId)
+    if (retry === undefined) return true
+    if (retry.quarantined) return false
+    return now >= retry.nextRetryAtMs
+  }
+
+  private recordRetryOutcome(handle: Handle, batchId: string, status: MemoryBatchSettlement['status']): void {
+    if (status === 'completed') {
+      handle.retries.delete(batchId)
+      return
+    }
+    if (status === 'interrupted') return
+    const previous = handle.retries.get(batchId)
+    const failures = (previous?.failures ?? 0) + 1
+    const quarantined = failures > this.maxRetries
+    const delay = this.backoffMs[Math.min(failures - 1, this.backoffMs.length - 1)] ?? 0
+    handle.retries.set(batchId, {
+      failures,
+      nextRetryAtMs: quarantined ? Number.POSITIVE_INFINITY : this.now() + delay,
+      quarantined,
+    })
+  }
+
+  private pruneRetries(handle: Handle, batches: readonly FrozenMemoryBatch[]): void {
+    if (handle.retries.size === 0) return
+    const activeIds = new Set(batches.map(batch => batch.batchId))
+    for (const batchId of handle.retries.keys()) {
+      if (!activeIds.has(batchId)) handle.retries.delete(batchId)
+    }
   }
 
   private serial<T>(handle: Handle, operation: () => Promise<T>): Promise<T> {
@@ -363,8 +534,28 @@ function normalizeSource(source: MemoryRequestContextSource): MemoryRequestConte
   return value
 }
 
+function hasUnresolvedWrite(writes: MemoryBatchRunResult['writes']): boolean {
+  for (let i = 0; i < writes.length; i++) {
+    const { result, previousMemoryId } = writes[i]!
+    if (result.kind === 'saved' || result.kind === 'withdrawn') continue
+    if (result.kind !== 'conflict' && result.kind !== 'failed') return true
+    const targetId = previousMemoryId ?? (result.kind === 'conflict' ? result.current?.id : undefined)
+    const recovered = writes.slice(i + 1).some(later => {
+      if (later.result.kind === 'saved') {
+        return targetId === undefined || later.result.memory.id === targetId || later.previousMemoryId === targetId
+      }
+      if (later.result.kind === 'withdrawn') {
+        return targetId === undefined || later.result.id === targetId || later.previousMemoryId === targetId
+      }
+      return false
+    })
+    if (!recovered) return true
+  }
+  return false
+}
+
 function settleOutcome(frozen: FrozenMemoryBatch, outcome: MemoryBatchRunResult, requestIds: readonly string[]): MemoryBatchSettlement {
-  const incompleteWrite = outcome.writes.some(({ result }) => result.kind !== 'saved' && result.kind !== 'withdrawn')
+  const incompleteWrite = hasUnresolvedWrite(outcome.writes)
   const complete = outcome.nativeReason === 'completed' && outcome.processing === 'complete' && !incompleteWrite
     && requestIds.every(id => outcome.completedRequestIds.includes(id))
   const interrupted = outcome.nativeReason === 'aborted' || outcome.nativeReason === 'interrupted'
@@ -384,20 +575,3 @@ function writeFact(result: MemoryBatchRunResult['writes'][number]['result']): No
 }
 
 function errorText(error: unknown): string { return error instanceof Error ? error.message : '记忆批处理失败。' }
-
-function legacyRequestAtCut(projectId: string, request: import('./types.ts').QueuedMemoryRequest, cuts: readonly SavedWorkCut[]): MemoryExplicitRequest {
-  const locate = (source: MemoryRequestContextSource): MemoryRequestContextSource[] => {
-    if (source.kind === 'native-event') return [source]
-    if (source.kind === 'file' || source.kind === 'communication-part') throw new Error('旧批上下文没有冻结版本，保留未完成而不采用当前内容。')
-    const cut = cuts.find(cut => cut.hostSessionId === source.hostSessionId)
-    if (cut === undefined) throw new Error('旧请求来源不在原冻结前缀。')
-    const matches = cut.events.filter(event => source.kind === 'message'
-      ? event.type === 'user/message' && String(event.data.id) === source.messageId || event.type === 'assistant/message' && String(event.data.message.id) === source.messageId
-      : event.type === 'tool/call' && String(event.data.callId) === source.toolCallId || event.type === 'tool/result' && String(event.data.message.toolCallId) === source.toolCallId)
-    if (matches.length === 0 || source.kind === 'message' && matches.length !== 1) throw new Error('旧定位无法确定原事件版本，保留未完成。')
-    if (cut.sessionCreatedAt === undefined) return [source]
-    return matches.map(event => mintNativeProjectSource({ projectId, sessionId: cut.sessionId, hostSessionId: cut.hostSessionId, sessionCreatedAt: cut.sessionCreatedAt!, formatVersion: 4 }, event, event,
-      source.kind === 'message' ? { messageId: source.messageId } : { toolCallId: source.toolCallId }))
-  }
-  return { ...request, source: locate(request.source)[0] as MemoryExplicitRequest['source'], contextSources: request.contextSources.flatMap(locate) }
-}

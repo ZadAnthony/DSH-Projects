@@ -1,5 +1,5 @@
 /** Product copy for the current Projects client surface. Each key owns one Chinese/English pair. */
-import { PROJECT_HISTORY_SESSION_LINK_COPY, PROJECT_HISTORY_PARTIAL_PREVIEW_COPY } from '../project-history-types.ts';
+import { PROJECT_HISTORY_SESSION_LINK_COPY, PROJECT_HISTORY_PARTIAL_PREVIEW_COPY } from '../sources/project-history-types.ts';
 // Namespace paths share their prefixes. An empty child key is the namespace's own copy.
 // Identical labels share exact pairs; each namespace keeps its own key.
 const cancelCopy = ["取消","Cancel"] as const;
@@ -1407,7 +1407,6 @@ const catalog = {
       "archiveExecution": ["归档执行会话","Archive execution session"],
       "executionModelUnknownReadOnly": ["执行会话模型未知，尚未就绪；当前聊天只读。","The execution session model is unknown and not ready; this chat is read-only."],
       "processingExecution": ["正在处理该执行会话，请等待实际结果…","Processing this execution session. Please wait for the actual result…"],
-      "legacyDeletionTimestamp": ["保留时间来自旧整项目删除边界；这一段的实际删除时间未知。","The retained timestamp comes from the legacy whole-project deletion boundary; the actual deletion time of this segment is unknown."],
       "originalPanelLeft": ["原项目面板已离开。","The original project panel is no longer active."]
     },
     "schedule": {

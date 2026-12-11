@@ -8,11 +8,10 @@ import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { createProjectRecordingPort, projectRecordingPolicy } from '../recording/index.ts'
 import { inboxProjectionDefinition } from './inbox.ts'
-import { userInputTimingProjectionDefinition, type UserInputTimingState } from '../../input-timing.ts'
+import { userInputTimingProjectionDefinition, type UserInputTimingState } from '../../shared/input-timing.ts'
 import { ProjectAgent } from './driver.ts'
 import { installProjectDriverSchemas, type ProjectDriverPersistence, type ProjectRequestHooks, type ProjectSchemaPersistence } from '../request/dispatch.ts'
-import { transformProjectDispatchForRun, initializeProjectRequestProjection, applyProjectRequestProjection, disposeProjectRequestProjection } from '../request/records.ts'
-import { transformProjectRawForRun } from '../recording/records.ts'
+import { initializeProjectRequestProjection, applyProjectRequestProjection, disposeProjectRequestProjection } from '../request/records.ts'
 import { ProjectSessionPersistence, ProjectSessionHandle } from '../persistence/index.ts'
 import type { CommittedRange, ProjectPayloadRef, ProjectPayloadReference, ProjectWriterRoute } from '../persistence/types.ts'
 import { projectAgentParent } from './ownership.ts'
@@ -327,8 +326,7 @@ export class ProjectAgentFactory implements AgentFactory {
       if (options.seed !== undefined && options.seed.length > 0 && preparation.session.header.isSeeded) {
         const parentId = preparation.session.header.parentSession
         if (parentId === undefined || parent !== undefined && parent.id !== parentId) throw new Error('PROJECT_INHERITED_SOURCE_NOT_CONFIRMED')
-        const rebound = await (this.persistence as ProjectSessionPersistence).copyInheritedSeed(options.sessionId, parentId, options.seed,
-          (event, original) => transformProjectRawForRun(transformProjectDispatchForRun(event, original), original), { signal })
+        const rebound = await (this.persistence as ProjectSessionPersistence).copyInheritedSeed(options.sessionId, parentId, options.seed, { signal })
         using copied = SessionPreparation.create(this.ctx.sessions.prepare(options.sessionId, { seed: [...rebound], meta: preparation.session.header, inheritedEventCount: preparation.session.inheritedEventCount, eventState: 'detached' }))
         return await this.setupAndPublish(ownerCtx, copied.session, stored, 0, options.agentOptions ?? {}, options.setup, signal, 'startup', parent, rebound)
       }
@@ -346,8 +344,7 @@ export class ProjectAgentFactory implements AgentFactory {
     let stored: SessionHandle | undefined
     try {
       signal.throwIfAborted()
-      const resumed = await abortable((this.persistence as ProjectSessionPersistence).openForRun(options.resumeSessionId,
-        (event, original) => transformProjectRawForRun(transformProjectDispatchForRun(event, original), original), { signal }), signal, value => value.handle.close())
+      const resumed = await abortable((this.persistence as ProjectSessionPersistence).openForRun(options.resumeSessionId, { signal }), signal, value => value.handle.close())
       stored = resumed.handle
       await this.assertProjectOwner(options.resumeSessionId, parent, signal)
       const cold = resumed

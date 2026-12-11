@@ -7,7 +7,7 @@ import type {
   PropsLocale,
   PropsRuntime,
 } from "@deepseek-ai/dsh-client-ui-slots";
-import type { ProjectMemoryNotice } from "../memory-notices.ts";
+import type { ProjectMemoryNotice } from "../memory/memory-types.ts";
 import type { ProjectDetail } from "../public-types.ts";
 
 export interface ProjectMemoryNoticeInjected {

@@ -12,8 +12,9 @@ import type { ProjectSessionPersistence } from '../persistence/index.ts'
 import type { StockCapabilityOwnership } from '../control/capabilities.ts'
 import { createProjectsBoundAdapter, type ProjectsBoundAdapter } from './adapters.ts'
 import { currentProjectCallIdentity, withProjectUsageReceiver, bindProjectPreparedFacts, withProjectPreparedImagePricing } from './capture.ts'
-import type { ProjectModelIdentity, ProjectUsageSample } from './schema.ts'
+import type { ProjectModelIdentity, ProjectUsageMetric, ProjectUsageSample } from './schema.ts'
 import { usageMetrics } from './schema.ts'
+import { computeCacheHitRate, emitProjectObservability, hasProjectObservabilitySink } from '../observability.ts'
 
 export { preparedProjectImagePricing, preparedProjectConfigurationGeneration } from './capture.ts'
 
@@ -165,17 +166,24 @@ export class ProjectsLlmRuntime extends LlmRuntime {
     let tail: Promise<void> = Promise.resolve(), failure: unknown, ordinal = 0, previous: string | undefined, previousCounters: string | undefined
     let iterator: AsyncIterator<StreamChunk> | undefined, begun = false
     let outcome: 'completed' | 'failed' | 'cancelled' | 'consumer-closed' = 'consumer-closed'
+    const startedAtMs = Date.now()
+    let firstChunkAtMs: number | undefined
+    let finishReason: string | undefined
+    let errorCode: string | undefined
+    let recordedIdentity: ProjectModelIdentity | undefined
+    const latestCounters: Partial<Record<ProjectUsageMetric, number>> = {}
     const flush = async (): Promise<void> => { if (!await this.ctx.sessions.flush(session)) throw new Error('PROJECT_MODEL_DURABILITY_UNAVAILABLE') }
-    const conversation = options.purpose === undefined
-    // An auxiliary task may inherit its initiating conversation's ALS; it still consumed a distinct provider request.
-    const requestId = conversation ? binding?.identity.dispatchId ?? randomUUID() : randomUUID()
-    const attemptId = conversation ? binding?.identity.attemptId ?? randomUUID() : randomUUID()
+    const reuseBinding = options.purpose === undefined || options.purpose === 'compaction'
+    // Session-title tasks may inherit an initiating conversation's ALS and have no dispatch of their own.
+    const requestId = reuseBinding ? binding?.identity.dispatchId ?? randomUUID() : randomUUID()
+    const attemptId = reuseBinding ? binding?.identity.attemptId ?? randomUUID() : randomUUID()
     const receiver = (sample: ProjectUsageSample): void => {
       const fingerprint = JSON.stringify(sample)
       const counters = JSON.stringify({ counters: sample.counters, incomplete: sample.incomplete, reporter: sample.reporter })
       // Terminal SDK delivery repeats the very same raw report through a normalized view.
       if (fingerprint === previous || sample.raw === undefined && counters === previousCounters) return
       previous = fingerprint; previousCounters = counters
+      Object.assign(latestCounters, sample.counters)
       session.append('projects/model-request-usage', { requestId, attemptId, ordinal: ordinal++, sample })
       tail = tail.then(flush).catch(error => { failure ??= error; controller.abort(error); throw error })
       void tail.catch(() => {})
@@ -197,7 +205,7 @@ export class ProjectsLlmRuntime extends LlmRuntime {
         ...auxiliary?.type === 'compaction/start' ? { compactionId: auxiliary.data.compactionId } : {},
         ...options.purpose !== undefined || lastDispatch === undefined ? {} : { dispatchSeq: lastDispatch.seq },
       }
-      session.append('projects/model-request-start', identity); begun = true
+      session.append('projects/model-request-start', identity); begun = true; recordedIdentity = identity
       await flush()
       actual.signal.throwIfAborted()
       // The producer's task inherits this receiver even when its SDK runs a background pump.
@@ -208,15 +216,26 @@ export class ProjectsLlmRuntime extends LlmRuntime {
         if (failure !== undefined) throw failure
         if (next.done) break
         const chunk = next.value
+        if (firstChunkAtMs === undefined) firstChunkAtMs = Date.now()
         if (chunk.type === 'usage' && chunk.usage !== undefined && !raw) {
           const counters: ProjectUsageSample['counters'] = {}
           for (const metric of usageMetrics) if (chunk.usage[metric] !== undefined) counters[metric] = chunk.usage[metric]
           receiver({ counters, incomplete: [], reporter: 'host-normalized' }); await tail
         }
-        if (chunk.type === 'finish') outcome = chunk.reason.kind === 'error' ? 'failed' : chunk.reason.kind === 'aborted' ? 'cancelled' : 'completed'
+        if (chunk.type === 'finish') {
+          finishReason = chunk.reason.kind
+          if (chunk.reason.kind === 'error') errorCode = chunk.reason.failure.code
+          outcome = chunk.reason.kind === 'error' ? 'failed' : chunk.reason.kind === 'aborted' ? 'cancelled' : 'completed'
+        }
         yield chunk
       }
-    } catch (error) { outcome = failure !== undefined ? 'failed' : options.signal?.aborted || controller.signal.aborted ? 'cancelled' : 'failed'; throw error }
+    } catch (error) {
+      if (errorCode === undefined && error !== null && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string') {
+        errorCode = (error as { code: string }).code
+      }
+      outcome = failure !== undefined ? 'failed' : options.signal?.aborted || controller.signal.aborted ? 'cancelled' : 'failed'
+      throw error
+    }
     finally {
       let settlementFailure: unknown
       try {
@@ -226,6 +245,36 @@ export class ProjectsLlmRuntime extends LlmRuntime {
         if (begun) { session.append('projects/model-request-end', { requestId, attemptId, outcome }); await flush() }
       } catch (error) { settlementFailure = error; this.settlementFailures.push(error); throw error }
       finally {
+        if (begun && recordedIdentity !== undefined && hasProjectObservabilitySink(this.ctx)) {
+          const endedAtMs = Date.now()
+          const cacheHitRate = computeCacheHitRate(latestCounters)
+          emitProjectObservability(this.ctx, {
+            kind: 'model.call',
+            timestampMs: endedAtMs,
+            requestId: recordedIdentity.requestId,
+            attemptId: recordedIdentity.attemptId,
+            projectId: recordedIdentity.projectId,
+            logicalSessionId: recordedIdentity.logicalSessionId,
+            carrierId: recordedIdentity.carrierId,
+            role: recordedIdentity.role,
+            purpose: recordedIdentity.purpose,
+            provider: recordedIdentity.provider,
+            model: recordedIdentity.model,
+            ...(recordedIdentity.turn === undefined ? {} : { turn: recordedIdentity.turn }),
+            ...(recordedIdentity.step === undefined ? {} : { step: recordedIdentity.step }),
+            ...(recordedIdentity.compactionId === undefined ? {} : { compactionId: recordedIdentity.compactionId }),
+            startedAtMs,
+            ...(firstChunkAtMs === undefined ? {} : { firstChunkAtMs, ttftMs: Math.max(0, firstChunkAtMs - startedAtMs) }),
+            durationMs: Math.max(0, endedAtMs - startedAtMs),
+            counters: { ...latestCounters },
+            ...(cacheHitRate === undefined ? {} : { cacheHitRate }),
+            ...(finishReason === undefined ? {} : { finishReason }),
+            outcome,
+            ...(errorCode === undefined ? {} : { errorCode }),
+            messageCount: options.messages.length,
+            toolCount: options.tools?.length ?? 0,
+          })
+        }
         this.active.delete(controller)
         if (settlementFailure === undefined) done.resolve(); else done.reject(settlementFailure)
         if (typeof untrack === 'function') untrack()

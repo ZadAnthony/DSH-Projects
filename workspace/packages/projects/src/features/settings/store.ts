@@ -1,6 +1,6 @@
 import { lstat, readFile, realpath, rmdir } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { DurableMutationError, ensureDirectoryDurable, removeFileDurable, syncDirectory, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../metadata-files.ts'
+import { DurableMutationError, ensureDirectoryDurable, removeFileDurable, syncDirectory, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../shared/metadata-files.ts'
 import type { ExecutionDefaults, ModelSelection, ProjectInstructions, SessionInstructions, SessionInstructionsInitialization, SettingsWriteResult } from './types.ts'
 
 /** 只标识初始化的来源读取失败；归属、取消与保存失败不归入此类。 */

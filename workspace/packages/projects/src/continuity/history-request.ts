@@ -9,7 +9,7 @@ import type {} from '../stock/read/index.ts'
 import { canonicalJson, communicationError, jsonFrozen, snapshotCodec } from '../communication/contract.ts'
 import { renderCommunicationContent } from '../communication/content.ts'
 import { communicationVisibleText, projectCommunicationVisibleBlocks } from '../communication/visible-reader.ts'
-import { visibleSourceItemForModel } from '../model-visible-content.ts'
+import { visibleSourceItemForModel } from '../sources/model-visible-content.ts'
 import { dispatchFacts, isProjectConversationDispatch, projectRequestFacts, type ProjectRequestPayload, type ProjectRequestPayloadStore } from '../stock/request/records.ts'
 import type { MainHistoryCapacity, MainHistoryImportedDelivery } from './history-types.ts'
 import { compactPartialHistorySources } from './history-request-sources.ts'
@@ -149,12 +149,12 @@ async function communicationRepresentations(holder: Pick<Agent, 'ctx' | 'session
         const seen = new Set<string>()
         for (const locator of directory.records) {
           signal.throwIfAborted()
-          if (locator.type !== 'projects/request-dispatch' && locator.type !== 'projects/request-dispatch-v2') continue
+          if (locator.type !== 'projects/request-dispatch-v2') continue
           const event = await observation.readEvent(locator.seq)
           if (event === undefined || !isProjectConversationDispatch(event)) throw new Error('The original request dispatch is unavailable.')
           const facts = dispatchFacts(event), selected = facts.deliveries.filter(row => wanted.has(row.id) && !seen.has(row.id))
           if (selected.length > 0) {
-            const payload = event.type === 'projects/request-dispatch' ? event.data : await observation.withOperation(() => persistence.readPayload(SessionId(host), event.data.payload, { signal })) as ProjectRequestPayload
+            const payload = await observation.withOperation(() => persistence.readPayload(SessionId(host), event.data.payload, { signal })) as ProjectRequestPayload
             if (canonicalJson(projectRequestFacts(payload, facts.deliveryPolicy === 'first-adoption' ? seen : undefined)) !== canonicalJson(facts)) throw new Error('The original request dispatch payload does not match its recorded facts.')
             for (const row of selected) {
               const item = wanted.get(row.id)!, message = payload.request.messages[row.inputIndex]

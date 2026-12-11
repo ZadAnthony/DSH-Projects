@@ -1,5 +1,5 @@
-import type { RootWriteScope } from '../../metadata-contract.ts'
-import type { DurableMutationEffect, DurableMutationStage } from '../../metadata-errors.ts'
+import type { RootWriteScope } from '../../shared/metadata-contract.ts'
+import type { DurableMutationEffect, DurableMutationStage } from '../../shared/metadata-errors.ts'
 import type { ScheduleClockBoundary } from './power-facts.ts'
 /** 浏览器安全合同。真实身份、管理授权和恢复事实均由核心提供，不接受模型自报角色。 */
 export type ScheduleRule =
@@ -10,7 +10,7 @@ export type ScheduleRule =
   | { kind: 'weekly'; time: string; timeZone: string; weekdays: number[] }
   | { kind: 'cron'; expression: string; timeZone: string }
 
-export type ScheduleSource = import('../../source-reference-types.ts').NativeProjectSource
+export type ScheduleSource = import('../../shared/source-reference-types.ts').NativeProjectSource
   | { kind: 'settings'; changeId: string }
   | { kind: 'record'; recordKind: string; recordId: string; revision: number }
 

@@ -6,9 +6,9 @@ import { applySettingsDraftDiscards, useSettingsDraftGuard, type RegisterSetting
 import type {
   MemoryDraft, MemoryScope, MemorySnapshot, StoredMemorySource, MemoryType, ProjectMemory,
   StoredMemoryDraft, StoredMemoryScope, MemoryWriteResult,
-} from '../../memory-types.ts'
+} from '../../memory/memory-types.ts'
 import type { ProjectMemorySettingsActions, ProjectMemorySourceView, ProjectMemorySourceContentRequest, ProjectMemorySourceContentPage } from '../../public-types.ts'
-import { LEGACY_MEMORY_SCOPE_NOTICE, memoryMutationFailure } from '../../memory-types.ts'
+import { memoryMutationFailure } from '../../memory/memory-types.ts'
 import { emptyMemoryDraft, memoryDraftKey, memoryEditInput, memoryOutcome, memoryErrorText, scopeTargets, scopeWithTargets } from './memory-editor.ts'
 import { formatUiDate } from '../ui/date-format.ts'
 
@@ -360,8 +360,8 @@ function MemorySettingsProject({ projectId, actions, scopeOptions, requirements,
     {feedback !== undefined && <Feedback key={feedback.id} text={feedback.text} tone="success" onDone={() => setFeedback(undefined)} />}
     {notice && <p role="status" className="projects-ui__field-status projects-memory-notice">{notice}</p>}
     {snapshot !== undefined && !snapshot.indexSynchronized && <p className="projects-ui__field-status" role="status">{copy('p3.memory.indexUnsynchronized')}</p>}
-    {snapshot?.issues.map((issue, index) => <ErrorState inline key={index} title={issue.message === LEGACY_MEMORY_SCOPE_NOTICE ? LEGACY_MEMORY_SCOPE_NOTICE : copy('p3.memory.readIssues')}
-      {...(issue.message === LEGACY_MEMORY_SCOPE_NOTICE ? {} : { diagnostic: { label: copy('p5.panel.errorDetails'), content: issue.message } })} />)}
+    {snapshot?.issues.map((issue, index) => <ErrorState inline key={index} title={copy('p3.memory.readIssues')}
+      diagnostic={{ label: copy('p5.panel.errorDetails'), content: issue.message }} />)}
     <div className="projects-memory-layout">
       <nav className="dsp-memory-list" tabIndex={-1} aria-label={copy('p3.memory.directory')} onFocusCapture={event => { listInvoker.current = event.target as HTMLElement }} onClickCapture={event => {
         const invoker = (event.target as Element).closest<HTMLElement>('button')
@@ -401,16 +401,13 @@ function MemorySettingsProject({ projectId, actions, scopeOptions, requirements,
         {selection === 'requirements' ? requirements : draft === undefined ? bodyRead === undefined && <EmptyState icon={<IconArchiveOutlineRegular size={32} />} title={copy('p3.memory.detailEmpty')} description={copy('p3.memory.detailEmptyDescription')} /> : <>
           {!editing && current !== undefined ? <article className="dsp-memory-reading">
             <header className="dsp-memory-detail-heading"><div><h3 ref={readingTitle} tabIndex={-1}>{draft.title}</h3><p className="dsp-memory-item-meta"><Tag tone="neutral">{typeLabel(draft.type, copy)}</Tag><span>{copy('p3.memory.scopeValue', { scope: scopeLabel(draft.scope, copy) })}{draft.scope.kind === 'project' ? '' : ` · ${draft.scope.kind === 'session' ? draft.scope.sessionIds.map(id => scopeOptions?.session.find(item => item.id === id)?.label ?? id).join(copy("p5.common.listSeparator")) : scopeTargets(draft.scope)}`}</span><time dateTime={current.updatedAt} title={current.updatedAt}>{copy('p3.memory.updated')}{formatUiDate(current.updatedAt, copy)}</time></p></div><Button ref={editEntry} variant="ghost" size="md" type="button" disabled={busy} onClick={() => { editorEntryFocus.current = true; setPane('detail'); setEditing(true); setNotice('') }}>{copy('p3.memory.edit')}</Button></header>
-            {draft.scope.kind === 'work' && <p className="projects-ui__field-status" role="alert">{LEGACY_MEMORY_SCOPE_NOTICE}{copy('p3.memory.legacyTargets', { targets: draft.scope.workIds.join(copy("p5.common.listSeparator")) })}</p>}
             <div className="dsp-memory-body" aria-label={copy('p3.memory.savedBody')}>{draft.body}</div>
             <details className="dsp-settings-help"><summary>{copy('p3.memory.summaryDetails')}</summary><p>{draft.summary}</p><p>{typeLabel(draft.type, copy)} · {natureLabel(draft.nature, copy)}</p></details>
           </article> : <form ref={editor} className="dsp-memory-edit-form" onSubmit={event => { void save(event) }}>
             <fieldset disabled={busy}><legend>{current === undefined ? copy('p3.memory.add') : copy('p3.memory.editTitle', { title: current.title })}</legend><small>{copy(writeUnconfirmed ? 'p3.memory.writeUnconfirmed' : draftState.dirty ? 'p3.memory.unsaved' : 'p3.memory.editing')}</small>
               <label className="dsp-field">{copy('p3.memory.scope')}<Select aria-label={copy('p3.memory.scope')} value={draft.scope.kind} onValueChange={value => { setScopeTargetsError(false); patch({ scope: scopeWithTargets(value as MemoryScope['kind'], '') }) }}>
-                {draft.scope.kind === 'work' && <option value="work" disabled>{copy('p3.memory.scope.work')}</option>}
                 <option value="project">{copy('p3.memory.scope.project')}</option><option value="session">{copy('p3.memory.scope.session')}</option><option value="file">{copy('p3.memory.scope.fileOrDirectory')}</option><option value="topic">{copy('p3.memory.scope.topic')}</option>
               </Select></label>
-              {draft.scope.kind === 'work' && <p className="projects-ui__field-status" role="alert">{LEGACY_MEMORY_SCOPE_NOTICE}{copy('p3.memory.legacyTargets', { targets: draft.scope.workIds.join(copy("p5.common.listSeparator")) })}</p>}
               {draft.scope.kind === 'session' && <label className="dsp-field">{copy('p3.memory.targets')}<Select ref={scopeTargetsField} className="dsp-memory-targets" aria-label={copy('p3.memory.targets')} multiple required value={scopeTargets(draft.scope).split('\n').filter(Boolean)}
                 aria-invalid={scopeTargetsError || undefined} aria-describedby={scopeTargetsError ? scopeTargetsErrorId : undefined}
                 onInvalid={event => { if (event.currentTarget.validity.valueMissing) setScopeTargetsError(true) }}
@@ -424,7 +421,7 @@ function MemorySettingsProject({ projectId, actions, scopeOptions, requirements,
                 <label className="dsp-field">{copy('p3.memory.type')}<Select aria-label={copy('p3.memory.type')} value={draft.type} onValueChange={value => { const type = value as MemoryType; patch({ type, ...(type === 'rule' ? { nature: 'confirmed' as const } : {}) }) }}>{memoryTypes.map(type => <option key={type} value={type}>{typeLabel(type, copy)}</option>)}</Select></label>
                 <label className="dsp-field">{copy('p3.memory.nature')}<Select aria-label={copy('p3.memory.nature')} value={draft.nature} onValueChange={value => patch({ nature: value as MemoryDraft['nature'] })}><option value="confirmed">{copy('p3.memory.nature.confirmed')}</option><option value="verified" disabled={draft.type === 'rule'}>{copy('p3.memory.nature.verified')}</option><option value="unverified" disabled={draft.type === 'rule'}>{copy('p3.memory.nature.unverified')}</option></Select></label>
               </div>
-              <div className="dsp-settings-actions"><Button variant="outline" size="md" type="button" onClick={cancelEditor}>{copy(current === undefined ? 'p3.memory.cancelAdd' : 'p3.memory.cancelEdit')}</Button><Button variant="primary" size="md" type="submit" disabled={draft.scope.kind === 'work'} icon={busy ? <StateDot state="ongoing" /> : undefined}>{copy(busy ? 'p3.memory.processing' : 'p3.memory.save')}</Button></div>
+              <div className="dsp-settings-actions"><Button variant="outline" size="md" type="button" onClick={cancelEditor}>{copy(current === undefined ? 'p3.memory.cancelAdd' : 'p3.memory.cancelEdit')}</Button><Button variant="primary" size="md" type="submit" icon={busy ? <StateDot state="ongoing" /> : undefined}>{copy(busy ? 'p3.memory.processing' : 'p3.memory.save')}</Button></div>
             </fieldset>
           </form>}
           {sourceSection}
@@ -500,7 +497,6 @@ function sourceLabel(source: StoredMemorySource, copy: ProjectsTranslate): strin
     case 'communication-part': return copy('p3.memory.source.locator.communication', { hostSessionId: source.holder.hostSessionId, deliveryId: source.deliveryId, partId: source.partId, version: source.snapshotVersion })
     case 'message': return copy('p3.memory.source.locator.message', { hostSessionId: source.hostSessionId, messageId: source.messageId })
     case 'tool': return copy('p3.memory.source.locator.tool', { hostSessionId: source.hostSessionId, toolCallId: source.toolCallId })
-    case 'record': return copy('p3.memory.source.locator.record', { recordKind: source.recordKind, recordId: source.recordId, revision: source.revision })
     case 'file': return copy('p3.memory.source.locator.file', { path: source.path, locator: source.locator === undefined ? '' : ` · ${source.locator}` })
     case 'settings': return copy('p3.memory.source.locator.settings', { changeId: source.changeId })
   }

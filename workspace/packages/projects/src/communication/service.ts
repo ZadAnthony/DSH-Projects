@@ -10,7 +10,7 @@ import { CommunicationOperationRepository, communicationOperationConflict, type 
 import { CommunicationTranscript, CommunicationPreparedSaveError } from './transcript.ts';
 import { CommunicationQuery } from './query.ts';
 import { NativeInputPort } from './native-input.ts';
-import { durableMutationDetails } from '../metadata-files.ts';
+import { durableMutationDetails } from '../shared/metadata-files.ts';
 export interface CommunicationAccess {
   readonly projectId: string;
   readonly sender: CommunicationEndpoint;

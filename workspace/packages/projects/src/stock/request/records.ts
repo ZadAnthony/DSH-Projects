@@ -1,14 +1,14 @@
 /** Small run facts and explicit, owner-bound references to complete request evidence. */
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { RequestMessage } from '@deepseek-ai/dsh-llm'
-import type { ProjectPayloadReference, ProjectLegacyRecordReference } from '../persistence/types.ts'
+import type { ProjectPayloadReference } from '../persistence/types.ts'
 import type { ProjectRequestSnapshot, ProjectPresetIdentity } from './dispatch.ts'
 import type { RequestDispatchData, RequestOmissionRelation } from './types.ts'
-import { nativeSourceDigest } from '../../native-source-host.ts'
+import { nativeSourceDigest } from '../../shared/native-source-host.ts'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
-import type { MemoryIndexDeliveryState } from '../../memory-index-delivery.ts'
+import type { MemoryIndexDeliveryState } from '../../memory/memory-index-delivery.ts'
 
-export type ProjectRequestReference = ProjectPayloadReference | ProjectLegacyRecordReference
+export type ProjectRequestReference = ProjectPayloadReference
 export interface ProjectRequestPayload { request: ProjectRequestSnapshot; context?: RequestDispatchData; preset?: ProjectPresetIdentity }
 export interface ProjectRequestPayloadStore {
   stagePayload(id: Session['id'], input: { codec: string; value: unknown; capture?: (value: unknown) => void }): ProjectPayloadReference
@@ -29,7 +29,7 @@ export interface ProjectRequestRuntimeFacts {
   readonly evaluations: readonly { readonly messageId: string; readonly attemptId: string; readonly inputIndex: number }[]
 }
 interface ReferencedDispatch {
-  version: 2; representation: 'recorded' | 'legacy-derived'; dispatchId: string; prefixLength: number
+  version: 2; representation: 'recorded'; dispatchId: string; prefixLength: number
   payload: ProjectRequestReference; facts: ProjectRequestRuntimeFacts; preset?: ProjectPresetIdentity
 }
 export interface ProjectRequestDispatchV2 extends ReferencedDispatch { turn: number; step: number; attempt: number }
@@ -40,13 +40,13 @@ declare module '@deepseek-ai/dsh-session/types' {
     'projects/auxiliary-dispatch-v2': ProjectAuxiliaryDispatchV2
   }
 }
-export type ConversationDispatchEvent = SessionEvent<'projects/request-dispatch'> | SessionEvent<'projects/request-dispatch-v2'>
-export type AnyDispatchEvent = ConversationDispatchEvent | SessionEvent<'projects/auxiliary-dispatch'> | SessionEvent<'projects/auxiliary-dispatch-v2'>
+export type ConversationDispatchEvent = SessionEvent<'projects/request-dispatch-v2'>
+export type AnyDispatchEvent = ConversationDispatchEvent | SessionEvent<'projects/auxiliary-dispatch-v2'>
 export function isProjectConversationDispatch(event: SessionEvent): event is ConversationDispatchEvent {
-  return event.type === 'projects/request-dispatch' || event.type === 'projects/request-dispatch-v2'
+  return event.type === 'projects/request-dispatch-v2'
 }
-export function isProjectAuxiliaryDispatch(event: SessionEvent): event is SessionEvent<'projects/auxiliary-dispatch'> | SessionEvent<'projects/auxiliary-dispatch-v2'> {
-  return event.type === 'projects/auxiliary-dispatch' || event.type === 'projects/auxiliary-dispatch-v2'
+export function isProjectAuxiliaryDispatch(event: SessionEvent): event is SessionEvent<'projects/auxiliary-dispatch-v2'> {
+  return event.type === 'projects/auxiliary-dispatch-v2'
 }
 export function projectRequestFacts(payload: ProjectRequestPayload, deliveredBefore?: Pick<ReadonlySet<string>, 'has'>): ProjectRequestRuntimeFacts {
   const { request, context } = payload
@@ -70,20 +70,11 @@ export function projectRequestFacts(payload: ProjectRequestPayload, deliveredBef
     }), omissions: context?.omissions ?? [], deliveries, memoryCatalogs, evaluations }
 }
 export function dispatchFacts(event: AnyDispatchEvent): ProjectRequestRuntimeFacts {
-  return event.type === 'projects/request-dispatch' || event.type === 'projects/auxiliary-dispatch' ? projectRequestFacts(event.data) : event.data.facts
-}
-/** Does not rewrite old storage. The seed explicitly identifies its different run representation. */
-export function transformProjectDispatchForRun(event: SessionEvent, legacy: ProjectLegacyRecordReference): SessionEvent {
-  if (event.type !== 'projects/request-dispatch' && event.type !== 'projects/auxiliary-dispatch') return event
-  if (legacy.seq !== event.seq || legacy.type !== event.type || legacy.time !== event.time || legacy.eventDigest !== nativeSourceDigest(event)) throw new Error('PROJECT_REQUEST_LEGACY_LOCATOR_MISMATCH')
-  const { request: _request, context: _context, ...identity } = event.data
-  return { ...event, type: event.type === 'projects/request-dispatch' ? 'projects/request-dispatch-v2' : 'projects/auxiliary-dispatch-v2',
-    data: { ...identity, version: 2, representation: 'legacy-derived', payload: { ...legacy, codec: 'projects-request/v1' }, facts: projectRequestFacts(event.data) } } as SessionEvent
+  return event.data.facts
 }
 export async function readProjectDispatch(session: Session, event: AnyDispatchEvent, store: ProjectRequestPayloadStore, signal?: AbortSignal): Promise<ProjectRequestPayload> {
   signal?.throwIfAborted()
   try {
-    if (event.type === 'projects/request-dispatch' || event.type === 'projects/auxiliary-dispatch') return event.data
     const value = await store.readPayload(session.id, event.data.payload, { signal })
     if (value === null || typeof value !== 'object' || Array.isArray(value) || !('request' in value)) throw new Error('PROJECT_REQUEST_PAYLOAD_INVALID')
     const payload = value as ProjectRequestPayload
@@ -137,7 +128,6 @@ export function applyProjectRequestProjection(session: Session, event: SessionEv
   if (event.seq <= projection.throughSeq) return
   projection.throughSeq = event.seq
   if (!isProjectConversationDispatch(event)) return
-  if (event.type !== 'projects/request-dispatch-v2') throw new Error('PROJECT_REQUEST_RUN_PROJECTION_REQUIRES_REFERENCE')
   const facts = dispatchFacts(event)
   projection.latest = event
   projection.memorySupplyRevision++
@@ -212,7 +202,6 @@ export function captureProjectDispatch<T>(session: Session, dispatchId: string, 
 }
 /** Only valid during the exact synchronous Session append observer, never a retained payload cache. */
 export function currentProjectDispatchCapture(session: Session, event: AnyDispatchEvent): ProjectRequestPayload | undefined {
-  if (event.type === 'projects/request-dispatch' || event.type === 'projects/auxiliary-dispatch') return event.data
   const capture = captures.get(session)
   return capture?.dispatchId === event.data.dispatchId ? capture.payload : undefined
 }

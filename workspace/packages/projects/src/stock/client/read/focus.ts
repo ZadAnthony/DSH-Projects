@@ -5,9 +5,9 @@ import type { SessionFace, SessionBinding } from '@deepseek-ai/dsh-api-session-c
 import type { ChatSnapshot } from '../compat/chat/client/contract/snapshot.ts'
 import type { ChatNode } from '../compat/chat/client/contract/chat-nodes.ts'
 import type { ToolCallBlock } from '@deepseek-ai/dsh-client-ui-chat/client'
-import type { NativeProjectSource, NativeProjectSourceRead, NativeProjectSourceItem, NativeEventSource } from '../../../source-types.ts'
+import type { NativeProjectSource, NativeProjectSourceRead, NativeProjectSourceItem, NativeEventSource } from '../../../shared/source-types.ts'
 import { assertProjectFileBinding, sameProjectFileBinding, type ProjectFileBinding } from './file-reader.ts'
-import { canonicalSourceJson } from '../../../native-source.ts'
+import { canonicalSourceJson } from '../../../shared/native-source.ts'
 import { projectSha256 } from './sha256.ts'
 
 export interface ProjectFocusRequest {

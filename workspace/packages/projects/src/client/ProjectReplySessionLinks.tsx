@@ -1,6 +1,6 @@
 /** Project-owned navigation around the unchanged host Markdown renderer. */
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from 'react'
-import { isReplySessionLinkDestination, parseReplySessionLink, type ReplySessionLinkTarget } from '../reply-session-links.ts'
+import { isReplySessionLinkDestination, parseReplySessionLink, type ReplySessionLinkTarget } from '../shared/reply-session-links.ts'
 import { projectCopy, type ProjectsTranslate } from './ui/copy.ts'
 import css from './ProjectReplySessionLinks.module.css'
 

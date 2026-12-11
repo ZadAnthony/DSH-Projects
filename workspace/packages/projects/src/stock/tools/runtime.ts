@@ -11,10 +11,22 @@ import type { ProjectInvocationPort } from '../project-ports.ts'
 import type { ProjectDriverPersistence } from '../request/dispatch.ts'
 import { appendProjectRecording, flushProjectRecording } from '../recording/index.ts'
 import type { ProjectExecutionIdentity } from '../recording/events.ts'
+import { emitProjectObservability, hasProjectObservabilitySink } from '../observability.ts'
 
-interface Binding { agent: Agent; callSeq: number; persistence: ProjectDriverPersistence }
+interface Binding {
+  agent: Agent
+  callSeq: number
+  persistence: ProjectDriverPersistence
+  projectId?: string
+  logicalSessionId?: string
+  role?: 'work' | 'memory' | 'manager'
+  turn?: number
+  step?: number
+  requestId?: string
+}
 interface Invocation extends Binding {
   invocationId: string; parentInvocationId?: string
+  startedAtMs: number
   source: ToolInvocationSource
   nestedStarts: Map<string, SessionEvent<'tool/ptc-dispatch-start'>[]>
 }
@@ -55,7 +67,7 @@ export function bindProjectToolToken(exec: Readonly<ToolExecution>): void {
     rootCallId: exec.rootCallId,
   })
   invocations.set(exec.token, {
-    ...binding, callSeq, source, invocationId: randomUUID(), nestedStarts: new Map(),
+    ...binding, callSeq, source, invocationId: randomUUID(), startedAtMs: Date.now(), nestedStarts: new Map(),
     ...parent ? { parentInvocationId: parent.invocationId } : {},
   })
   invocationSources.set(exec, source)
@@ -124,6 +136,31 @@ export class ProjectToolRuntime extends ToolsService {
         appendProjectRecording(invocation.agent.session, invocation.persistence, 'projects/tool-execution-final', {
           ...identity(exec, invocation), result: result as unknown as JsonValue,
         })
+        if (hasProjectObservabilitySink(this.ctx)) {
+          const endedAtMs = Date.now()
+          const errorCode = result.isError ? result.error.info?.code : undefined
+          emitProjectObservability(this.ctx, {
+            kind: 'tool.invocation',
+            timestampMs: endedAtMs,
+            ...(invocation.projectId === undefined ? {} : { projectId: invocation.projectId }),
+            ...(invocation.logicalSessionId === undefined ? {} : { logicalSessionId: invocation.logicalSessionId }),
+            carrierId: invocation.agent.session.id,
+            ...(invocation.role === undefined ? {} : { role: invocation.role }),
+            ...(invocation.turn === undefined ? {} : { turn: invocation.turn }),
+            ...(invocation.step === undefined ? {} : { step: invocation.step }),
+            ...(invocation.requestId === undefined ? {} : { requestId: invocation.requestId }),
+            invocationId: invocation.invocationId,
+            ...(invocation.parentInvocationId === undefined ? {} : { parentInvocationId: invocation.parentInvocationId }),
+            callId: String(exec.callId),
+            rootCallId: String(exec.rootCallId),
+            toolName: exec.name,
+            startedAtMs: invocation.startedAtMs,
+            durationMs: Math.max(0, endedAtMs - invocation.startedAtMs),
+            isError: result.isError,
+            ...(errorCode === undefined ? {} : { errorCode }),
+            concludesTurn: result.concludesTurn === true,
+          })
+        }
       } catch (error) {
         invocation ??= invocations.get(exec.token)
         invocation?.persistence.fail(error)

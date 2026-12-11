@@ -1,8 +1,8 @@
 import { readFile, realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
-import { decodeNativeProjectSource } from '../../native-source.ts'
-import { withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../metadata-files.ts'
+import { decodeNativeProjectSource } from '../../shared/native-source.ts'
+import { withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../shared/metadata-files.ts'
 
 import type { OverviewBlockInput, OverviewDocument, OverviewDocumentRead, OverviewSourceRef } from './contract.ts'
 

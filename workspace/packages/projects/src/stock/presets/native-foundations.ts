@@ -26,7 +26,7 @@ const FOUNDATION_MODULES = new Set([
   '@deepseek-ai/dsh-tool-subagent/model-selection-settings',
   '@deepseek-ai/dsh-ptc-runtime-node', '@deepseek-ai/dsh-tool-call-timeout-policy',
   '@deepseek-ai/dsh-spill-local', '@deepseek-ai/dsh-spill-policy',
-  '@deepseek-ai/dsh-session-checkpoint-policy', '@deepseek-ai/dsh-compaction-image-offload',
+  '@deepseek-ai/dsh-session-checkpoint-policy', '@deepseek-ai/dsh-compaction-tool-result-pruner', '@deepseek-ai/dsh-compaction-image-offload',
   '@deepseek-ai/dsh-repeat-tool-reminder', '@deepseek-ai/dsh-web',
   '@deepseek-ai/dsh-workspace-changes',
   '@deepseek-ai/dsh-session-reference', '@deepseek-ai/dsh-file-reference-local',

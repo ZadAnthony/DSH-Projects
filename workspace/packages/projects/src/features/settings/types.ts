@@ -1,5 +1,5 @@
-import type { RootWriteScope } from '../../metadata-contract.ts'
-import { durableMutationDetails } from '../../metadata-errors.ts'
+import type { RootWriteScope } from '../../shared/metadata-contract.ts'
+import { durableMutationDetails } from '../../shared/metadata-errors.ts'
 import type { ModelCatalog, ModelSelection } from '@deepseek-ai/dsh-api-session-controller/types'
 
 /** 直接消费 DSH 目录；本模块不维护自己的模型目录或当前会话模型。 */

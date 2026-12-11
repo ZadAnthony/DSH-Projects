@@ -12,6 +12,7 @@ import ProjectToolRuntime, { ProjectNativeToolExecutor } from './tools/index.ts'
 import { createProjectsHostPorts, installProjectsReadOnlyHostCapabilities, ProjectsLlmRuntime, type ProjectsHostPorts } from './host-ports.ts'
 import { ProjectsPresetLoader, type InstalledProjectsPreset } from './presets/loader.ts'
 import { ProjectsAgentPresetRegistry, type ProjectsPresetPublication, type ProjectsPresetRequestLease } from './presets/revisions.ts'
+import { registerProjectObservabilitySink, type ProjectObservabilitySink } from './observability.ts'
 
 export interface ProjectsGraphCloseOwner {
   readonly name: string
@@ -35,6 +36,8 @@ export interface ProjectsRuntimeGraphConfig {
   readonly hostPorts?: ProjectsHostPorts
   /** A containing plugin may own the single ordered façade → graph cleanup. */
   readonly registerRootCleanup?: boolean
+  /** Optional zero-side-effect baseline observability sink for Step 2 metrics collection. */
+  readonly observabilitySink?: ProjectObservabilitySink
 }
 
 export interface ProjectsConfigurationTransaction {
@@ -77,6 +80,7 @@ export async function createProjectsRuntimeGraph(
   const snapshot = await ports.preset.capture(config.presetId)
   const runtimeConfiguration = ports.runtimeConfiguration?.() ?? { tools: {}, systemPrompt: {} }
   const ctx = new Context()
+  if (config.observabilitySink !== undefined) registerProjectObservabilitySink(ctx, config.observabilitySink)
   const startup = new AbortController()
   const startupSignal = config.startupSignal === undefined ? startup.signal : AbortSignal.any([startup.signal, config.startupSignal])
   ctx.baseUrl = snapshot.tree.baseUrl

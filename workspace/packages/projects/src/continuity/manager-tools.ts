@@ -1,23 +1,22 @@
 /** Read-only manager tool installation; actual history and current values retain their owners. */
-import { ToolReadPager } from '../tool-read-pages.ts'
+import { ToolReadPager } from '../sources/tool-read-pages.ts'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { defineTool, ToolArgsError, validateJsonSchemaValue, type ObjectJsonSchema, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { jsonOutputSpec, strictTool } from '../sources/tool-result-retention.ts'
+import { defineTool, ToolArgsError, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { estimateContent } from '@deepseek-ai/dsh-token-meter/estimate'
-import { installProjectHistoryTools, type HistoryArgs } from '../project-tools.ts'
-import { finalizeProjectHistoryContentPage, type ProjectHistoryContentPage, type ProjectHistoryContentRequest } from '../project-history.ts'
-import type { ProjectHistorySearchRequest, ProjectHistorySearchResult, ProjectHistoryReadRequest, ProjectHistoryReadResult } from '../project-history-types.ts'
+import { installProjectHistoryTools, type HistoryArgs } from '../harness/project-tools.ts'
+import { finalizeProjectHistoryContentPage, type ProjectHistoryContentPage, type ProjectHistoryContentRequest } from '../sources/project-history.ts'
+import type { ProjectHistorySearchRequest, ProjectHistorySearchResult, ProjectHistoryReadRequest, ProjectHistoryReadResult } from '../sources/project-history-types.ts'
 import type { CommunicationContentBudget } from '../communication/content-types.ts'
 import type { OverviewContext } from '../features/overview/contract.ts'
-import type { MemoryAccessRequest } from '../memory-service.ts'
-import type { MemorySnapshot, ProjectMemory } from '../memory-types.ts'
-import { MEMORY_CURRENT_AUTHORITY } from '../memory-authority.ts'
-import { LEGACY_MEMORY_SCOPE_NOTICE } from '../memory-types.ts'
+import type { MemoryAccessRequest } from '../memory/memory-service.ts'
+import { MEMORY_CURRENT_AUTHORITY, type MemorySnapshot, type ProjectMemory } from '../memory/memory-types.ts'
 import type { EvaluationEnvelope } from './types.ts'
-import type { SourceRef } from '../records-types.ts'
+import type { SourceRef } from '../records/records-types.ts'
 import { assertManagerJsonBudget, MANAGER_INPUT_POINTS } from './manager-input.ts'
-import { historyResultForModel } from '../model-visible-content.ts'
-import { projectMemoryRepresentation } from '../memory-result-representation.ts'
+import { historyResultForModel } from '../sources/model-visible-content.ts'
+import { projectMemoryRepresentation } from '../memory/memory-result-representation.ts'
 
 /** One set constrains both the final schema and every execution, including late registrations. */
 export const MAIN_SESSION_MANAGER_TOOLS: ReadonlySet<string> = new Set(['project_history', 'project_overview_read', 'project_memory_list', 'project_memory_read'])
@@ -65,7 +64,7 @@ export interface MainManagerToolScope {
 export function installMainManagerTools(agent: Agent, authorize: (exec: ToolRunContext) => Promise<MainManagerToolScope>, context: MainManagerContextPorts): () => void {
   const pager = new ToolReadPager(agent)
   const disposers: Array<() => unknown> = [() => pager.clear()]
-  const output = { schema: { type: 'json' as const }, render: (_args: unknown, value: JsonValue) => [{ type: 'text' as const, text: JSON.stringify(value) }] }
+  const output = jsonOutputSpec()
   const bounded = (tool: ToolDefinition): ToolDefinition => ({ ...tool, execute: async (args, exec) => {
     const value = await tool.execute(args, exec), scope = await authorize(exec)
     return json(scope.retain(value))
@@ -97,21 +96,20 @@ export function installMainManagerTools(agent: Agent, authorize: (exec: ToolRunC
         return { page: value as ProjectHistoryContentPage, finalize: retained => typeof value === 'object' && value !== null && 'format' in value && value.format === page.format ? finalizeProjectHistoryContentPage(value as ProjectHistoryContentPage, retained, budget) : [...retained] }
       },
     }, async (value, exec) => json((await authorize(exec)).retain(value))))
-    disposers.push(agent.ctx.tools.register(bounded(strict(pager.wrap(defineTool({ name: 'project_overview_read',
+    disposers.push(agent.ctx.tools.register(bounded(strictTool(pager.wrap(defineTool({ name: 'project_overview_read',
       description: '只读本项目当前看板正文及区块来源、更新时间和读取时间；不展开引用原文、不读取执行会话、不唤醒或修改任何对象。看板不是实时事实或新授权，引用入口不是已读原文。读取失败保持真实失败。',
       parameters: {}, output, execute: async (_args, exec) => { const scope = await authorize(exec); return json(await context.overview(scope.projectId, exec.signal)) },
     }))))))
-    disposers.push(agent.ctx.tools.register(bounded(strict(pager.wrap(defineTool({ name: 'project_memory_list',
+    disposers.push(agent.ctx.tools.register(bounded(strictTool(pager.wrap(defineTool({ name: 'project_memory_list',
       description: '只读本项目当前完整共享记忆索引及读取/同步限制。全部正文按需使用project_memory_read；索引、摘要和来源入口不等于已读原文，不读取执行会话历史，也不保存或整理记忆。',
       parameters: {}, output, execute: async (_args, exec) => { const scope = await authorize(exec)
         return json(projectMemoryRepresentation(scope.projectId, 'project_memory_list', await context.memoryList(request(scope, exec)), false)) },
     }))))))
-    disposers.push(agent.ctx.tools.register(bounded(strict(pager.wrap(defineTool({ name: 'project_memory_read',
+    disposers.push(agent.ctx.tools.register(bounded(strictTool(pager.wrap(defineTool({ name: 'project_memory_read',
       description: '使用当前本项目索引中的memory_id读取该主题当前正文、适用范围、版本和来源。不存在或撤回如实返回；历史work范围不扩大为当前约定。引用来源只是入口，核原话须用本主会话project_history，不能沿引用扩权读取执行会话。此工具没有写操作。',
       parameters: { memory_id: { type: 'string', required: true } }, output, execute: async (args, exec) => {
         const scope = await authorize(exec), memory = await context.memoryRead(request(scope, exec), args.memory_id)
-        return json(memory === undefined ? { unavailable: true, guidance: MEMORY_CURRENT_AUTHORITY } : { ...memory, guidance: MEMORY_CURRENT_AUTHORITY,
-          ...(memory.scope.kind === 'work' ? { limitation: LEGACY_MEMORY_SCOPE_NOTICE } : {}) })
+        return json(memory === undefined ? { unavailable: true, guidance: MEMORY_CURRENT_AUTHORITY } : { ...memory, guidance: MEMORY_CURRENT_AUTHORITY })
       },
     }))))))
   } catch (error) { for (const dispose of disposers.toReversed()) dispose(); throw error }
@@ -147,12 +145,4 @@ function historyPreparation(value: unknown): JsonValue {
   const prepared = historyResultForModel(value)
   assertManagerJsonBudget(prepared, 24_576)
   return json(prepared)
-}
-function strict(tool: ToolDefinition): ToolDefinition {
-  const parameters: ObjectJsonSchema = { ...tool.parameters, type: 'object', additionalProperties: false }
-  return { ...tool, parameters: { ...parameters }, execute: (args, exec) => {
-    const violations = validateJsonSchemaValue(parameters, args, '')
-    if (violations.length > 0) throw new ToolArgsError(violations)
-    return tool.execute(args, exec)
-  } }
 }

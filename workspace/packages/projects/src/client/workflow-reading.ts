@@ -1,4 +1,4 @@
-import type { LibraryOpenResult } from '../library-contract.ts'
+import type { LibraryOpenResult } from '../library/library-contract.ts'
 import type { LibrarySelection } from './library/index.ts'
 import type { ProjectConversationFileRequest } from './workflow-navigation.ts'
 

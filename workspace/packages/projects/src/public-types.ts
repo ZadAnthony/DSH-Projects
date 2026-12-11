@@ -1,18 +1,17 @@
-export type { ProjectMemoryNotice } from './memory-notices.ts'
 /** 浏览器安全的当前项目合同；原聊天与文件仍由各自原生 owner 持有。 */
 import type {} from '@deepseek-ai/dsh-typert-protocol'
-import type { ProjectSessionSourceLifecycle, ProjectWorkSessionRole } from './records-types.ts'
-import type { SaveMemoryInput, StoredMemorySource, MemorySettingsActions } from './memory-types.ts'
-import type { NativeEventSource, NativeProjectSource, NativeProjectSourceItem, NativeProjectSourceRead, NativeProjectFailureInput } from './source-types.ts'
-import type { ProjectHistorySearchRequest, ProjectHistoryReadRequest } from './project-history-types.ts'
+import type { ProjectSessionSourceLifecycle, ProjectWorkSessionRole } from './records/records-types.ts'
+import type { SaveMemoryInput, StoredMemorySource, MemorySettingsActions } from './memory/memory-types.ts'
+import type { NativeEventSource, NativeProjectSource, NativeProjectSourceItem, NativeProjectSourceRead, NativeProjectFailureInput } from './shared/source-types.ts'
+import type { ProjectHistorySearchRequest, ProjectHistoryReadRequest } from './sources/project-history-types.ts'
 import type {
   ProjectLifecycleSessionOutcome,
   ProjectLifecycleStage,
-} from './lifecycle-types.ts'
+} from './core/lifecycle-types.ts'
 
-export type * from './library-contract.ts'
-export type * from './memory-types.ts'
-export type * from './project-history-types.ts'
+export type * from './library/library-contract.ts'
+export type * from './memory/memory-types.ts'
+export type * from './sources/project-history-types.ts'
 export type * from './features/overview/contract.ts'
 export type * from './features/settings/types.ts'
 export type * from './features/usage/contract.ts'
@@ -29,7 +28,7 @@ export type {
   ProjectLifecycleSessionOutcome,
   ProjectLifecycleStage,
   ProjectSessionQuiescence,
-} from './lifecycle-types.ts'
+} from './core/lifecycle-types.ts'
 
 declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
@@ -58,7 +57,7 @@ export interface RenameExecutionSessionResult {
 }
 
 export interface WorkspaceReference { readonly path: string }
-export type { ProjectSessionRole, ProjectWorkSessionRole } from './records-types.ts'
+export type { ProjectSessionRole, ProjectWorkSessionRole } from './records/records-types.ts'
 export type ProjectSourceRef = NativeProjectSource
 export type ProjectNativeSourceItem = NativeProjectSourceItem
 export type ProjectNativeSourceRead = NativeProjectSourceRead
@@ -84,8 +83,8 @@ export interface ProjectMemorySourceView {
   readonly partial?: true
   readonly limitations?: readonly string[]
 }
-export type ProjectMemorySourceContentRequest = import('./native-content-types.ts').NativeContentRequest | import('./communication/content-types.ts').CommunicationContentRequest
-export type ProjectMemorySourceContentPage = import('./native-content-types.ts').NativeContentPage | import('./communication/content-types.ts').CommunicationContentPage
+export type ProjectMemorySourceContentRequest = import('./shared/native-content-types.ts').NativeContentRequest | import('./communication/content-types.ts').CommunicationContentRequest
+export type ProjectMemorySourceContentPage = import('./shared/native-content-types.ts').NativeContentPage | import('./communication/content-types.ts').CommunicationContentPage
 export interface ReadMemorySourceContentRequest { readonly projectId: string; readonly content: ProjectMemorySourceContentRequest }
 export interface ProjectMemorySettingsActions extends MemorySettingsActions {
   readSourceEvidence?(source: StoredMemorySource): Promise<ProjectMemorySourceView>
@@ -118,7 +117,7 @@ export interface ProjectInvocationInput {
 }
 
 export interface ProjectRecord {
-  readonly sourceLifecycle?: import("./records-types.ts").ProjectSourceLifecycle
+  readonly sourceLifecycle?: import("./records/records-types.ts").ProjectSourceLifecycle
   readonly id: string
   readonly name: string
   readonly workspace?: WorkspaceReference
@@ -138,7 +137,6 @@ export interface ProjectSessionRecord {
     readonly sessionCreatedAt?: number
     readonly isCurrent: boolean
     readonly sourceKind: 'available' | 'deleting' | 'partial' | 'deleted'
-    readonly lifecycleTimeBasis?: 'project-deletion'
     readonly closed?: { readonly confirmedAt: string; readonly reason: 'ended' | 'retired' }
   }[]
   readonly archived: boolean
@@ -149,21 +147,6 @@ export interface ProjectSessionRecord {
   readonly updatedAt: string
 }
 
-/** 消息运输事实，不表示业务完成或核对通过。 */
-export interface ProjectDeliveryRecord {
-  readonly historical: true
-  readonly id: string
-  readonly intent: 'assign' | 'change' | 'report' | 'question' | 'coordination' | 'continue'
-  readonly senderSessionId: string
-  readonly targetSessionId: string
-  readonly sources: readonly NativeProjectSource[]
-  readonly nativeMessageId?: string
-  readonly continuesDeliveryId?: string
-  readonly dispatch: 'notDelivered' | 'delivered'
-  readonly processing: 'pending' | 'claimed' | 'responded' | 'discardedUnrun'
-  readonly createdAt: string
-  readonly updatedAt: string
-}
 export type ProjectNavigationTarget = {
   readonly kind: 'main' | 'execution'
   readonly sessionId: string
@@ -177,12 +160,11 @@ export type ProjectSummary = ProjectRecord
 export type { ProjectSessionSourceLifecycle, SessionCleanupProgress, SessionCleanupFailure,
   SessionImageDeletion, SessionImageDeletionResult, SessionImageDeletionRef,
   SessionOwnedDeletion, SessionOwnedDeletionMember, SessionOwnedSessionHeader,
-  SessionOwnedCleanupProgress, SessionOwnedDeletedSources } from './records-types.ts'
+  SessionOwnedCleanupProgress, SessionOwnedDeletedSources } from './records/records-types.ts'
 
 /** A processing result has no native open target or conversation reference. */
 export interface ProjectSessionDeletionResult {
   readonly hostSessionId?: string
-  readonly lifecycleTimeBasis?: 'project-deletion'
   readonly id: string
   readonly projectId: string
   readonly title: string
@@ -201,7 +183,6 @@ export interface ProjectUnavailableSource {
 export interface ProjectDetail {
   readonly project: ProjectRecord
   readonly sessions: readonly ProjectSessionRecord[]
-  readonly deliveries: readonly ProjectDeliveryRecord[]
   readonly deletionResults: readonly ProjectSessionDeletionResult[]
   readonly unavailableSources: readonly ProjectUnavailableSource[]
   /** 仅当次接手未固定模型的来源；不改变持久来源状态。 */
@@ -255,7 +236,7 @@ export interface ProjectLifecycleActionResult {
   readonly message: string
 }
 
-export type { ProjectSourceLifecycle } from './records-types.ts'
+export type { ProjectSourceLifecycle } from './records/records-types.ts'
 export interface DeleteExecutionSessionRequest { readonly projectId:string; readonly sessionId:string; readonly expectedRevision:number }
 export interface DeleteProjectRequest { readonly projectId:string; readonly expectedRevision:number }
 export interface ProjectDeletionActionResult {

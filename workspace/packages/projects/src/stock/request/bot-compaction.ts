@@ -42,11 +42,14 @@ export function installBotCompaction(ctx: Context, agent: Agent, options: {
       return undefined
     }
   }
+  const compactionDirective = () => [
+    'Native compaction auxiliary request. Produce only the Markdown checkpoint required by the final compaction instruction; do not call tools or perform normal bot decisions, writes or settlement in this auxiliary request.',
+    options.checkpoint(),
+  ].filter(Boolean).join('\n\n')
   ctx.effect(() => onProjectRequestPrepare(agent, async (payload, previous) => {
-    if (payload.purpose === 'compaction') return { ...previous,
-      currentRequirements: [previous?.currentRequirements,
-        'Native compaction auxiliary request. Produce only the Markdown checkpoint required by the final compaction instruction; do not call tools or perform normal bot decisions, writes or settlement in this auxiliary request.',
-        options.checkpoint()].filter(Boolean).join('\n\n') }
+    // Keep the conversation system prompt intact for prefix KV cache reuse;
+    // the bot compaction directive is appended to the final user suffix instead.
+    if (payload.purpose === 'compaction') return previous
     // Cold/close-only carriers have no prepared route and resolve nothing.
     if (payload.config === undefined) return previous
     const budget = budgetFor(payload.config, payload.context)
@@ -58,6 +61,7 @@ export function installBotCompaction(ctx: Context, agent: Agent, options: {
         const installed = fiber.ctx.compaction
         if (!(installed instanceof ProjectsCompactionEngine)) throw new Error('Project bot compaction engine is unavailable')
         installed.setRequestBudgetResolver(refresh)
+        installed.setCompactionSuffix(compactionDirective)
         return installed
       })()
       engine = await installing

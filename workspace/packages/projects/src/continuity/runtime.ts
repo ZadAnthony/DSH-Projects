@@ -3,8 +3,8 @@ import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ProjectTurnSettled } from '../stock/request/harness.ts'
-import type { ProjectStore } from '../records.ts'
-import type { ProjectMembership } from '../records-types.ts'
+import type { ProjectStore } from '../records/records.ts'
+import type { ProjectMembership } from '../records/records-types.ts'
 import type { EvaluationEnvelope, MainCarrierSwitchResult, SessionManagerDecision } from './types.ts'
 import type { MainAdmissionCoordinator } from './admission.ts'
 import type { MainContinuityHistory } from './history.ts'
@@ -38,6 +38,21 @@ interface Attempt {
   committed: boolean
   readonly settlements: Promise<unknown>[]
 }
+interface DebouncedTurn {
+  readonly receipt: SettledTurnReceipt
+  readonly timer: ReturnType<typeof setTimeout>
+  readonly unbind: () => void
+  readonly done: Promise<void>
+  readonly resolve: () => void
+}
+export interface MainContinuityRuntimeOptions {
+  /** Debounce delay (ms) before starting evaluation after a settled turn. Default: 2000. */
+  readonly debounceMs?: number
+  /** Skip evaluation on turn <= 1 when the main session has only 1 carrier (no prior history carrier). Default: true. */
+  readonly skipFirstTurnWhenSingleCarrier?: boolean
+}
+const DEFAULT_DEBOUNCE_MS = 2_000
+const DEFAULT_SKIP_FIRST_TURN_WHEN_SINGLE_CARRIER = true
 import { isMainBusinessInput } from './business-input.ts'
 
 import type {} from './events.ts'
@@ -47,13 +62,20 @@ export class MainContinuityRuntime {
   private readonly attempts = new Map<string, Attempt>()
   private readonly records = new Map<Promise<void>, string>()
   private readonly pendingTurns = new Map<string, SettledTurnReceipt>()
+  private readonly debouncedTurns = new Map<string, DebouncedTurn>()
   private readonly latestTurns = new Map<string, number>()
   private readonly suspendedProjects = new Set<string>()
+  private readonly debounceMs: number
+  private readonly skipFirstTurnWhenSingleCarrier: boolean
   private closing = false
   constructor(private readonly ctx: Context, private readonly store: ProjectStore, readonly admission: MainAdmissionCoordinator,
     private readonly history: MainContinuityHistory, private readonly manager: MainSessionManager,
-    private readonly timeoutMs: number, private readonly ports: ContinuityPorts) {
+    private readonly timeoutMs: number, private readonly ports: ContinuityPorts, options?: MainContinuityRuntimeOptions) {
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) throw new Error('Session manager timeout must be a positive platform-supported millisecond integer.')
+    const debounceMs = options?.debounceMs ?? DEFAULT_DEBOUNCE_MS
+    if (!Number.isSafeInteger(debounceMs) || debounceMs < 0 || debounceMs > 2_147_483_647) throw new Error('Session manager debounce must be a non-negative platform-supported millisecond integer.')
+    this.debounceMs = debounceMs
+    this.skipFirstTurnWhenSingleCarrier = options?.skipFirstTurnWhenSingleCarrier ?? DEFAULT_SKIP_FIRST_TURN_WHEN_SINGLE_CARRIER
   }
 
   /** Receive only a real post-flush fact; the main reply never waits for evaluation. */
@@ -61,6 +83,7 @@ export class MainContinuityRuntime {
     if (this.closing || fact.signal.aborted || fact.reason.kind !== 'completed' || !fact.consumedInputs.some(input => isMainBusinessInput(input.source.kind))) return 'excluded'
     const membership = this.ports.current(String(fact.agent.id))
     if (membership?.session.role !== 'main' || membership.session.archived || membership.project.archived || this.suspendedProjects.has(membership.project.id)) return 'excluded'
+    if (this.skipFirstTurnWhenSingleCarrier && fact.turn <= 1 && (membership.session.carriers?.length ?? 1) <= 1) return 'excluded'
     const key = `${membership.project.id}/${membership.session.id}`
     const turn = { hostSessionId: String(fact.agent.id), sessionCreatedAt: fact.agent.session.header.createdAt,
       turnStartSeq: Number(fact.startSeq), turnEndSeq: Number(fact.endSeq) }
@@ -74,11 +97,51 @@ export class MainContinuityRuntime {
     if (previous !== undefined) {
       // A newer real normal turn supersedes an older unstarted receipt. Keep
       // its original epoch/header/cut until the original owner actually joins.
+      this.cancelDebounced(key)
       this.pendingTurns.set(key, receipt)
       this.cancelAttempt(previous, 'A newer normal main turn completed.')
       return 'deferred'
     }
-    return this.start(receipt) ? 'scheduled' : 'excluded'
+    return this.scheduleStart(receipt) ? 'scheduled' : 'excluded'
+  }
+
+  /** Debounce post-flush evaluation starts to coalesce back-to-back turns before flushing/calling LLM. */
+  private scheduleStart(receipt: SettledTurnReceipt): boolean {
+    if (this.debounceMs === 0) return this.start(receipt)
+    const key = `${receipt.projectId}/${receipt.mainSessionId}`
+    if (this.closing || this.suspendedProjects.has(receipt.projectId) || this.attempts.has(key)) return false
+    const previous = this.debouncedTurns.get(key)
+    if (previous !== undefined) {
+      clearTimeout(previous.timer)
+      previous.unbind()
+      this.debouncedTurns.delete(key)
+    }
+    const slot = Promise.withResolvers<void>()
+    let entry!: DebouncedTurn
+    const unbind = this.admission.bindAttempt(receipt.projectId, receipt.mainSessionId, () => {
+      if (this.debouncedTurns.get(key) === entry) this.cancelDebounced(key)
+    })
+    const timer = setTimeout(() => {
+      if (this.debouncedTurns.get(key) !== entry) return
+      this.debouncedTurns.delete(key)
+      entry.unbind()
+      this.start(receipt)
+      slot.resolve()
+    }, this.debounceMs)
+    timer.unref()
+    entry = { receipt, timer, unbind, done: slot.promise, resolve: slot.resolve }
+    this.debouncedTurns.set(key, entry)
+    if (previous !== undefined) previous.resolve()
+    return true
+  }
+
+  private cancelDebounced(key: string): void {
+    const entry = this.debouncedTurns.get(key)
+    if (entry === undefined) return
+    this.debouncedTurns.delete(key)
+    clearTimeout(entry.timer)
+    entry.unbind()
+    entry.resolve()
   }
 
   /** Start only an unchanged postflush receipt; never rebase an old fact to a new activity epoch. */
@@ -112,7 +175,7 @@ export class MainContinuityRuntime {
       this.attempts.delete(key)
       const pending = this.pendingTurns.get(key)
       this.pendingTurns.delete(key)
-      if (pending !== undefined) this.start(pending)
+      if (pending !== undefined) this.scheduleStart(pending)
     })
     // Keep the real rejection for close/suspend, while background work also
     // reports it immediately without creating an unhandled rejection.
@@ -233,17 +296,39 @@ export class MainContinuityRuntime {
     }
   }
 
+  /** Wait for all pending debounce timers, active evaluations, and settlement flushes. */
+  async whenIdle(projectId?: string): Promise<void> {
+    for (;;) {
+      const pendingDebounces = [...this.debouncedTurns.values()]
+        .filter(entry => projectId === undefined || entry.receipt.projectId === projectId)
+        .map(entry => entry.done)
+      const activeAttempts = [...this.attempts.values()]
+        .filter(attempt => projectId === undefined || attempt.envelope.projectId === projectId)
+        .map(attempt => attempt.done)
+      const activeRecords = [...this.records.entries()]
+        .filter(([, owner]) => projectId === undefined || owner === projectId)
+        .map(([recording]) => recording)
+      const pending = [...pendingDebounces, ...activeAttempts, ...activeRecords]
+      if (pending.length === 0) return
+      await Promise.allSettled(pending)
+    }
+  }
+
   /** Invalidate unpublished work; explicit controls may also stop pending activation without undoing commit. */
   invalidate(projectId: string, mainSessionId: string, reason: string, afterCommit = false): void {
-    this.pendingTurns.delete(`${projectId}/${mainSessionId}`)
+    const key = `${projectId}/${mainSessionId}`
+    this.cancelDebounced(key)
+    this.pendingTurns.delete(key)
     this.admission.invalidate(projectId, mainSessionId, reason)
-    const attempt = this.attempts.get(`${projectId}/${mainSessionId}`)
+    const attempt = this.attempts.get(key)
     if (attempt !== undefined && afterCommit) this.cancelAttempt(attempt, reason, true)
   }
 
   /** Close admission before independently waiting for actual owner settlement. */
   async close(): Promise<void> {
-    this.closing = true; this.pendingTurns.clear(); this.admission.close()
+    this.closing = true
+    for (const key of [...this.debouncedTurns.keys()]) this.cancelDebounced(key)
+    this.pendingTurns.clear(); this.admission.close()
     for (const attempt of this.attempts.values()) this.cancelAttempt(attempt, 'shutdown', true)
     const settled = await Promise.allSettled([...this.attempts.values()].map(attempt => attempt.done).concat([...this.records.keys()]))
     const failures = settled.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
@@ -253,6 +338,7 @@ export class MainContinuityRuntime {
   /** Join this Project's original attempts; no new evaluation is created. */
   async suspend(projectId: string): Promise<void> {
     this.suspendedProjects.add(projectId)
+    for (const [key, entry] of [...this.debouncedTurns]) if (entry.receipt.projectId === projectId) this.cancelDebounced(key)
     for (const [key, receipt] of this.pendingTurns) if (receipt.projectId === projectId) this.pendingTurns.delete(key)
     const attempts = [...this.attempts.values()].filter(attempt => attempt.envelope.projectId === projectId)
     for (const attempt of attempts) this.invalidate(projectId, attempt.envelope.mainSessionId, 'project lifecycle', true)

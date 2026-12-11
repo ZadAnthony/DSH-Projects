@@ -1,44 +1,36 @@
-/** Browser-safe shared source Schemas; communication snapshots keep their existing locator protocol. */
+/** Browser-safe shared source Schemas; runtime codecs validate full locator structure. */
 import type { ParameterPropertySpec } from '@deepseek-ai/dsh-tools';
-import { nativeEventSourceParameter, legacyNativeMessageSourceParameter, legacyNativeToolSourceParameter } from '../native-source.ts';
-export function communicationHolderSchema(): ParameterPropertySpec {
-  return { type: 'object', additionalProperties: false, properties: {
-    hostSessionId: { type: 'string', required: true },
-    sessionCreatedAt: { type: 'integer', required: true },
-  } };
-}
-export function communicationInvocationSchema(): ParameterPropertySpec {
-  return { type: 'object', additionalProperties: false, properties: {
-    sessionId: { type: 'string', required: true },
-    sessionCreatedAt: { type: 'integer', required: true },
-    startEventSeq: { type: 'integer', required: true },
-    callId: { type: 'string', required: true },
-    rootCallId: { type: 'string', required: true },
-  } };
-}
+
 export function communicationRecordSchema(): ParameterPropertySpec {
-  return { oneOf: [
-    { type: 'object', additionalProperties: false, properties: {
-      kind: { type: 'string', const: 'sender-prepared', required: true },
-      holder: { ...communicationHolderSchema(), required: true },
-      eventSeq: { type: 'integer', required: true },
-      invocationSource: { ...communicationInvocationSchema(), required: true },
-    } },
-    { type: 'object', additionalProperties: false, properties: {
-      kind: { type: 'string', const: 'recipient-message', required: true },
-      holder: { ...communicationHolderSchema(), required: true },
-      messageId: { type: 'string', required: true },
-    } },
-  ] };
+  return {
+    type: 'object',
+    additionalProperties: true,
+    description: 'Copy the complete communication record locator returned by project_history or this turn input unchanged; do not fabricate or edit fields.',
+    properties: {
+      kind: { type: 'string', required: true, enum: ['sender-prepared', 'recipient-message'] },
+    },
+  };
 }
 export function communicationSavedPartSourceParameter(): ParameterPropertySpec {
-  return { type: 'object', additionalProperties: false, properties: {
-    kind: { type: 'string', const: 'communication-part', required: true },
-    holder: { ...communicationHolderSchema(), required: true }, record: { ...communicationRecordSchema(), required: true },
-    deliveryId: { type: 'string', required: true }, snapshotVersion: { type: 'integer', const: 1, required: true }, partId: { type: 'string', required: true },
-  } };
+  return {
+    type: 'object',
+    additionalProperties: true,
+    description: 'Copy the complete communication-part source object returned by project_history or this turn input unchanged; do not fabricate or edit fields.',
+    properties: {
+      kind: { type: 'string', const: 'communication-part', required: true },
+    },
+  };
 }
 export function communicationSourceParameter(allowTool = true): ParameterPropertySpec {
-  return { oneOf: allowTool ? [nativeEventSourceParameter(), legacyNativeMessageSourceParameter(), legacyNativeToolSourceParameter(), communicationSavedPartSourceParameter()]
-    : [nativeEventSourceParameter(), legacyNativeMessageSourceParameter(), communicationSavedPartSourceParameter()] };
+  const kinds = allowTool
+    ? ['native-event', 'message', 'tool', 'communication-part']
+    : ['native-event', 'message', 'communication-part'];
+  return {
+    type: 'object',
+    additionalProperties: true,
+    description: 'Copy the complete source object returned by project_history, project_read, or this turn input unchanged; do not fabricate or edit fields.',
+    properties: {
+      kind: { type: 'string', required: true, enum: kinds },
+    },
+  };
 }

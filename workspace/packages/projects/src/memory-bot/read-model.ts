@@ -2,7 +2,7 @@
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ProjectSessionPersistence, ProjectRecordDirectory, CommittedRange } from '../stock/persistence/index.ts'
 import { decodeProjectRecord, projectRecordSemanticType } from '../stock/recording/records.ts'
-import { mintNativeProjectSource } from '../native-source-host.ts'
+import { mintNativeProjectSource } from '../shared/native-source-host.ts'
 import { MemoryPendingProjector, isMemoryProjectionEvent } from './projection.ts'
 import type { MemoryBotCut, SavedWorkCut } from './types.ts'
 

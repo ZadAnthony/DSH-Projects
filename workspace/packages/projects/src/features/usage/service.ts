@@ -1,4 +1,4 @@
-import type { ProjectSession } from '../../records-types.ts'
+import type { ProjectSession } from '../../records/records-types.ts'
 import type {
   ProjectUsageQuery, ProjectUsageResult, UsageGap, UsageGroup, UsageMetricKey,
   UsageMetrics, UsageRoute, UsageSession,

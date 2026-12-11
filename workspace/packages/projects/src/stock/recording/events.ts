@@ -153,25 +153,18 @@ export function foldProjectAssistantProgress(events: readonly SessionEvent[]): R
 
 function validateRawReference(type: string, value: unknown): void {
   const data = record(value, ['version', 'representation', 'payload', 'facts'])
-  if (data.version !== 2 || !['recorded', 'legacy-derived'].includes(String(data.representation))) throw new Error('invalid Projects raw record reference')
+  if (data.version !== 2 || data.representation !== 'recorded') throw new Error('invalid Projects raw record reference')
   const payload = data.payload as Record<string, unknown>
-  if (!payload || payload.version !== 1 || (data.representation === 'recorded'
-    ? payload.kind !== 'projects-payload' || payload.codec !== 'projects-raw-record/v2'
-    : payload.kind !== 'projects-legacy-record' || payload.codec !== 'projects-raw-record/v1')) throw new Error('invalid Projects raw record representation')
-  const reference = payload.kind === 'projects-payload'
-    ? record(payload, ['kind', 'version', 'codec', 'id', 'digest', 'bytes', 'owner'], ['inheritedFrom'])
-    : record(payload, ['kind', 'version', 'codec', 'owner', 'seq', 'type', 'time', 'byteStart', 'byteEnd', 'rawLineDigest', 'eventDigest'])
+  if (!payload || payload.version !== 1 || payload.kind !== 'projects-payload' || payload.codec !== 'projects-raw-record/v2') throw new Error('invalid Projects raw record representation')
+  const reference = record(payload, ['kind', 'version', 'codec', 'id', 'digest', 'bytes', 'owner'], ['inheritedFrom'])
   const owner = record(reference.owner, ['projectId', 'logicalSessionId', 'carrierId', 'createdAt'])
   if (['projectId', 'logicalSessionId', 'carrierId'].some(key => !text(owner[key])) || !integer(owner.createdAt)) throw new Error('invalid Projects raw record owner')
   const digest = (value: unknown) => typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value)
-  if (payload.kind === 'projects-payload') {
-    if (typeof payload.id !== 'string' || !/^[0-9a-f-]{36}$/.test(payload.id) || !digest(payload.digest) || !integer(payload.bytes)) throw new Error('invalid Projects raw payload reference')
-    if (Object.hasOwn(payload, 'inheritedFrom')) {
-      const inherited = record(payload.inheritedFrom, ['carrierId', 'createdAt', 'seq', 'eventDigest', 'payloadDigest'])
-      if (!text(inherited.carrierId) || !integer(inherited.createdAt) || !integer(inherited.seq) || !digest(inherited.eventDigest) || !digest(inherited.payloadDigest)) throw new Error('invalid Projects raw inherited locator')
-    }
-  } else if (!integer(payload.seq) || payload.type !== type.replace(/-v2$/, '') || !Number.isSafeInteger(payload.time) || !integer(payload.byteStart) || !integer(payload.byteEnd)
-    || (payload.byteEnd as number) <= (payload.byteStart as number) || !digest(payload.rawLineDigest) || !digest(payload.eventDigest)) throw new Error('invalid Projects raw legacy reference')
+  if (typeof payload.id !== 'string' || !/^[0-9a-f-]{36}$/.test(payload.id) || !digest(payload.digest) || !integer(payload.bytes)) throw new Error('invalid Projects raw payload reference')
+  if (Object.hasOwn(payload, 'inheritedFrom')) {
+    const inherited = record(payload.inheritedFrom, ['carrierId', 'createdAt', 'seq', 'eventDigest', 'payloadDigest'])
+    if (!text(inherited.carrierId) || !integer(inherited.createdAt) || !integer(inherited.seq) || !digest(inherited.eventDigest) || !digest(inherited.payloadDigest)) throw new Error('invalid Projects raw inherited locator')
+  }
   const progress = type === 'projects/assistant-progress-v2'
   const raw = type === 'projects/tool-raw-v2'
   const returned = type === 'projects/tool-execution-return-v2'

@@ -1,11 +1,11 @@
 /** One catalogue for saved read values, visible blocks and exact reusable sources. */
 import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
 import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/surface'
-import type { RetainedNativePrefix } from '../source-reader.ts'
+import type { RetainedNativePrefix } from '../sources/source-reader.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { communicationDirectoryEvents, messagesOf, recipientRecordMayMatch } from './directory.ts'
 import type { CommunicationDirectory } from './directory.ts'
-import { mintNativeProjectSource } from '../native-source-host.ts'
+import { mintNativeProjectSource } from '../shared/native-source-host.ts'
 import { canonicalJson, communicationError, digestJson, jsonFrozen, operationReference, snapshotCodec, validateLocator } from './contract.ts'
 import type { CommunicationNativeSource, CommunicationPartV1, CommunicationRecordLocator, CommunicationSavedPartSource, CommunicationSnapshotV1, CommunicationVisibleBlock } from './types.ts'
 

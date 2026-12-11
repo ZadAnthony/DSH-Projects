@@ -1,13 +1,13 @@
 /** Read-only main-history selection, delivery and bound-reader values. */
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import type { RequestSourcedHistory } from '../stock/request/harness.ts'
-import type { ProjectStore } from '../records.ts'
-import type { ProjectsCoreAccess } from '../core-access.ts'
-import type { ProjectHistoryReader, ProjectHistoryContentRequest, ProjectHistoryContentPage } from '../project-history.ts'
-import type { ProjectHistorySearchRequest, ProjectHistorySearchResult, ProjectHistoryReadRequest, ProjectHistoryReadResult } from '../project-history-types.ts'
+import type { ProjectStore } from '../records/records.ts'
+import type { ProjectsCoreAccess } from '../core/core-access.ts'
+import type { ProjectHistoryReader, ProjectHistoryContentRequest, ProjectHistoryContentPage } from '../sources/project-history.ts'
+import type { ProjectHistorySearchRequest, ProjectHistorySearchResult, ProjectHistoryReadRequest, ProjectHistoryReadResult } from '../sources/project-history-types.ts'
 import type { CommunicationContentBudget } from '../communication/content-types.ts'
-import type { NativeProjectSourceItem, NativeProjectMessageSource } from '../source-types.ts'
-import type { SourceRef } from '../records-types.ts'
+import type { NativeProjectSourceItem, NativeProjectMessageSource } from '../shared/source-types.ts'
+import type { SourceRef } from '../records/records-types.ts'
 import type { SettledTurnKey } from './types.ts'
 
 /** Exact existing services; the selector does not own a log, cache or Agent. */

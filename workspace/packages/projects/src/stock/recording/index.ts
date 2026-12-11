@@ -4,7 +4,7 @@ import type { ProjectRecordingPort } from '../project-ports.ts'
 import type { ProjectDriverPersistence } from '../request/dispatch.ts'
 import { isProjectRawRecordType, stageProjectRawRecord } from './records.ts'
 export { installProjectRecordingSchemas, foldProjectAssistantProgress, projectRecordingLocator } from './events.ts'
-export { decodeProjectRecord, transformProjectRawForRun, projectRecordSemanticType } from './records.ts'
+export { decodeProjectRecord, projectRecordSemanticType } from './records.ts'
 import './events.ts'
 
 export interface ProjectOriginalRecordingPolicy { readonly streamCheckpointBytes: number; readonly streamCheckpointIntervalMs: number }

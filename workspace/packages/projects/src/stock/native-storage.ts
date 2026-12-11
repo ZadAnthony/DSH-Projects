@@ -4,7 +4,7 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
 import { scheduleDomain } from '@deepseek-ai/dsh-schedule'
 import type { Domain } from '@deepseek-ai/dsh-storage-domain'
-import { withRootWriteLock, type RootWriteScope } from '../metadata-files.ts'
+import { withRootWriteLock, type RootWriteScope } from '../shared/metadata-files.ts'
 
 /** Cancel lock wait on context disposal; an admitted native action still drains before release. */
 async function withNativeWriteScope<T>(

@@ -1,7 +1,7 @@
 /** Lossless communication rendering and bounded reads of one immutable saved content stream. */
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { canonicalJson, canonicalJsonWindow, countCanonicalJsonPoints, communicationError, digestJson, jsonFrozen, snapshotCodec, validateJsonSerialization, validateLocator, validateSnapshot } from './contract.ts'
-import { sliceCodePoints } from '../canonical-chunks.ts'
+import { sliceCodePoints } from '../shared/canonical-chunks.ts'
 import type { CommunicationRecordLocator, CommunicationSnapshotV1, CommunicationVisibleBlock } from './contract.ts'
 import type { CommunicationAttachmentAccess, CommunicationAttachmentVerifier } from './visible-reader.ts'
 import { communicationSavedContents, communicationSavedPartSource } from './saved-parts.ts'
@@ -30,13 +30,26 @@ export function renderCommunicationContent(snapshot: CommunicationSnapshotV1, op
   const contextEntry = options.context === 'entry' && snapshot.contextParts.length > 0
   if (contextEntry && options.record === undefined) throw communicationError('COMMUNICATION_INPUT_INVALID', 'Context entries require the exact saved communication holder')
   const directory = options.record === undefined ? undefined : buildCommunicationContentDirectory(snapshot, options.record)
-  const suppliedDirectory = contextEntry ? { ...directory!, contents: directory!.contents.map(item => {
-    const part = snapshot.contextParts.find(part => part.id === item.part_id)
-    return { ...item, ...(part === undefined ? {} : { producer: part.producer, origin: part.origin, source_chain: part.sourceChain, version: part.version }), inline_provided: item.group !== 'context' }
-  }) } : directory
+  const suppliedDirectory = directory === undefined ? undefined : {
+    contents: directory.contents.map(item => {
+      if (contextEntry && item.group === 'context') {
+        const part = snapshot.contextParts.find(part => part.id === item.part_id)
+        return { ...item, ...(part === undefined ? {} : { producer: part.producer, origin: part.origin, source_chain: part.sourceChain, version: part.version }), inline_provided: false }
+      }
+      // Inline-supplied parts already appear below; keep part identity and exact source
+      // without duplicating `record` in `read_content` or repeating range/digest metadata.
+      return {
+        part_id: item.part_id,
+        group: item.group,
+        original_speaker: item.original_speaker,
+        source: item.source,
+        ...(contextEntry ? { inline_provided: true } : {}),
+      }
+    }),
+  }
   const content: ContentBlock[] = []
   const line = (value: unknown) => content.push({ type: 'text', text: JSON.stringify(value) + '\n' })
-  line({ communication_manifest: { format: snapshot.format, delivery_id: snapshot.deliveryId, operation_ref: snapshot.operationRef, snapshot_version: snapshot.snapshotVersion, mode: contextEntry ? 'context-entry' : 'full', ...(options.nativeMessageId === undefined ? {} : { native_message_id: options.nativeMessageId }), ...(suppliedDirectory === undefined ? {} : { directory: suppliedDirectory }) }, sender: snapshot.sender, recipient: snapshot.recipient, created_at: snapshot.createdAt, ...(snapshot.replyTo === undefined ? {} : { reply_to: snapshot.replyTo }), ...(contextEntry ? { note: 'Agent message and selected human-user originals are supplied below. Context bodies are not supplied or read; choose exact saved read_content entries as needed. Origin links preserve provenance and do not replace the independently saved recipient copy.' } : {}) })
+  line({ communication_manifest: { format: snapshot.format, delivery_id: snapshot.deliveryId, operation_ref: snapshot.operationRef, snapshot_version: snapshot.snapshotVersion, mode: contextEntry ? 'context-entry' : 'full', ...(options.nativeMessageId === undefined ? {} : { native_message_id: options.nativeMessageId }), ...(suppliedDirectory === undefined ? {} : { directory: suppliedDirectory }) }, sender: snapshot.sender, recipient: snapshot.recipient, created_at: snapshot.createdAt, ...(snapshot.replyTo === undefined ? {} : { reply_to: snapshot.replyTo }), ...(contextEntry ? { note: 'Context bodies are omitted; use read_content entries as needed.' } : {}) })
   if (snapshot.agentMessage !== undefined) line({ communication_agent_message: snapshot.agentMessage })
   for (const [group, parts] of [['user-message', snapshot.userMessageParts], ['context', snapshot.contextParts]] as const) for (const part of parts) {
     if (contextEntry && group === 'context') continue

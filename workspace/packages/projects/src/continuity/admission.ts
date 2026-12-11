@@ -1,5 +1,5 @@
 /** Exact main input responsibility and short publication exclusion. */
-import type { ProjectHostOwnership, ProjectMembership } from '../records-types.ts'
+import type { ProjectHostOwnership, ProjectMembership } from '../records/records-types.ts'
 import type { MainAdmissionLease } from './types.ts'
 
 interface MainState { unavailable?: true; epoch: number; leases: number; publishing?: Promise<void>; cancel?: (reason: string) => void }

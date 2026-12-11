@@ -1,35 +1,33 @@
-You are now acting as a compaction engine for this assistant. Condense the conversation ABOVE into a structured checkpoint that lets another model resume the work with no loss of essential context.
+You are now acting as a compaction engine. Condense the conversation ABOVE into a structured Markdown checkpoint preserving all essential context for resumption without loss.
 
-Output EXACTLY the Markdown structure below: keep every section, in order. Use terse bullets, not prose paragraphs. Write "(none)" for an empty section — never drop a section.
+Output EXACTLY these Markdown headings in order, using terse bullets (`(none)` if empty; never drop a heading):
 
 ## Primary Request and Intent
-- [the user's original and evolving goals; quote verbatim where the exact wording matters]
+- [User's original and evolving goals; quote verbatim when exact wording matters]
 
 ## Key Concepts and Conventions
-- [relevant concepts, methods, terminology, working agreements, and constraints]
+- [Relevant concepts, terminology, working agreements, and constraints]
 
 ## Materials and Outputs
-- [materials consulted and outputs created or changed, including documents, links, files, or code when relevant; exact locations, why they matter, current state, and essential details]
+- [Consulted or modified files, documents, and code: exact paths, status, and key details]
 
 ## Problems and Handling
-- [questions, errors, or blockers; handling so far, actual results, what remains unresolved or unknown, and related user feedback]
+- [Questions, errors, blockers, handling so far, results, unresolved items, and user feedback]
 
 ## Pending Work
-- [explicitly requested work not yet completed]
+- [Requested work not yet completed]
 
 ## Current Work
-- [precisely what was in progress at this checkpoint]
+- [Precisely what was in progress at this checkpoint]
 
 ## Next Step
-- [the single next action, directly in line with the most recent request, or "(none)"]
+- [Immediate next action matching the latest request, or "(none)"]
 
 ## Critical Context
-- [decisions and their rationale, constraints, user preferences, open questions, data needed to continue]
+- [Decisions, rationale, constraints, user preferences, open questions, and data needed next]
 
 Rules:
-- Write concise notes in the language used for the ongoing work. Preserve original-language quotes and names where exact wording matters, along with exact file paths, links, commands, error strings, identifiers, numeric values, function signatures, and syntax fragments when present.
-- Preserve speaker/producer identity, applicable scope, exact source/read locators, authorizations and limits. Keep planned, attempted, completed, failed, partial, and unknown states distinct; a summary does not create a new original source, permission, or proof of completion.
-- Capture user feedback and explicit instructions faithfully, especially corrections.
-- Do NOT mention this summarization request or that the context was compacted.
-- Output only the checkpoint text: do not call any tool or take any other action.
-- If the conversation already contains a <compacted-summary> block, it is a PRIOR checkpoint. Do not copy it forward verbatim: preserve still-true facts, drop stale ones, and merge newer information into a single consolidated summary under the same structure.
+- Write concise notes in the language used for the ongoing work. Preserve key verbatim quotes, names, paths, links, commands, error strings, identifiers, numbers, and signatures.
+- Preserve speaker/producer identity, scope, exact source/read locators, and permissions. Distinguish planned, attempted, completed, failed, partial, and unknown states; a summary never proves completion or grants authority.
+- Capture user corrections faithfully. Do NOT mention this summarization request or compaction.
+- Output only the checkpoint text (no tool calls). If a prior `<compacted-summary>` block exists, merge still-true facts into one consolidated summary and drop stale ones.

@@ -1,10 +1,10 @@
 /** Strict model-output parsing and actual delivered-source collection. */
 import { createHash } from 'node:crypto'
-import { decodeNativeProjectSource, nativeProjectSourceKey } from '../native-source.ts'
+import { decodeNativeProjectSource, nativeProjectSourceKey } from '../shared/native-source.ts'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
-import type { SourceRef } from '../records-types.ts'
+import type { SourceRef } from '../records/records-types.ts'
 import type { SessionManagerDecision } from './types.ts'
-import { visibleSourceItemText } from '../model-visible-content.ts'
+import { visibleSourceItemText } from '../sources/model-visible-content.ts'
 
 /** Failures have no switch side effects; the coordinator records their actual category. */
 export class SessionManagerEvaluationError extends Error {
@@ -21,7 +21,7 @@ export class SessionManagerEvaluationError extends Error {
  */
 export function parseSessionManagerDecision(text: string, sources: readonly SourceRef[]): SessionManagerDecision {
   try {
-    const value: unknown = JSON.parse(text)
+    const value: unknown = extractJsonObject(text)
     if (!object(value) || Object.keys(value).length !== 4
       || !['decision', 'reason', 'continuation', 'evidence'].every(key => Object.hasOwn(value, key))) throw new Error('仅接受四个声明字段。')
     if (value.decision !== 'keep' && value.decision !== 'switch') throw new Error('decision非法。')
@@ -30,7 +30,7 @@ export function parseSessionManagerDecision(text: string, sources: readonly Sour
     if (!Array.isArray(value.evidence)) throw new Error('evidence须为数组。')
     const actual = new Set(sources.map(nativeProjectSourceKey))
     const evidence = value.evidence.map(entry => {
-      const source = decodeNativeProjectSource(entry)
+      const source = resolveEvidenceEntry(entry, sources)
       if (!actual.has(nativeProjectSourceKey(source))) throw new Error('evidence未在本次实际输入或读取中提供。')
       return source
     })
@@ -39,6 +39,47 @@ export function parseSessionManagerDecision(text: string, sources: readonly Sour
   } catch (error) {
     throw new SessionManagerEvaluationError('invalid-output', `会话管理Bot输出无效：${error instanceof Error ? error.message : String(error)}`, { cause: error })
   }
+}
+
+function extractJsonObject(text: string): unknown {
+  const trimmed = text.trim()
+  if (trimmed.length === 0) throw new Error('输出为空。')
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed)
+    if (fenced !== null) {
+      try { return JSON.parse(fenced[1]!.trim()) } catch { /* fall through */ }
+    }
+    const first = trimmed.indexOf('{')
+    const last = trimmed.lastIndexOf('}')
+    if (first !== -1 && last > first) return JSON.parse(trimmed.slice(first, last + 1))
+    throw new Error('无法解析为合法JSON对象。')
+  }
+}
+
+function resolveEvidenceEntry(entry: unknown, sources: readonly SourceRef[]): SourceRef {
+  let index: number | undefined
+  if (typeof entry === 'number') {
+    if (!Number.isSafeInteger(entry) || entry < 0 || Object.is(entry, -0)) throw new Error('evidence索引非法。')
+    index = entry
+  } else if (typeof entry === 'string') {
+    const match = /^(?:[Ss])?(0|[1-9][0-9]*)$/.exec(entry)
+    if (match === null) throw new Error('evidence短句柄格式非法。')
+    index = Number(match[1])
+    if (!Number.isSafeInteger(index)) throw new Error('evidence短句柄索引非法。')
+  } else if (object(entry) && Object.keys(entry).length === 1 && Object.hasOwn(entry, 'sourceIndex')) {
+    const rawIndex = entry.sourceIndex
+    if (typeof rawIndex !== 'number' || !Number.isSafeInteger(rawIndex) || rawIndex < 0 || Object.is(rawIndex, -0)) {
+      throw new Error('evidence sourceIndex非法。')
+    }
+    index = rawIndex
+  }
+  if (index !== undefined) {
+    if (index >= sources.length) throw new Error('evidence短句柄索引越界。')
+    return decodeNativeProjectSource(sources[index]!)
+  }
+  return decodeNativeProjectSource(entry)
 }
 
 /** Read references only from actual retained history excerpts/pages, never from linked sources.

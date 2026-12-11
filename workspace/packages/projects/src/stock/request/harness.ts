@@ -4,11 +4,29 @@ import type { ContextSnapshotSection, LlmCallConfig, LlmImageRequestPricing, Mes
 import type { SessionSeq, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
 import type { ProjectRequestHooks, ProjectRequestPreparation } from './dispatch.ts'
 import type { RequestContentProjection, RequestCurrentBlock, RequestDispatchCandidate, RequestHistoryProjection, RequestInputPolicy, RequestSourcedHistory } from './types.ts'
+import { emitProjectObservability, hasProjectObservabilitySink } from '../observability.ts'
 export type * from './types.ts'
-export { planRequestDispatch, readRequestSourcedHistory, getLatestConversationDispatch, deriveRequestDispatch } from './projection.ts'
+export {
+  registerProjectObservabilitySink,
+  hasProjectObservabilitySink,
+  emitProjectObservability,
+  computeCacheHitRate,
+  createJsonlObservabilitySink,
+  createEnvObservabilitySink,
+  type ProjectObservabilitySink,
+  type ProjectObservabilityEvent,
+  type ProjectModelCallEvent,
+  type ProjectRequestDispatchEvent,
+  type ProjectToolInvocationEvent,
+  type ProjectTurnSettledEvent,
+  type ProjectMemoryBatchEvent,
+  type ProjectSessionManagerEvent,
+} from '../observability.ts'
+export { planRequestDispatch, readRequestSourcedHistory, getLatestConversationDispatch } from './projection.ts'
 export { isProjectConversationDispatch, isProjectAuxiliaryDispatch, latestProjectDispatch, readProjectDispatch } from './records.ts'
 export { measureProjectRequestCandidate, prepareProjectRequestMeter } from './meter.ts'
 export { previewProjectRequest } from './preview.ts'
+export { installProjectRoleHarness, type ProjectRoleHarnessOptions, type ProjectRolePromptSection } from './role-harness.ts'
 
 export interface PreparedRequestContext {
   role?: 'work' | 'memory' | 'manager'
@@ -58,6 +76,11 @@ export interface ProjectTurnSettled {
   readonly endSeq: SessionSeq
   readonly reason: TurnEndReason
   readonly consumedInputs: readonly { readonly messageId: MessageId; readonly source: MessageSource; readonly eventSeq: SessionSeq }[]
+  readonly startedAtMs?: number
+  readonly stepCount?: number
+  readonly projectId?: string
+  readonly logicalSessionId?: string
+  readonly role?: 'work' | 'memory' | 'manager'
 }
 type Cancel = { agent: Agent; cause: AgentCancelCause }
 type Claimed = { agent: Agent; message: UserMessage; turn: number }
@@ -83,6 +106,27 @@ function emit<T extends { agent: Agent }>(set: Set<Listener<T>>, value: T): void
 export function onProjectTurnSettled(subject: Context | Agent, callback: (value: ProjectTurnSettled) => void): () => void { return listen(settled, subject, callback) }
 export function onProjectCancelRequested(subject: Context | Agent, callback: (value: Cancel) => void): () => void { return listen(cancelled, subject, callback) }
 export function onProjectInboxClaimed(subject: Context | Agent, callback: (value: Claimed) => void): () => void { return listen(claimed, subject, callback) }
-export function emitProjectTurnSettled(value: ProjectTurnSettled): void { emit(settled, value) }
+export function emitProjectTurnSettled(value: ProjectTurnSettled): void {
+  emit(settled, value)
+  if (hasProjectObservabilitySink(value.agent.ctx)) {
+    const endedAtMs = Date.now()
+    emitProjectObservability(value.agent.ctx, {
+      kind: 'turn.settled',
+      timestampMs: endedAtMs,
+      ...(value.projectId === undefined ? {} : { projectId: value.projectId }),
+      ...(value.logicalSessionId === undefined ? {} : { logicalSessionId: value.logicalSessionId }),
+      carrierId: value.agent.session.id,
+      ...(value.role === undefined ? {} : { role: value.role }),
+      turn: value.turn,
+      startSeq: Number(value.startSeq),
+      endSeq: Number(value.endSeq),
+      stepCount: value.stepCount ?? 0,
+      durationMs: value.startedAtMs === undefined ? 0 : Math.max(0, endedAtMs - value.startedAtMs),
+      reasonKind: value.reason.kind,
+      ...(value.reason.kind === 'error' ? { errorCode: value.reason.error.code } : {}),
+      consumedInputCount: value.consumedInputs.length,
+    })
+  }
+}
 export function emitProjectCancelRequested(value: Cancel): void { emit(cancelled, value) }
 export function emitProjectInboxClaimed(value: Claimed): void { emit(claimed, value) }

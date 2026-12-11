@@ -1,7 +1,6 @@
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
-import type { MemoryExplicitRequest, MemoryRequestContextSource } from '../memory-request.ts'
-import type { MemorySource, MemoryWriteResult } from '../memory-types.ts'
-import type { NativeProjectMessageSource, NativeProjectSourceItem, NativeProjectSpeaker } from '../source-reader.ts'
+import type { MemoryExplicitRequest, MemoryRequestContextSource, MemorySource, MemoryWriteResult } from '../memory/memory-types.ts'
+import type { NativeProjectMessageSource, NativeProjectSourceItem, NativeProjectSpeaker } from '../sources/source-reader.ts'
 
 export interface MemoryBotCut {
   sessionId: string
@@ -69,13 +68,11 @@ export interface FrozenMemoryBatch {
   cuts: readonly MemoryBotCut[]
   requestIds: readonly string[]
   coverage?: MemoryBatchCoverage
-  /** v1 retained facts need reconstruction from the original immutable prefix. */
-  legacy?: true
 }
 
 /** 这里只存定位与结果事实，不能存原消息、模型摘要或可重放write列表。 */
 export interface MemoryBotState {
-  version: 1 | 2
+  version: 2
   projectId: string
   processed: MemoryBotCut[]
   requests: QueuedMemoryRequest[]
@@ -167,5 +164,5 @@ export interface MemoryBatchSettlement {
 
 export type MemoryBatchCheck =
   | { kind: 'started'; batchId: string; completion: Promise<MemoryBatchSettlement> }
-  | { kind: 'skipped'; reason: 'unsupported-activity' | 'closed' | 'archived' | 'busy' | 'below-threshold' }
+  | { kind: 'skipped'; reason: 'unsupported-activity' | 'closed' | 'archived' | 'busy' | 'below-threshold' | 'backoff' }
   | { kind: 'failed'; message: string }

@@ -22,7 +22,10 @@ export function capturePiWireUsage(owner: UsageOwner, protocol: string, raw: unk
 export function reportGoogleUsage(owner: UsageOwner, raw: Record<string, unknown>): void {
   const values: PiReported = {}, incomplete: string[] = []
   const prompt = raw.promptTokenCount, cached = raw.cachedContentTokenCount, output = raw.candidatesTokenCount, thinking = raw.thoughtsTokenCount
-  if (count(prompt) && count(cached) && cached <= prompt) values.input = prompt - cached
+  if (count(prompt)) {
+    if (cached == null) values.input = prompt
+    else if (count(cached) && cached <= prompt) values.input = prompt - cached
+  }
   if (count(cached)) values.cacheRead = cached
   if (count(output)) {
     values.output = output + (count(thinking) ? thinking : 0)
@@ -43,7 +46,10 @@ export function reportMistralUsage(owner: UsageOwner, raw: Record<string, unknow
   const prompt = raw.prompt_tokens
   const cached = nested.promptTokensDetails?.cachedTokens ?? nested.prompt_tokens_details?.cached_tokens
     ?? nested.promptTokenDetails?.cachedTokens ?? nested.prompt_token_details?.cached_tokens ?? raw.numCachedTokens ?? raw.num_cached_tokens
-  if (count(prompt) && count(cached) && cached <= prompt) values.input = prompt - cached
+  if (count(prompt)) {
+    if (cached == null) values.input = prompt
+    else if (count(cached) && cached <= prompt) values.input = prompt - cached
+  }
   if (count(cached)) values.cacheRead = cached
   if (count(raw.completion_tokens)) values.output = raw.completion_tokens
   if (count(raw.total_tokens)) values.totalTokens = raw.total_tokens

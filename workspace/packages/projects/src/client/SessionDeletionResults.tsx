@@ -25,7 +25,6 @@ export function SessionDeletionResults({ results, t, busy = false, onContinue }:
       return <article key={`${result.id}:${result.hostSessionId ?? ''}`} className="dsh-projects__deletion-result" data-state={lifecycle.kind}>
         <header className="dsp-deletion-heading"><h4>{result.title}</h4><p className="dsp-deletion-state" role="status"><Tag tone={lifecycle.kind === "partial" ? "warning" : "info"}>{t(`sessions.deletion.${lifecycle.kind}`)}</Tag></p></header>
         {result.hostSessionId !== undefined && <p className="dsp-deletion-identity"><code>{result.hostSessionId}</code></p>}
-        {result.lifecycleTimeBasis === 'project-deletion' && <p className="dsp-deletion-note">{t("p5.panel.legacyDeletionTimestamp")}</p>}
         <ul className="dsp-deletion-stages">{[...stages, ...scheduleStages].map(([key, stage]) => <li key={key}>
           <span>{t(`sessions.deletion.stage.${stage}`)}</span><strong>{lifecycle.progress[key] === undefined
             ? t("sessions.deletion.unconfirmed") : t(`sessions.deletion.progress.${lifecycle.progress[key]}`)}</strong>

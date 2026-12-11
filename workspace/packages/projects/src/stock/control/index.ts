@@ -10,10 +10,8 @@ import { SessionId, SessionLogOffset, SessionPreparation, type Session, type Ses
 import type { ProjectAgentFactory, ProjectFactoryLifecycle } from '../agent/factory.ts'
 import { withProjectAgentParent } from '../agent/factory.ts'
 import { ProjectWriterLock } from '../persistence/files.ts'
-import type { ProjectSessionPersistence, ProjectRunTransform } from '../persistence/index.ts'
-import { transformProjectDispatchForRun } from '../request/records.ts'
-import { transformProjectRawForRun } from '../recording/records.ts'
-import type { ProjectStore } from '../../records.ts'
+import type { ProjectSessionPersistence } from '../persistence/index.ts'
+import type { ProjectStore } from '../../records/records.ts'
 import type { ProjectControlPort, ProjectInputAdmission, ProjectSourceDispositionSnapshot } from '../project-ports.ts'
 import { inboxProjectionDefinition } from '../agent/inbox.ts'
 import { sameOwnedCreationHeader, type OwnedSubagentMember, type OwnedQuiescence, type OwnedRetirement, type OwnedRetirementOptions, type ProjectAbsentCarrierProof } from './identity.ts'
@@ -23,9 +21,6 @@ interface CarrierReadControl {
   drainForCarrier(id: SessionId): Promise<void>
   readonly attachments: { removeCarrier(id: SessionId): Promise<{ status: 'removed'; path: string }> }
 }
-// Control inspections and temporary Sessions consume the same explicit derived
-// representation as the Agent factory. Canonical evidence remains in persistence.
-const controlRunTransform: ProjectRunTransform = (event, original) => transformProjectRawForRun(transformProjectDispatchForRun(event, original), original)
 export interface ProjectOwnedControlConfig {
   readonly store?: Pick<ProjectStore, 'resolveHostOwnership'>
   readonly persistence: ProjectSessionPersistence
@@ -242,7 +237,7 @@ export class ProjectOwnedControl implements ProjectControlPort, ProjectFactoryLi
         flush: async () => { if (!await this.ctx.sessions.flush(agent.session)) throw new Error('Projects session flush is unconfirmed') },
         close: async () => { settled.resolve(); await release() } }
     }
-    const saved = await this.config.persistence.openForRun(id, controlRunTransform, { signal: options.signal })
+    const saved = await this.config.persistence.openForRun(id, { signal: options.signal })
     const writer = saved.handle
     let preparation: SessionPreparation | undefined, detach: (() => void) | undefined
     const close = async () => { try { await writer.close() } finally { detach?.(); preparation?.[Symbol.dispose]() } }
@@ -348,7 +343,7 @@ export class ProjectOwnedControl implements ProjectControlPort, ProjectFactoryLi
     if (live !== undefined) return { meta: live.header, events: live.snapshotEvents(), inheritedEventCount: live.inheritedEventCount }
     // This port serves control/catalog/inbox inspection, never raw export or
     // source minting. A cold inspection must not rehydrate historical payloads.
-    const read = await this.config.persistence.readForRun(id, controlRunTransform)
+    const read = await this.config.persistence.readForRun(id)
     const handle = read.handle
     try { return { meta: handle.header, events: read.events, inheritedEventCount: handle.inheritedEventCount, owner: handle.owner } }
     finally { await handle.close() }
@@ -521,7 +516,7 @@ export class ProjectOwnedControl implements ProjectControlPort, ProjectFactoryLi
   private async settleColdInboxOwned(id: SessionId, preserve: boolean, selected?: readonly MessageId[]): Promise<void> {
     if (this.ctx.agents.get(id) !== undefined) throw new Error('Cold inbox settlement requires the live writer to be closed first')
     if (preserve) return
-    const cold = await this.config.persistence.openForRun(id, controlRunTransform)
+    const cold = await this.config.persistence.openForRun(id)
     const writer = cold.handle
     try {
       using preparation = SessionPreparation.create(this.ctx.sessions.prepare(id, { seed: [...cold.events], meta: writer.header, inheritedEventCount: writer.inheritedEventCount, eventState: cold.eventState }))

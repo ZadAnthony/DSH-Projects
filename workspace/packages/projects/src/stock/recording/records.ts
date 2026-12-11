@@ -1,7 +1,7 @@
 /** Canonical raw evidence is owner-bound; runtime seeds retain only explicit references. */
 import type { Session, SessionEvent, SessionEventMap } from '@deepseek-ai/dsh-session'
-import type { ProjectPayloadRef, ProjectPayloadReference, ProjectLegacyRecordReference } from '../persistence/types.ts'
-import { nativeSourceDigest } from '../../native-source-host.ts'
+import type { ProjectPayloadRef, ProjectPayloadReference } from '../persistence/types.ts'
+import { nativeSourceDigest } from '../../shared/native-source-host.ts'
 import { validateProjectToolRaw } from '../request/dispatch.ts'
 import type { ProjectToolRaw } from '../request/dispatch.ts'
 import { validateProjectRecordingData } from './events.ts'
@@ -24,7 +24,7 @@ export interface ProjectRawRecordFactsMap {
 export type ProjectRawRecordFacts = ProjectRawRecordFactsMap[ProjectRawRecordType]
 export interface ProjectRawRecordReference<T extends ProjectRawRecordType = ProjectRawRecordType> {
   readonly version: 2
-  readonly representation: 'recorded' | 'legacy-derived'
+  readonly representation: 'recorded'
   readonly payload: ProjectPayloadRef
   readonly facts: ProjectRawRecordFactsMap[T]
 }
@@ -71,13 +71,6 @@ export function stageProjectRawRecord<T extends ProjectRawRecordType>(session: S
   return { type: projectRawRecordTypes[type], data: { version: 2, representation: 'recorded', payload, facts } }
 }
 
-/** One cold scan may discard v1 evidence from the run seed without rewriting its original bytes. */
-export function transformProjectRawForRun(event: SessionEvent, original: ProjectLegacyRecordReference): SessionEvent {
-  if (!isProjectRawRecordType(event.type)) return event
-  return { ...event, type: projectRawRecordTypes[event.type], data: { version: 2, representation: 'legacy-derived',
-    payload: { ...original, codec: 'projects-raw-record/v1' }, facts: projectRawRecordFacts(event.type, event.data) } } as SessionEvent
-}
-
 export interface DecodedProjectRecord { readonly canonical: SessionEvent; readonly semantic: SessionEvent }
 /** Source mint/digests use canonical; only the consumer's original business logic uses semantic. */
 export async function decodeProjectRecord(record: SessionEvent, persistence: ProjectRawPayloadReader, options: { signal?: AbortSignal } = {}): Promise<DecodedProjectRecord> {
@@ -89,11 +82,5 @@ export async function decodeProjectRecord(record: SessionEvent, persistence: Pro
   const data = await persistence.readPayload(reference.payload.owner.carrierId, reference.payload, options)
   if (nativeSourceDigest(projectRawRecordFacts(type, data)) !== nativeSourceDigest(reference.facts)) throw new Error('PROJECT_RAW_RECORD_FACTS_MISMATCH')
   const semantic = { ...record, type, data } as SessionEvent
-  if (reference.representation === 'recorded') return { canonical: record, semantic }
-  const original = reference.payload as ProjectLegacyRecordReference
-  if (original.type !== type || original.seq !== record.seq || original.time !== record.time) throw new Error('PROJECT_RAW_RECORD_LEGACY_LOCATOR_MISMATCH')
-  // Projects recordings are log-only. Their original envelope has no surface operation.
-  const canonical = semantic
-  if (nativeSourceDigest(canonical) !== original.eventDigest) throw new Error('PROJECT_RAW_RECORD_LEGACY_DIGEST_MISMATCH')
-  return { canonical, semantic: canonical }
+  return { canonical: record, semantic }
 }

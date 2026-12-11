@@ -21,7 +21,7 @@ import type { WorkspaceFileText, WorkspaceFileBytes } from '@deepseek-ai/dsh-api
 import type { RemoteStreamHandle, RemoteResult } from '@deepseek-ai/dsh-typert-protocol'
 import type { ProjectUiConfigurationStatus } from '../ui-host/types.ts'
 import type { ProjectDetail, ReadProjectCommunicationRequest } from '../../public-types.ts'
-import type { NativeEventSource, NativeProjectSource } from '../../source-types.ts'
+import type { NativeEventSource, NativeProjectSource } from '../../shared/source-types.ts'
 import type { NativeFileOpenPort, ProjectLogicalBinding, ProjectPanelReference, ProjectsRemote } from '../../client/controller.ts'
 import type { ProjectCommunicationInjected, ProjectCommunicationFileContext } from '../../client/ProjectCommunicationCard.tsx'
 import { projectSourceNavigation, type ProjectConversationFilePage } from '../../client/workflow-navigation.ts'

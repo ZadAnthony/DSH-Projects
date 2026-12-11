@@ -15,6 +15,7 @@ interface RequestPrices {
   fixedTokens: number
   nodes: Map<SessionSeq, NodePrice>
   usageExtra: number
+  replaceGeneration: number
 }
 
 /** The view is private to one compaction engine; it never replaces the graph's native meter. */
@@ -25,6 +26,10 @@ export function createProjectCompactionMeter(ctx: Context): { meter: TokenMeter;
     const raw = native.measure(session, header), state = states.get(session)
     const effectiveHeader = header ?? session.requestHeader()
     if (state === undefined || effectiveHeader === undefined || !headerEquals(state.header, effectiveHeader)) return raw
+    if (session.surface.replaceGeneration !== state.replaceGeneration) {
+      state.usageExtra = 0
+      state.replaceGeneration = session.surface.replaceGeneration
+    }
     let surfaceTokens = 0
     const nodes = raw.nodes.map(node => {
       const previous = state.nodes.get(node.seq)
@@ -61,7 +66,7 @@ export function createProjectCompactionMeter(ctx: Context): { meter: TokenMeter;
       nodes.set(origin.seq, { tokens: (previous?.tokens ?? 0) + price.tokens, nativeTokens: rawNodes.get(origin.seq) ?? 0 })
     }
     states.set(session, { dispatchId: event.data.dispatchId, dispatchSeq: event.seq, prefixLength: event.data.prefixLength,
-      turn: event.data.turn, step: event.data.step, header, fixedTokens, nodes, usageExtra: 0 })
+      turn: event.data.turn, step: event.data.step, header, fixedTokens, nodes, usageExtra: 0, replaceGeneration: session.surface.replaceGeneration })
   }
   const anchorUsage = (session: Session, event: ReturnType<Session['eventAt']>): void => {
     const state = states.get(session)
@@ -79,7 +84,14 @@ export function createProjectCompactionMeter(ctx: Context): { meter: TokenMeter;
       if (isProjectConversationDispatch(event)) {
         const payload = currentProjectDispatchCapture(session, event)
         if (payload === undefined) states.delete(session); else capture(session, event, payload)
-      } else anchorUsage(session, event)
+      } else {
+        const state = states.get(session)
+        if (state !== undefined && session.surface.replaceGeneration !== state.replaceGeneration) {
+          state.usageExtra = 0
+          state.replaceGeneration = session.surface.replaceGeneration
+        }
+        anchorUsage(session, event)
+      }
     } catch { states.delete(session) }
   })
   const meter = Object.assign(Object.create(native) as TokenMeter, { measure })
@@ -93,6 +105,14 @@ export function createProjectCompactionMeter(ctx: Context): { meter: TokenMeter;
     const payload = await readProjectDispatch(agent.session, event, agent.ctx.sessionPersistence as unknown as ProjectRequestPayloadStore, signal)
     signal?.throwIfAborted()
     capture(agent.session, event, payload)
-    for (let seq = Number(event.seq) + 1; seq < agent.session.seq; seq++) anchorUsage(agent.session, agent.session.eventAt(seq as SessionSeq))
+    for (let seq = Number(event.seq) + 1; seq < agent.session.seq; seq++) {
+      const later = agent.session.eventAt(seq as SessionSeq)
+      if (later?.type === 'compaction/summary' || (typeof later?.surfaceOp === 'object' && later.surfaceOp !== null && later.surfaceOp.op === 'replace')) {
+        const state = states.get(agent.session)
+        if (state !== undefined) state.usageExtra = 0
+      } else {
+        anchorUsage(agent.session, later)
+      }
+    }
   } }
 }

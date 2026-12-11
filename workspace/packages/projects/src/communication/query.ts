@@ -1,5 +1,5 @@
 /** 只读合并运输证据；查询不修复记录、不继续投递。 */
-import type { ProjectStore } from '../records.ts';
+import type { ProjectStore } from '../records/records.ts';
 import { jsonFrozen } from './contract.ts';
 import type { CommunicationOperationRepository } from './records.ts';
 import type { CommunicationTranscript } from './transcript.ts';
@@ -11,24 +11,17 @@ export class CommunicationQuery {
   constructor(
     private readonly repository: CommunicationOperationRepository,
     private readonly transcript: CommunicationTranscript,
-    private readonly store: ProjectStore) { }
+    readonly _store?: ProjectStore) { }
   async read(projectId: string, locator: CommunicationQueryLocator) {
     if ((locator.operationRef === undefined) === (locator.deliveryId === undefined))
       throw new Error('Exactly one operationRef or deliveryId is required');
     const operation = locator.operationRef === undefined ? await this.repository.byDelivery(projectId, locator.deliveryId!) : await this.repository.get(projectId, locator.operationRef);
     if (operation === undefined) {
-      const legacy = locator.deliveryId === undefined ? undefined : await this.store.getDelivery(projectId, locator.deliveryId);
       return jsonFrozen({
-        found: legacy !== undefined,
+        found: false,
         project_id: projectId,
-        ...(legacy === undefined ? {
-          result: 'unknown',
-          reason: 'No operation record is available; this does not prove no delivery occurred.'
-        } : {
-          format: 'legacy',
-          legacy,
-          reason: 'Historical observations are retained as recorded; they do not prove a model read or an actual reply.'
-        })
+        result: 'unknown',
+        reason: 'No operation record is available; this does not prove no delivery occurred.',
       });
     }
     // 删除封口可拒绝新的日志读取；它不抹掉原操作，也不能让已接纳发送的结算失败。
@@ -93,14 +86,21 @@ export class CommunicationQuery {
       project_id: projectId,
       operation_ref: operation.operationRef,
       ...(operation.deliveryId === undefined ? {} : { delivery_id: operation.deliveryId }),
-      operation,
+      operation: {
+        phase: operation.phase,
+        registeredAt: operation.registeredAt,
+        updatedAt: operation.updatedAt,
+        ...(operation.attemptedAt === undefined ? {} : { attemptedAt: operation.attemptedAt }),
+        ...(operation.nativeMessageId === undefined ? {} : { nativeMessageId: operation.nativeMessageId }),
+        ...(operation.failure === undefined ? {} : { failure: operation.failure }),
+      },
       facts,
       result: delivered && !directUnconfirmed ? 'delivered' : operation.phase === 'registered' ? 'preparation-interrupted' : operation.phase === 'preparation-failed' ? 'not-delivered' : operation.attemptedAt === undefined ? 'not-delivered' : insertion === 'not-inserted' ? 'not-delivered' : 'unknown',
       evidence: {
-        recipient: observed ?? 'not-established',
+        recipientObserved: observed !== undefined,
+        senderObserved: senderObserved !== undefined,
         durableOutcomes: outcomes.length,
         ...(unavailable.length === 0 ? {} : { unavailable }),
-        ...(senderObserved === undefined ? {} : { senderRecord: senderObserved })
       },
       ...(operation.recipient === undefined ? {} : { target: operation.recipient }),
       ...(operation.replyTo === undefined ? {} : { reply_to_delivery_id: operation.replyTo.deliveryId })

@@ -4,7 +4,7 @@ import type {
 } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { ProjectRecordLocator } from '../persistence/types.ts'
-import { PROJECT_HISTORY_RAW_REFERENCE_TYPES, PROJECT_HISTORY_RAW_LEGACY_TYPES, PROJECT_HISTORY_RAW_RECORD_TYPES } from '../../history-source-kinds.ts'
+import { PROJECT_HISTORY_RAW_REFERENCE_TYPES, PROJECT_HISTORY_RAW_LEGACY_TYPES, PROJECT_HISTORY_RAW_RECORD_TYPES } from '../../shared/history-source-kinds.ts'
 
 export const PROJECT_UI_LOG_METADATA = 'projects/ui-log-metadata'
 const rawReferenceTypes = new Set<string>(PROJECT_HISTORY_RAW_REFERENCE_TYPES)

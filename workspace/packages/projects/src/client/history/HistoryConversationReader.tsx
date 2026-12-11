@@ -1,8 +1,8 @@
 /** Bounded chat context, independent of the host's full-conversation Reader. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { ProjectDetail, ProjectHistoryReadResult } from '../../public-types.ts'
-import type { NativeEventSource, NativeProjectSource, NativeProjectSourceItem } from '../../source-types.ts'
-import { historyRecordReadingProjection } from '../../history-display-summary.ts'
+import type { NativeEventSource, NativeProjectSource, NativeProjectSourceItem } from '../../shared/source-types.ts'
+import { historyRecordReadingProjection } from '../../shared/history-display-summary.ts'
 import { ProjectReplyLinkTextBoundary } from '../ProjectReplySessionLinks.tsx'
 import {
   Button, EmptyState, ErrorState, IconChevronLeftOutlineRegular,

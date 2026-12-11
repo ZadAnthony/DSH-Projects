@@ -33,16 +33,15 @@ import type {
   UpdateProjectRequest,
   RenameExecutionSessionRequest, RenameExecutionSessionResult,
 } from '../public-types.ts'
-import { ProjectNotFoundError } from '../runtime.ts'
+import { ProjectNotFoundError } from '../runtime/runtime.ts'
 import type {
   LibraryListRequest, LibraryAddRequest, LibraryEntryRequest, LibraryEntry,
   LibraryOpenRequest, LibraryOpenResult, LibraryListing,
-} from '../library-contract.ts'
+} from '../library/library-contract.ts'
 import type { OverviewRequest, OverviewSourceView, OverviewView } from '../features/overview/contract.ts'
 import type { ExecutionDefaults, ExecutionDefaultsView, ModelCatalog, ProjectInstructions, SessionInstructions, SettingsWriteResult } from '../features/settings/types.ts'
 import type { ProjectUsageQuery, ProjectUsageResult } from '../features/usage/contract.ts'
-import type { ProjectMemoryNotice } from '../memory-notices.ts'
-import type { MemorySnapshot, ProjectMemory, MemoryWriteResult } from '../memory-types.ts'
+import type { MemorySnapshot, ProjectMemory, ProjectMemoryNotice, MemoryWriteResult } from '../memory/memory-types.ts'
 import type { ControlledScheduleDependencies } from '../features/schedule/runtime.ts'
 
 import type {
@@ -76,6 +75,8 @@ export const Config: z<Config> = z.object({
   dataRoot: z.string().min(1).required(),
   presetId: z.union([z.string().min(1), z.const(undefined)]),
   sessionManagerTimeoutMs: z.number().min(1).max(2147483647).step(1).default(60000),
+  sessionManagerDebounceMs: z.number().min(0).max(2147483647).step(1).default(2000),
+  sessionManagerSkipFirstTurnWhenSingleCarrier: z.boolean().default(true),
   memoryModel: z.union([z.object({ provider: z.string().min(1).required(), model: z.string().min(1).required(), maxTokens: z.number().min(1) }), z.const(undefined)]),
   sessionManagerModel: z.union([z.object({ provider: z.string().min(1).required(), model: z.string().min(1).required(), maxTokens: z.number().min(1) }), z.const(undefined)]),
   originalRecording: z.object({ streamCheckpointBytes: z.number().min(1).default(4096), streamCheckpointIntervalMs: z.number().min(1).default(1000) }).default({ streamCheckpointBytes: 4096, streamCheckpointIntervalMs: 1000 }),

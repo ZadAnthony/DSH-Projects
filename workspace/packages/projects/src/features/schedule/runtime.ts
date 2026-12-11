@@ -1,5 +1,5 @@
-import { durableMutationDetails } from '../../metadata-errors.ts'
-import type { RootWriteScope } from '../../metadata-files.ts'
+import { durableMutationDetails } from '../../shared/metadata-errors.ts'
+import type { RootWriteScope } from '../../shared/metadata-files.ts'
 import type { ScheduleState } from './validation.ts'
 import type { ProjectSchedule, ScheduleRunLink, ScheduleRunObservation, ScheduleRunView, ScheduleRunReader, ScheduleSession, ScheduleAccess, ScheduleRequest, RunNowScheduleInput, ManualRunAdmissionResult, ScheduleMetadataFailure, SchedulePendingConsumer, ScheduleDecisionInput, ScheduleDecision } from './contract.ts'
 import { ProjectScheduleStore } from './store.ts'

@@ -17,15 +17,15 @@ DeepSeek Harness 的本地项目协作插件，将多会话协作、长期上下
 
 ## 版本与环境
 
-当前版本为 `0.1.1`。
+当前版本为 `0.2.0`。
 
-本版变化、实际受测范围与已知限制见 [Release 说明](https://github.com/ZadAnthony/DSH-Projects/releases/tag/v0.1.1)。构建检查与实际安装分别说明；不从历史版本推定本版全部通过。模型理解和实际使用效果尚未验证。
+本版变化、实际受测范围与已知限制见 [Release 说明](https://github.com/ZadAnthony/DSH-Projects/releases/tag/v0.2.0)。构建检查与实际安装分别说明；不从历史版本推定本版全部通过。模型理解和实际使用效果尚未验证。
 
 ## 安装
 
 最低宿主版本为 DSH `0.2.2-rc.3`。版本检查接受该版本及以上，实际受测版本见本版 Release 说明。
 
-插件包名为 `dsh-projects-zad`，提供 npm 和 GitHub Release 两种预编译安装包。准确版本及 SHA-256 校验值见 [Releases](https://github.com/ZadAnthony/DSH-Projects/releases/tag/v0.1.1)，仓库源码链接不作直接安装入口。
+插件包名为 `dsh-projects-zad`，提供 npm 和 GitHub Release 两种预编译安装包。准确版本及 SHA-256 校验值见 [Releases](https://github.com/ZadAnthony/DSH-Projects/releases/tag/v0.2.0)，仓库源码链接不作直接安装入口。
 
 **在 DSH「发现」页安装**。在 **插件 → 实验性插件 → 更多** 中启用 **自定义插件市场**，进入 **发现 → 添加索引源**，填入下面的项目索引地址，再搜索 **DSH Projects** 并确认安装。该索引由本项目维护，只列出本插件。
 
@@ -35,10 +35,10 @@ https://raw.githubusercontent.com/ZadAnthony/DSH-Projects/main/market/index.json
 
 DSH 默认没有配置目录，启用功能后仍需添加索引源。已有社区目录的收录和同步由该目录维护者负责；项目索引可以直接使用。发现页及安装行为见 [DSH 官方说明](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.2-rc.3/docs/user/guide/plugin-market.zh.md)。
 
-**Desktop 直接安装**。在 DSH App 中打开 **插件 → 添加插件 → 安装第三方插件**，填写 `dsh-projects-zad@0.1.1`，或粘贴以下 GitHub 安装包 URL。安装后点击 **立即启用**，正常退出并重开 App，在插件详情核对包名、`0.1.1`、安装来源与运行状态。
+**Desktop 直接安装**。在 DSH App 中打开 **插件 → 添加插件 → 安装第三方插件**，填写 `dsh-projects-zad@0.2.0`，或粘贴以下 GitHub 安装包 URL。安装后点击 **立即启用**，正常退出并重开 App，在插件详情核对包名、`0.2.0`、安装来源与运行状态。
 
 ```text
-https://github.com/ZadAnthony/DSH-Projects/releases/download/v0.1.1/dsh-projects-0.1.1.tgz
+https://github.com/ZadAnthony/DSH-Projects/releases/download/v0.2.0/dsh-projects-0.2.0.tgz
 ```
 
 **更新已安装的 Projects**。正常停止相关任务并退出宿主，使用插件管理器更新 `dsh-projects-zad`。已使用 `projects-022` 的用户继续沿用当前资料目录。
@@ -48,7 +48,7 @@ https://github.com/ZadAnthony/DSH-Projects/releases/download/v0.1.1/dsh-projects
 **Web**。准备 Node.js 24 和 `pnpm`，先正常停止已有 Web 服务。已有环境使用当前宿主 CLI 安装和启动。以下以最低宿主版本为例。
 
 ```sh
-npx --yes @deepseek-ai/dsh@0.2.2-rc.3 plugin --profile web add dsh-projects-zad@0.1.1
+npx --yes @deepseek-ai/dsh@0.2.2-rc.3 plugin --profile web add dsh-projects-zad@0.2.0
 npx --yes @deepseek-ai/dsh@0.2.2-rc.3 web
 ```
 

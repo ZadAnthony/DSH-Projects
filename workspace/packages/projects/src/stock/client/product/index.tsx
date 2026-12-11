@@ -16,7 +16,7 @@ import { ProjectMainModelControl, type ProjectMainModelControlInjected } from '.
 import { ProjectCommunicationMessage, type ProjectCommunicationInjected, type ProjectCommunicationMessagePresentation } from '../../../client/ProjectCommunicationCard.tsx'
 import { MemoryNotice } from '../../../client/MemoryNotice.tsx'
 import type {} from '../../../client/project-slots.ts'
-import type { NativeEventSource } from '../../../source-types.ts'
+import type { NativeEventSource } from '../../../shared/source-types.ts'
 import type { ProjectDetail } from '../../../public-types.ts'
 import { installProjectProductToolViews, type ProjectProductCommunicationPorts } from './tool-views.tsx'
 import { installProjectCommunicationQueue } from './communication-queue.tsx'

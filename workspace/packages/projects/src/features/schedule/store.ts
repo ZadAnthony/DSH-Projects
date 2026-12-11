@@ -1,6 +1,6 @@
 import { lstat, readFile, realpath } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { durableMutationDetails, ensureDirectoryDurable, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../metadata-files.ts'
+import { durableMutationDetails, ensureDirectoryDurable, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../shared/metadata-files.ts'
 import type { ScheduleMetadataFailure, SchedulePendingEffect } from './contract.ts'
 import { stateSchema, type ScheduleState } from './validation.ts'
 

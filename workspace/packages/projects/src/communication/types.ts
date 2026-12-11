@@ -17,7 +17,7 @@ export interface CommunicationEndpoint {
   readonly role: 'main' | 'execution';
   readonly title: string;
 }
-import type { NativeProjectSource } from '../source-reference-types.ts';
+import type { NativeProjectSource } from '../shared/source-reference-types.ts';
 export type CommunicationNativeSource = NativeProjectSource;
 /** 保存副本只在本地 holder 读取，原来源失效不改读另一份版本。 */
 export interface CommunicationSavedPartSource {

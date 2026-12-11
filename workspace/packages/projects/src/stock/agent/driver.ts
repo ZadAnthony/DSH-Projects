@@ -63,20 +63,17 @@ import type { Scope } from '@deepseek-ai/dsh-scope'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import type { EpochHeader, RequestContext, Session, SessionId, SessionSeq, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
 import { canonicalHeader, headerEquals, SessionLogOffset, ToolCallRecovery } from '@deepseek-ai/dsh-session'
-import { joinContextSections, renderContextSections, renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
 import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type { Context } from '@deepseek-ai/cordis'
 import { ReactLoopInbox } from './inbox.ts'
-import { RuntimeContextProjection } from '../request/runtime-context.ts'
 import { AssistantStreamAttempt } from './assistant-stream.ts'
 import { SystemPromptProjection } from '../request/runtime-context.ts'
 import { commitProjectDispatch, bindCapturedProjectRequest, prepareProjectRequest, bindProjectRequestHooks, type ProjectDriverPersistence, type ProjectRequestHooks } from '../request/dispatch.ts'
-import { planRequestDispatch, commitRequestPlan } from '../request/projection.ts'
+import { planAndCommitProjectRequest, renderProjectSystemPrompt } from '../request/pipeline.ts'
 import { latestProjectDispatch, dispatchFacts, type ProjectRequestPayloadStore, type ProjectRequestPayload } from '../request/records.ts'
-import { nativeSourceDigest } from '../../native-source-host.ts'
-import { prepareRuntimeCurrentBlocks, withRuntimeRequestProjection } from '../request/runtime-current.ts'
+import { nativeSourceDigest } from '../../shared/native-source-host.ts'
 import { emitProjectTurnSettled, emitProjectCancelRequested, emitProjectInboxClaimed, type PreparedRequestContext } from '../request/harness.ts'
 import { withProjectCallIdentity } from '../model/capture.ts'
 import { projectRecordingPolicy } from '../recording/index.ts'
@@ -97,13 +94,15 @@ type Phase =
 
 type StepEndReason = Extract<TurnEndReason, { kind: 'completed' | 'max-tokens' }>
 
+/** Hard safety cap on consecutive request retries within a single step. */
+export const MAX_STEP_RETRIES = 12
+
 type PreparedStep =
   | { kind: 'reject' }
   | {
     kind: 'enter'
     messages: UserMessage[]
     startsRequestSeries?: true
-    assembly: PromptAssembly
     selection: Readonly<ModelSelection>
     toolSet: ResolvedToolSet
   }
@@ -174,7 +173,6 @@ export class ProjectAgent implements Agent {
   private requestHeaderSeq: SessionSeq | undefined
   /** Surface generation at attachment or the preceding built request. */
   private requestSurfaceGeneration: number
-  private readonly runtimeContext: RuntimeContextProjection
   /** Process-local revision of assistant frames for this attached Session. */
   private assistantStreamRevision = 0
   private assistantAttemptCounter = 0
@@ -186,6 +184,8 @@ export class ProjectAgent implements Agent {
   private recordingStop = false
   private cancelRevision = 0
   private wakeInvalidationRevision = 0
+  private lastOwner?: { readonly projectId: string; readonly logicalSessionId: string }
+  private lastRole?: 'work' | 'memory' | 'manager'
   private drivingPolicy: () => boolean = () => true
   setDrivingPolicy(policy: () => boolean): () => void {
     const previous = this.drivingPolicy; this.drivingPolicy = policy
@@ -212,7 +212,6 @@ export class ProjectAgent implements Agent {
     this.inbox = new ReactLoopInbox({ stateOf: () => projections.inbox() }, session, this.dispatch, () => { this.claimedInputs = undefined })
     const lastTurn = this.loopCtx.agents.turnBoundaryOf(session).lastTurn
     this.phase = { kind: 'idle', lastTurn }
-    this.runtimeContext = new RuntimeContextProjection(this.ctx, session)
     this.systemPrompt = new SystemPromptProjection(session)
   }
 
@@ -415,20 +414,16 @@ export class ProjectAgent implements Agent {
     if (selection === undefined) throw new Error(`agent "${this.id}" has no provider/model: record a complete model selection before preparing a step`)
     const toolSet = await this.loopCtx.tools.resolve({ agent: this, modelSelection: selection, signal })
     try {
-      const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: selection, toolSet })
-      signal.throwIfAborted()
-      const sections = renderContextSections(assembly)
-      const context = this.runtimeContext.project(joinContextSections(sections), sections)
       const decision = await this.dispatch.waterfall(
         'agent/pre-step', { messages: claimed, ...position, signal, modelSelection: selection },
         (): Promise<PreStepDecision> => Promise.resolve<PreStepDecision>({
           kind: 'enter',
-          messages: context === undefined ? claimed : [...claimed, context],
+          messages: claimed,
         }),
       )
       signal.throwIfAborted()
       if (decision.kind === 'reject') { toolSet.dispose(); return decision }
-      return { ...decision, assembly, selection, toolSet }
+      return { ...decision, selection, toolSet }
     } catch (error) { toolSet.dispose(); throw error }
   }
 
@@ -470,6 +465,7 @@ export class ProjectAgent implements Agent {
     const { signal } = phase.abort
     signal.throwIfAborted()
     const turn = phase.turn + 1
+    const turnStartedAtMs = Date.now()
     let turnStartSeq!: SessionSeq
     try {
       turnStartSeq = this.session.append('turn/start', { turn }).seq
@@ -557,13 +553,18 @@ export class ProjectAgent implements Agent {
       try {
         // oxlint-disable-next-line typescript/no-non-null-assertion -- every exit assigns a turn ending
         const turnEnd = this.session.append('turn/end', { turn, reason: turnEnds! })
-        await this.persistence.flush()
         if (turnEnds?.kind === 'completed' || turnEnds?.kind === 'max-tokens') {
           this.session.append('projects/turn-settled', { turn, throughSeq: this.session.seq - 1 })
-          await this.persistence.flush()
         }
+        await this.persistence.flush()
         const consumedInputs = this.session.snapshotEvents(SessionLogOffset(turnStartSeq + 1), SessionLogOffset(turnEnd.seq)).flatMap(event => event.type === 'user/message' && event.data.currentBlock === undefined && event.data.source.kind !== 'runtime-context' ? [{messageId:event.data.id,source:event.data.source,eventSeq:event.seq}] : [])
-        emitProjectTurnSettled({agent:this,signal,turn,startSeq:turnStartSeq,endSeq:turnEnd.seq,reason:turnEnds!,consumedInputs})
+        const owner = this.lastOwner ?? latestProjectDispatch(this.session)?.data.payload.owner
+        emitProjectTurnSettled({
+          agent: this, signal, turn, startSeq: turnStartSeq, endSeq: turnEnd.seq, reason: turnEnds!, consumedInputs,
+          startedAtMs: turnStartedAtMs, stepCount: phase.step,
+          ...(owner === undefined ? {} : { projectId: owner.projectId, logicalSessionId: owner.logicalSessionId }),
+          ...(this.lastRole === undefined ? {} : { role: this.lastRole }),
+        })
       } catch (error: unknown) {
         this.throwError(error)
       }
@@ -585,6 +586,7 @@ export class ProjectAgent implements Agent {
     signal.throwIfAborted()
 
     let firstAttempt = true
+    let retryCount = 0
     while (true) {
       this.persistence.assertHealthy()
       const attempt = ++this.requestAttempt
@@ -592,11 +594,11 @@ export class ProjectAgent implements Agent {
       try {
       const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
       const prepared = await prepareProjectRequest(this.requestHooks, { agent: this, turn, step, attempt, signal, purpose:'conversation',config,context:preparedCall?.context })
+      this.lastRole = prepared.role
       const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: decision.selection, toolSet: decision.toolSet })
       signal.throwIfAborted()
       const admissionStartSeq = this.session.seq
-      const renderedPrompt = [renderPrompt(assembly), prepared.currentRequirements].filter(Boolean).join('\n\n')
-      const sections = renderContextSections(assembly)
+      const renderedPrompt = renderProjectSystemPrompt(assembly, prepared.currentRequirements)
       const startsRequestSeries = firstAttempt && decision.startsRequestSeries === true
       const commits = this.systemPrompt.project(renderedPrompt, {
         inHistory: preparedCall?.systemPromptUpdate === 'in-history',
@@ -610,41 +612,37 @@ export class ProjectAgent implements Agent {
       if (firstAttempt) {
         const messages = modelSwitchMessages(decision.messages, this.session.requestHeader()?.config, decision.selection)
         for (const message of messages) {
-          // The pre-step candidate may have crossed async configuration work.
-          // Admit the snapshot from this exact attempt's fresh assembly below.
+          // Runtime sections enter the same current-object planner as product blocks below.
           if (message.source.kind === 'runtime-context') continue
           signal.throwIfAborted()
           this.session.append('user/message', message, { surfaceOp: 'append' })
           this.admitClaimedInput(message)
         }
       }
-      // Runtime sections enter the same current-object planner as product blocks.
       firstAttempt = false
       const previousDispatch = latestProjectDispatch(this.session)
       const priorPromptDigest = previousDispatch === undefined ? undefined : dispatchFacts(previousDispatch).systemContentDigest
       const frontChanged = (priorPromptDigest!==undefined&&priorPromptDigest!==nativeSourceDigest(createSystemMessage(renderedPrompt).content)) || this.toolsChanged(assembly.tools)
       const envelope = this.commitRequestEnvelope(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
       const selected = prepared.historySeqs === undefined ? prepared.role === 'work' ? undefined : this.session.surface.nodes.filter(seq=>seq>=turnStartSeq) : prepared.historySeqs
-      const planning = {
-        owner:{purpose:'conversation' as const,turn,step,attempt},header:this.session.requestHeader()!,
-        ...this.requestHeaderSeq===undefined?{}:{headerSeq:this.requestHeaderSeq},
-        ...selected===undefined?{}:{historySeqs:[...new Set([...selected,...this.session.surface.nodes.filter(seq=>seq>=admissionStartSeq)])]},
-        sourcedHistory:prepared.sourcedHistory,
-        system:createSystemMessage(renderedPrompt),
-        currentBlocks:[...(prepared.currentBlocks??[]),...prepareRuntimeCurrentBlocks(this.session,sections)],
-        historyProjection:withRuntimeRequestProjection(prepared.historyProjection,sections),
-        inputPolicy:prepared.inputPolicy,toolUpdate:preparedCall?.toolUpdate,
-        ...frontChanged?{allowNewOmissions:'front-change' as const}:{},
-      }
-      let plan=planRequestDispatch(this.session,planning)
-      if(prepared.projectCandidate){
-        const projection=await prepared.projectCandidate({candidate:plan,signal,contextWindow:preparedCall?.context?.contextWindow,reservedOutputTokens:config.maxTokens??0,imageRequestPricing:preparedCall!==undefined&&preparedProjectConfigurationGeneration(preparedCall)!==undefined?preparedProjectImagePricing(preparedCall):this.loopCtx.llm.imageRequestPricing(config.provider,config.model)})
-        if(projection.length>0||this.session.seq!==plan.baseRevision) plan=planRequestDispatch(this.session,{...planning,contentProjection:projection})
-      }
-      const context=commitRequestPlan(this.session,plan)
+      const { plan, context } = await planAndCommitProjectRequest({
+        session: this.session,
+        owner: { purpose: 'conversation', turn, step, attempt },
+        header: this.session.requestHeader()!,
+        ...(this.requestHeaderSeq === undefined ? {} : { headerSeq: this.requestHeaderSeq }),
+        ...(selected === undefined ? {} : { historySeqs: [...new Set([...selected, ...this.session.surface.nodes.filter(seq => seq >= admissionStartSeq)])] }),
+        assembly,
+        prepared,
+        config,
+        preparedCall,
+        fallbackImagePricing: () => this.loopCtx.llm.imageRequestPricing(config.provider, config.model),
+        signal,
+        ...(frontChanged ? { allowNewOmissions: 'front-change' as const } : {}),
+      })
       const candidate={...envelope,messages:plan.messages.map(item=>item.message),...plan.toolHistory===undefined?{}:{toolHistory:plan.toolHistory}}
       let captured: ProjectRequestPayload | undefined
-      const dispatch = commitProjectDispatch(this.session, candidate, { turn, step, attempt },context,lease?.preset,this.loopCtx.sessionPersistence as unknown as ProjectRequestPayloadStore, value => { captured = value })
+      const dispatch = commitProjectDispatch(this.session, candidate, { turn, step, attempt },context,lease?.preset,this.loopCtx.sessionPersistence as unknown as ProjectRequestPayloadStore, value => { captured = value }, { ctx: this.ctx, frontChanged, startsSeries: startsRequestSeries, role: prepared.role })
+      this.lastOwner = { projectId: dispatch.data.payload.owner.projectId, logicalSessionId: dispatch.data.payload.owner.logicalSessionId }
       await this.persistence.flush()
       if (captured === undefined) throw new Error('PROJECT_REQUEST_CAPTURE_UNAVAILABLE')
       const request = markAgentLoopRequest(bindCapturedProjectRequest(captured.request, this.session, signal))
@@ -724,6 +722,9 @@ export class ProjectAgent implements Agent {
             'assistant/attempt',
             () => this.session.append('assistant/attempt', { turn, step, stream: live.stream }).seq,
           )
+          if (retryCount >= MAX_STEP_RETRIES) {
+            throw LlmError.fromFailure(finish.failure)
+          }
           const action = await this.dispatch.waterfall(
             'agent/request-error', {
               turn,
@@ -739,6 +740,7 @@ export class ProjectAgent implements Agent {
           if (action?.kind !== 'retry') {
             throw LlmError.fromFailure(finish.failure)
           }
+          retryCount++
           continue
         }
 
@@ -769,6 +771,12 @@ export class ProjectAgent implements Agent {
           context => this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context]),
           this.maxParallelToolCalls, this.persistence,
           decision.toolSet,
+          {
+            projectId: dispatch.data.payload.owner.projectId,
+            logicalSessionId: dispatch.data.payload.owner.logicalSessionId,
+            role: prepared.role,
+            requestId: dispatch.data.dispatchId,
+          },
         )
         return concluded ? { kind: 'completed' } : null
       } catch (error: unknown) {

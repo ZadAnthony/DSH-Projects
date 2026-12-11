@@ -1,5 +1,5 @@
 /** 无正文通信事实codec与repository；物理提交只复用ProjectStore原子写队列。 */
-import type { ProjectStore } from '../records.ts';
+import type { ProjectStore } from '../records/records.ts';
 import type { CommunicationOperation, CommunicationOperationCollection } from './types.ts';
 import { array, decodeCommunicationFailure, exact, jsonFrozen, object, text, validateEndpoint, validateInvocation, validateLocator } from './contract.ts';
 export type {

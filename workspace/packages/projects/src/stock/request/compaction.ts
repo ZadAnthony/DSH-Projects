@@ -26,18 +26,15 @@ SOFTWARE.
 import BasicCompactionEngine, { type BasicCompactionConfig, type ResolvedConfig } from '@deepseek-ai/dsh-compaction-basic'
 import type { CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { CommandId } from '@deepseek-ai/dsh-commands/brand'
-import type { SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import { createProjectCompactionMeter } from './compaction-meter.ts'
 import { assembleContextFor } from '@deepseek-ai/dsh-agent'
-import { createSystemMessage } from '@deepseek-ai/dsh-llm'
-import { renderPrompt, renderContextSections } from '@deepseek-ai/dsh-system-prompt'
 import { deriveEventMessage } from '@deepseek-ai/dsh-session'
 import { projectRequestHooks, prepareProjectRequest, commitProjectAuxiliaryDispatch, bindCapturedProjectRequest } from './dispatch.ts'
 import { prepareProjectHarness } from './harness.ts'
-import { planRequestDispatch, commitRequestPlan } from './projection.ts'
+import { planAndCommitProjectRequest } from './pipeline.ts'
 import { isProjectAuxiliaryDispatch, type ProjectRequestPayloadStore, type ProjectRequestPayload } from './records.ts'
-import { prepareRuntimeCurrentBlocks, withRuntimeRequestProjection } from './runtime-current.ts'
-import { withProjectCallIdentity, preparedProjectImagePricing, preparedProjectConfigurationGeneration } from '../model/capture.ts'
+import { withProjectCallIdentity } from '../model/capture.ts'
 /**
  * Default one-shot summarization and durable checkpoint framing.
  *
@@ -58,6 +55,7 @@ interface SummaryConfig {
   readonly summarizationProvider: string
   readonly summarizationModel: string
   readonly maxTokens: number
+  readonly extraSuffix?: string
 }
 
 /** Tags wrapping the structured summary inside the landed checkpoint node. */
@@ -156,28 +154,29 @@ export async function summarizeWithLlm(
     const prepareInput={agent,turn,step,attempt,signal:abort,purpose:'compaction' as const,config:call.config,context:call.context}
     const prepared=hooks?.prepare?await prepareProjectRequest(hooks,prepareInput):await prepareProjectHarness(prepareInput)
     const assembly=await agent.ctx.systemPrompt.assemble({...assembleContextFor(agent,abort),modelSelection:selection,toolSet})
-    const sections=renderContextSections(assembly)
     const selectedIds=new Set(input.messages.map(message=>message.id))
     const allowed=prepared.historySeqs===undefined?undefined:new Set(prepared.historySeqs)
     const historySeqs=agent.session.surface.nodes.filter(seq=>{
       const event=agent.session.eventAt(seq),message=event?deriveEventMessage(event):null
       return message!==null&&selectedIds.has(message.id)&&(allowed===undefined||allowed.has(seq))
     })
-    const planning={owner:{purpose:'compaction' as const,compactionId:start.data.compactionId,attempt},header:{config:call.config,tools:assembly.tools,adapterDefaults:call.adapterDefaults},toolUpdate:call.toolUpdate,
-      historySeqs,system:createSystemMessage([renderPrompt(assembly),prepared.currentRequirements].filter(Boolean).join('\n\n')),
-      currentBlocks:[...(prepared.currentBlocks??[]),...prepareRuntimeCurrentBlocks(agent.session,sections)],historyProjection:withRuntimeRequestProjection(prepared.historyProjection,sections),
-      sourcedHistory:prepared.sourcedHistory,inputPolicy:prepared.inputPolicy,
-      suffix:[deepFreeze({role:'user' as const,content:[{type:'text' as const,text:COMPACTION_INSTRUCTION}]})],allowNewOmissions:'pressure' as const}
-    let plan=planRequestDispatch(agent.session,planning)
-    if(prepared.projectCandidate){
-      const changes=await prepared.projectCandidate({candidate:plan,signal:abort,contextWindow:call.context?.contextWindow,reservedOutputTokens:call.config.maxTokens??0,
-        imageRequestPricing:preparedProjectConfigurationGeneration(call)!==undefined?preparedProjectImagePricing(call):ctx.llm.imageRequestPricing(call.config.provider,call.config.model)})
-      if(changes.length>0||agent.session.seq!==plan.baseRevision) plan=planRequestDispatch(agent.session,{...planning,contentProjection:changes})
-    }
-    const context=commitRequestPlan(agent.session,plan)
+    const { plan, context } = await planAndCommitProjectRequest({
+      session: agent.session,
+      owner: { purpose: 'compaction', compactionId: start.data.compactionId, attempt },
+      header: { config: call.config, tools: assembly.tools, adapterDefaults: call.adapterDefaults },
+      historySeqs,
+      assembly,
+      prepared,
+      config: call.config,
+      preparedCall: call,
+      fallbackImagePricing: () => ctx.llm.imageRequestPricing(call.config.provider, call.config.model),
+      signal: abort,
+      suffix: [deepFreeze({ role: 'user' as const, content: [{ type: 'text' as const, text: [config.extraSuffix, COMPACTION_INSTRUCTION].filter(Boolean).join('\n\n') }] })],
+      allowNewOmissions: 'pressure',
+    })
     const candidate:GenerateOptions={...call.config,messages:plan.messages.map(item=>item.message),...plan.envelope.tools===undefined?{}:{tools:plan.envelope.tools},...plan.toolHistory===undefined?{}:{toolHistory:plan.toolHistory},sessionId:agent.id,signal:abort,purpose:'compaction'}
     let captured: ProjectRequestPayload | undefined
-    const dispatch=commitProjectAuxiliaryDispatch(agent.session,candidate,{compactionId:start.data.compactionId,attempt},context,lease?.preset,agent.ctx.sessionPersistence as unknown as ProjectRequestPayloadStore,value=>{captured=value})
+    const dispatch=commitProjectAuxiliaryDispatch(agent.session,candidate,{compactionId:start.data.compactionId,attempt},context,lease?.preset,agent.ctx.sessionPersistence as unknown as ProjectRequestPayloadStore,value=>{captured=value},{ctx:agent.ctx,role:prepared.role})
     if(!await agent.ctx.sessions.flush(agent.session))throw new Error('Projects compaction has no durable Session writer')
     if(captured===undefined)throw new Error('PROJECT_REQUEST_CAPTURE_UNAVAILABLE')
     options=bindCapturedProjectRequest(captured.request,agent.session,abort)
@@ -240,7 +239,9 @@ export class ProjectsCompactionEngine extends BasicCompactionEngine {
   // native engine and its retry state remain mounted; no frozen object mutates.
   declare config: ResolvedConfig
   private readonly requestMeter: ReturnType<typeof createProjectCompactionMeter>
+  private readonly pressureCooldown = new WeakMap<Session, { remainingSteps: number; consecutiveFailures: number }>()
   private requestBudget?: (agent: Agent, signal: AbortSignal) => Promise<{ maxTokens: number; headroomTokens: number } | undefined>
+  private compactionSuffix?: () => string
   private operationDepth = 0
   private pendingBudget?: { maxTokens: number; headroomTokens: number }
   constructor(ctx: Context, config: BasicCompactionConfig = {}) {
@@ -249,6 +250,13 @@ export class ProjectsCompactionEngine extends BasicCompactionEngine {
     this.requestMeter = requestMeter
   }
   override async compactIfNeeded(agent: Agent, trigger: CompactionTrigger, signal: AbortSignal) {
+    if (trigger === 'pressure') {
+      const cooldown = this.pressureCooldown.get(agent.session)
+      if (cooldown !== undefined && cooldown.remainingSteps > 0) {
+        cooldown.remainingSteps--
+        return null
+      }
+    }
     if (this.requestBudget !== undefined) {
       const budget = await this.requestBudget(agent, signal)
       signal.throwIfAborted()
@@ -257,12 +265,28 @@ export class ProjectsCompactionEngine extends BasicCompactionEngine {
     }
     return this.withNativePolicy(async () => {
       await this.requestMeter.prepare(agent, signal)
-      return super.compactIfNeeded(agent, trigger, signal)
+      try {
+        const result = await super.compactIfNeeded(agent, trigger, signal)
+        if (result !== null) this.pressureCooldown.delete(agent.session)
+        return result
+      } catch (error) {
+        if (trigger === 'pressure' && !signal.aborted) {
+          const previous = this.pressureCooldown.get(agent.session)
+          const consecutiveFailures = (previous?.consecutiveFailures ?? 0) + 1
+          const remainingSteps = Math.min(8, 2 ** Math.min(consecutiveFailures, 3))
+          this.pressureCooldown.set(agent.session, { remainingSteps, consecutiveFailures })
+        }
+        throw error
+      }
     })
   }
   /** Bot-only capacity refresh, before native policy selection and pressure. */
   setRequestBudgetResolver(resolve: NonNullable<ProjectsCompactionEngine['requestBudget']>): void {
     this.requestBudget = resolve
+  }
+  /** Bot-only auxiliary compaction directive appended to the final user suffix instead of mutating system prompt. */
+  setCompactionSuffix(suffix: () => string): void {
+    this.compactionSuffix = suffix
   }
   /** Replace only the bot's summary cap and headroom, retaining native policy. */
   updateRequestBudget(budget: { maxTokens: number; headroomTokens: number }): void {
@@ -290,20 +314,25 @@ export class ProjectsCompactionEngine extends BasicCompactionEngine {
   override async compactRegion(start: SessionSeq, end: SessionSeq, agent: Agent, signal?: AbortSignal) {
     return this.withNativePolicy(async () => {
       await this.requestMeter.prepare(agent, signal)
-      return super.compactRegion(start, end, agent, signal)
+      const result = await super.compactRegion(start, end, agent, signal)
+      if (result !== null) this.pressureCooldown.delete(agent.session)
+      return result
     })
   }
   override async compactNow(agent: Agent, signal: AbortSignal, sourceCommandId?: CommandId) {
     return this.withNativePolicy(async () => {
       await this.requestMeter.prepare(agent, signal)
-      return super.compactNow(agent, signal, sourceCommandId)
+      const result = await super.compactNow(agent, signal, sourceCommandId)
+      if (result !== null) this.pressureCooldown.delete(agent.session)
+      return result
     })
   }
   protected override summarize(input:SummarizationInput,agent:Agent,signal?:AbortSignal):Promise<SummaryResult>{
     const latest=agent.session.requestHeader()?.config
     const route=latest??{...agent.options,...agent.model.current()}
     const override=this.config.modelPolicies.find(policy=>policy.provider===route.provider&&policy.model===route.model)
-    return summarizeWithLlm(this.ctx,{summarizationProvider:override?.summarizationProvider??this.config.summarizationProvider,summarizationModel:override?.summarizationModel??this.config.summarizationModel,maxTokens:override?.maxTokens??this.config.maxTokens},input,agent,signal)
+    const extraSuffix=this.compactionSuffix?.()
+    return summarizeWithLlm(this.ctx,{summarizationProvider:override?.summarizationProvider??this.config.summarizationProvider,summarizationModel:override?.summarizationModel??this.config.summarizationModel,maxTokens:override?.maxTokens??this.config.maxTokens,...(extraSuffix===undefined?{}:{extraSuffix})},input,agent,signal)
   }
 }
 export default ProjectsCompactionEngine

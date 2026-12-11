@@ -29,20 +29,11 @@ import { canonicalHeader, headerEquals, foldSurface, deriveEventMessage, Session
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { RequestCurrentBlockKey, RequestCandidateMessage, RequestContentProjection, RequestBodyOccurrence, RequestOmissionRelation, RequestOccurrenceRef, RequestDispatchPlanInput, RequestDispatchPlan, RequestDispatchedCurrentBlock, RequestInputRecord, RequestDispatchData, RequestHistoryImport, RequestSourcedHistory } from './types.ts'
 import { dispatchFacts, latestProjectContextDispatch, type ProjectRequestRuntimeFacts } from './records.ts'
-import { nativeSourceDigest } from '../../native-source-host.ts'
-export type ContextDispatch = { seq: SessionSeq; data: ProjectRequestRuntimeFacts }
+import { nativeSourceDigest } from '../../shared/native-source-host.ts'
+export type ContextDispatch = { seq: SessionSeq; prefixLength: number; data: ProjectRequestRuntimeFacts }
 export function getLatestConversationDispatch(session: Session): ContextDispatch | undefined {
   const event = latestProjectContextDispatch(session)
-  return event === undefined ? undefined : { seq: event.seq, data: dispatchFacts(event) }
-}
-export function deriveRequestDispatch(session: Session, seq: SessionSeq) {
-  const event=session.eventAt(seq)
-  if(event?.type!=='projects/request-dispatch')throw new Error('Project request dispatch is unavailable')
-  const data=event.data, context=data.context
-  const surfaceIndexBySeq=new Map<SessionSeq,number>()
-  for(const [index,row] of (context?.surface??[]).entries()) if(!surfaceIndexBySeq.has(row.seq)) surfaceIndexBySeq.set(row.seq,index)
-  return {event,messages:data.request.messages,envelope:canonicalHeader({config:{provider:data.request.provider,model:data.request.model,...data.request.reasoningEffort===undefined?{}:{reasoningEffort:data.request.reasoningEffort},...data.request.maxTokens===undefined?{}:{maxTokens:data.request.maxTokens},...data.request.temperature===undefined?{}:{temperature:data.request.temperature},...data.request.stop===undefined?{}:{stop:data.request.stop}},...data.request.tools===undefined?{}:{tools:data.request.tools}}),toolHistory:data.request.toolHistory,
-    origins:context?.messages.map(record=>record.kind==='literal'?{kind:'literal' as const,...record.history?{history:record.history}:{}}:{kind:'event' as const,seq:record.seq,surfaceIndex:surfaceIndexBySeq.get(record.seq)??-1})??data.request.messages.map(()=>({kind:'literal' as const}))}
+  return event === undefined ? undefined : { seq: event.seq, prefixLength: event.data.prefixLength, data: dispatchFacts(event) }
 }
 export function readRequestHistory(session: Session, selectedSeqs?: readonly SessionSeq[]): readonly RequestCandidateMessage[] {
  const selected=selectedSeqs===undefined?undefined:new Set(selectedSeqs)
@@ -108,8 +99,8 @@ function overrides(history: readonly RequestCandidateMessage[], changes: readonl
     return {...item,message:{...item.message,content}}
   })
 }
-/** Validate inherited relations before creating any new omission at an allowed trigger. */
-function omissionsFor(occurrences: readonly RequestBodyOccurrence[], inherited: readonly RequestOmissionRelation[], allowNew: boolean): RequestOmissionRelation[] {
+/** Validate inherited relations before creating any new omission at an allowed trigger or at the uncached tail. */
+function omissionsFor(occurrences: readonly RequestBodyOccurrence[], inherited: readonly RequestOmissionRelation[], allowNew: boolean, previousPrefixLength?: number): RequestOmissionRelation[] {
   const byRef=new Map(occurrences.map(item=>[refKey(item),item]))
   if(byRef.size!==occurrences.length) throw new Error('duplicate body occurrence selector')
   const relations:RequestOmissionRelation[]=[]; const omitted=new Set<string>()
@@ -125,6 +116,16 @@ function omissionsFor(occurrences: readonly RequestBodyOccurrence[], inherited: 
     const a=byRef.get(refKey(old.omitted)); const b=byRef.get(refKey(old.keeper))
     if(!a||!b||a===b||a.body!==b.body||!equal(a.identity,b.identity)||!equal(a.identity,old.identity)||omitted.has(refKey(b))) continue
     relations.push(old); omitted.add(refKey(a))
+  }
+  const TAIL_OMISSION_MIN_CHARS = 256
+  const tailStart=previousPrefixLength??0
+  for(const a of occurrences){
+    const aKey=refKey(a)
+    if(a.seq<tailStart||a.body.length<TAIL_OMISSION_MIN_CHARS||omitted.has(aKey)) continue
+    const keeper=occurrences.find(b=>!omitted.has(refKey(b))&&equal(b.identity,a.identity)&&b.body===a.body)
+    if(keeper===undefined||keeper===a) continue
+    relations.push({omitted:{messageId:a.messageId,selector:a.selector},keeper:{messageId:keeper.messageId,selector:keeper.selector},identity:a.identity})
+    omitted.add(aKey)
   }
   return relations
 }
@@ -154,11 +155,12 @@ export function planRequestDispatch(session: Session, input: RequestDispatchPlan
   for(const item of base) if(item.origin.kind==='event'&&!baseBySeq.has(item.origin.seq)) baseBySeq.set(item.origin.seq,item)
   const blocks=input.currentBlocks??[]; const blockKeys=new Set(blocks.map(key)); const producers=new Set(blocks.map(block=>block.producer))
   if(blockKeys.size!==blocks.length) throw new Error('duplicate current block key')
+  const retainHistoryKeys=new Set(blocks.filter(block=>block.retainHistory===true).map(key))
   let history:RequestCandidateMessage[]=base.filter(item=>{
     if(input.system!==undefined&&item.message.role==='system') return false
     if(!identifiedUser(item.message)||item.message.currentBlock===undefined) return true
     const currentBlock=item.message.currentBlock
-    if(producers.has(currentBlock.producer)) return false
+    if(producers.has(currentBlock.producer)) return retainHistoryKeys.has(key(currentBlock))
     return previous?.data.currentBlocks.some(block=>{
       return key(block)===key(currentBlock)&&block.eventSeq!==undefined&&item.origin.kind==='event'&&block.eventSeq===item.origin.seq
     })===true
@@ -168,14 +170,14 @@ export function planRequestDispatch(session: Session, input: RequestDispatchPlan
     if(block.value===null) continue
     const old=previous?.data.currentBlocks.find(row=>key(row)===key(block))
     const retained=old?.eventSeq===undefined?undefined:baseBySeq.get(old.eventSeq)
-    let item:RequestCandidateMessage
-    if(input.owner.purpose==='conversation'&&retained&&old&&old.contentDigest===nativeSourceDigest(block.value.content)&&old.sourceDigest===nativeSourceDigest(block.value.source)) item=retained
-    else {
+    const unchanged=retained!==undefined&&old!==undefined&&old.contentDigest===nativeSourceDigest(block.value.content)&&old.sourceDigest===nativeSourceDigest(block.value.source)
+    if(unchanged) {
+      if(block.retainHistory!==true) history.push(retained)
+    } else {
       const message=deepFreeze({...createUserMessage(block.value),currentBlock:{producer:block.producer,key:block.key}})
-      item={message,origin:{kind:'literal'}}
+      history.push({message,origin:{kind:'literal'}})
       if(input.owner.purpose==='conversation') newMessages.add(message)
     }
-    history.push(item)
     currents.push({producer:block.producer,key:block.key,inputIndex:0})
   }
   // Retained current nodes keep their real historical positions; only new blocks go to the tail.
@@ -209,19 +211,20 @@ export function planRequestDispatch(session: Session, input: RequestDispatchPlan
     occurrences=projected.occurrences.filter(o=>eventMessageIds.get(o.seq)?.has(o.messageId)).toSorted((a,b)=>firstMessageIndex.get(a.messageId)!-firstMessageIndex.get(b.messageId)!)
   }
   const currentnessHistory=history
-  const omissions=omissionsFor(occurrences,previous?.data.omissions??[],input.allowNewOmissions!==undefined)
+  const omissions=omissionsFor(occurrences,previous?.data.omissions??[],input.allowNewOmissions!==undefined,previous?.prefixLength)
   const omittedRefs=new Set(omissions.map(relation=>refKey(relation.omitted)))
   const omitted=occurrences.filter(o=>omittedRefs.has(refKey(o)))
   if(omitted.length>0&&input.historyProjection) history=overrides(history,input.historyProjection.renderOmissions(history,omitted))
   history.push(...(input.suffix??[]).map(message=>({message,origin:{kind:'literal' as const}})))
   history=overrides(history,input.contentProjection)
   for(const current of currents){
-    const index=history.findIndex(item=>identifiedUser(item.message)&&item.message.currentBlock!==undefined&&key(item.message.currentBlock)===key(current))
+    const index=history.findLastIndex(item=>identifiedUser(item.message)&&item.message.currentBlock!==undefined&&key(item.message.currentBlock)===key(current))
     if(index<0) throw new Error('current block missing from final request');(current as {inputIndex:number}).inputIndex=index
   }
   for(const [inputIndex,item] of history.entries()) {
     if(!identifiedUser(item.message)||item.message.currentBlock===undefined) continue
     const currentBlock=item.message.currentBlock
+    if(producers.has(currentBlock.producer)) continue
     if(!currents.some(block=>key(block)===key(currentBlock))) currents.push({...currentBlock,inputIndex})
   }
   const currentnessById=new Map<RequestMessage['id'],RequestCandidateMessage>()

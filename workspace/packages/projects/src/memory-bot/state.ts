@@ -1,7 +1,7 @@
 import { lstat, mkdir, readFile, realpath } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { syncDirectory, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../metadata-files.ts'
+import { syncDirectory, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../shared/metadata-files.ts'
 import type { FrozenMemoryBatch, MemoryBotState } from './types.ts'
 
 export const MEMORY_BOT_STATE_FILE = '.bot-state.json'
@@ -20,22 +20,12 @@ export async function readMemoryBotState(projectDirectory: string, projectId: st
   }
   const value: MemoryBotState = JSON.parse(text)
   if (value.projectId !== projectId) throw new Error('记忆批处理状态不属于当前项目。')
-  return upgradeMemoryBotState(value)
+  return normalizeMemoryBotState(value)
 }
 
-/** Lossless structural migration only: no IO, no completion, no new execution. */
-export function upgradeMemoryBotState(value: MemoryBotState): MemoryBotState {
-  if ((value.version !== 1 && value.version !== 2) || !Array.isArray(value.processed) || !Array.isArray(value.requests)) throw new Error('记忆批处理状态格式不可读。')
+function normalizeMemoryBotState(value: MemoryBotState): MemoryBotState {
+  if (value.version !== 2 || !Array.isArray(value.processed) || !Array.isArray(value.requests)) throw new Error('记忆批处理状态格式不可读。')
   const state = structuredClone(value)
-  if (state.version === 1) {
-    state.version = 2
-    state.pendingBatches = state.frozen === undefined ? [] : [{ ...state.frozen, kind: 'ordinary', legacy: true }]
-    const attempted = new Set(state.frozen?.requestIds ?? [])
-    const retained = state.requests.filter(request => !attempted.has(request.requestId))
-    if (retained.length > 0) state.pendingBatches.push({ batchId: `legacy-pending-${state.projectId}`, kind: 'explicit', cuts: [], requestIds: retained.map(request => request.requestId), legacy: true })
-    // A cold upgrade cannot grant a fresh automatic attempt to historical requests.
-    state.requests = state.requests.map(request => ({ ...request, attempted: true }))
-  }
   if (!Array.isArray(state.pendingBatches)) state.pendingBatches = state.frozen === undefined ? [] : [state.frozen]
   if (new Set(state.pendingBatches.map(batch => batch.batchId)).size !== state.pendingBatches.length) throw new Error('记忆批次标识重复。')
   for (const batch of [...state.pendingBatches, ...(state.frozen === undefined ? [] : [state.frozen])]) {
@@ -77,7 +67,7 @@ export function writeMemoryBotState(projectDirectory: string, state: MemoryBotSt
 
 export async function writeMemoryBotStateWithin(scope: RootWriteScope, projectDirectory: string, state: MemoryBotState, signal?: AbortSignal): Promise<void> {
   await assertStateScope(scope, projectDirectory)
-  state = upgradeMemoryBotState(state)
+  state = normalizeMemoryBotState(state)
   const directory = join(projectDirectory, 'memory')
   await checkDirectory(projectDirectory)
   try { await mkdir(directory, { mode: 0o700 }); await syncDirectory(projectDirectory) }

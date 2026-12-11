@@ -1,6 +1,6 @@
-import type { RootWriteScope } from '../../metadata-contract.ts'
-import type { LibraryFileLocation } from '../../library-contract.ts'
-import type { NativeProjectSource } from '../../source-types.ts'
+import type { RootWriteScope } from '../../shared/metadata-contract.ts'
+import type { LibraryFileLocation } from '../../library/library-contract.ts'
+import type { NativeProjectSource } from '../../shared/source-types.ts'
 
 export interface OverviewRequest { readonly projectId: string }
 

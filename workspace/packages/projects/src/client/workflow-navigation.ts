@@ -1,5 +1,5 @@
 import type { ProjectDetail, ProjectNativeSourceRead, ProjectNavigationTarget } from '../public-types.ts'
-import type { NativeProjectSource } from '../source-types.ts'
+import type { NativeProjectSource } from '../shared/source-types.ts'
 
 /** One actual file gesture; opening it does not declare authorship or create a Library reference. */
 export interface ProjectConversationFileRequest {

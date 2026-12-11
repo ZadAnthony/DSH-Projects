@@ -7,12 +7,7 @@ export interface ProjectPayloadReference {
   readonly id: string; readonly digest: string; readonly bytes: number; readonly owner: ProjectPayloadOwner
   readonly inheritedFrom?: { readonly carrierId: SessionId; readonly createdAt: number; readonly seq: number; readonly eventDigest: string; readonly payloadDigest: string }
 }
-export interface ProjectLegacyRecordReference {
-  readonly kind: 'projects-legacy-record'; readonly version: 1; readonly codec: string
-  readonly owner: ProjectPayloadOwner; readonly seq: number; readonly type: string; readonly time: number
-  readonly byteStart: number; readonly byteEnd: number; readonly rawLineDigest: string; readonly eventDigest: string
-}
-export type ProjectPayloadRef = ProjectPayloadReference | ProjectLegacyRecordReference
+export type ProjectPayloadRef = ProjectPayloadReference
 export interface ProjectRecordLocator {
   readonly seq: number; readonly type: string; readonly time: number
   readonly byteStart: number; readonly byteEnd: number; readonly rawLineDigest: string; readonly eventDigest: string
@@ -32,7 +27,6 @@ export interface CommittedRange {
   readonly commitId: string; readonly revision: string; readonly proof: 'writer-fsync'
 }
 export interface ProjectRangeOptions { readonly signal?: AbortSignal; readonly through?: CommittedRange }
-export type ProjectRunTransform = (event: SessionEvent, original: ProjectLegacyRecordReference) => SessionEvent
 /** Synchronous run-event consumption at an issued exact cut, without retaining a complete seed. */
 export interface ProjectRunVisitorOptions extends ProjectRangeOptions {
   readonly through: CommittedRange

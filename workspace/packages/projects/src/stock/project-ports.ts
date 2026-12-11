@@ -2,15 +2,27 @@
 import type { Agent, AgentHandle, InboxTarget, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import type { SessionEvent, SessionHeader, SessionId, Session, UserMessage } from '@deepseek-ai/dsh-session'
 import type { ToolExecution } from '@deepseek-ai/dsh-tools'
-import type { ProjectStore } from '../records.ts'
-import type { SessionOwnedLifecycle } from '../records-types.ts'
+import type { ProjectStore } from '../records/records.ts'
+import type { SessionOwnedLifecycle } from '../records/records-types.ts'
 import type { ToolInvocationSource } from '../communication/invocation-source.ts'
+import { join, resolve } from 'node:path'
 import type { ProjectReadPort } from './read/index.ts'
-import type { ProjectsDeletionV1Scope } from '../deletion-v1.ts'
+import type { ProjectsDeletionV1Scope } from '../records/deletion-all.ts'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import type { OwnedSubagentMember, OwnedQuiescence, OwnedRetirement, OwnedRetirementOptions, ProjectAbsentCarrierProof } from './control/identity.ts'
-import type { ProjectPaths } from './project-paths.ts'
-import type { UserInputTimingState } from '../input-timing.ts'
+import type { UserInputTimingState } from '../shared/input-timing.ts'
+
+/** One new-format home; domain stores all use the records root beneath it. */
+export interface ProjectPaths {
+  readonly dataRoot: string
+  readonly recordsRoot: string
+  project(projectId: string): string
+}
+export function createProjectPaths(dataRoot: string): ProjectPaths {
+  const home = resolve(dataRoot)
+  const recordsRoot = join(home, 'projects')
+  return Object.freeze({ dataRoot: home, recordsRoot, project: (id: string) => join(recordsRoot, id) })
+}
 
 export interface ProjectSourceExecutionDisposition {
   readonly state: 'active' | 'readonly' | 'unknown'

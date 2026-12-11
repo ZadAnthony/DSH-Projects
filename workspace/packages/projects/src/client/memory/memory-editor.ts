@@ -1,6 +1,6 @@
 import { projectCopy, type ProjectsTranslate } from '../ui/copy.ts'
-import type { MemoryDraft, MemoryScope, MemoryType, MemoryWriteResult, ProjectMemory, SaveMemoryInput, StoredMemoryDraft, StoredMemoryScope } from '../../memory-types.ts'
-import { LEGACY_MEMORY_SCOPE_NOTICE, memoryMutationFailure } from '../../memory-types.ts'
+import type { MemoryDraft, MemoryScope, MemoryType, MemoryWriteResult, ProjectMemory, SaveMemoryInput, StoredMemoryDraft, StoredMemoryScope } from '../../memory/memory-types.ts'
+import { memoryMutationFailure } from '../../memory/memory-types.ts'
 
 export function emptyMemoryDraft(): MemoryDraft {
   return { title: '', summary: '', body: '', type: 'rule', nature: 'confirmed', scope: { kind: 'project' }, sources: [] }
@@ -12,7 +12,6 @@ export function memoryDraftKey(draft: StoredMemoryDraft): string {
 }
 
 export function memoryEditInput(draft: StoredMemoryDraft, current?: ProjectMemory): SaveMemoryInput {
-  if (draft.scope.kind === 'work') throw new Error(LEGACY_MEMORY_SCOPE_NOTICE)
   return {
     ...draft, scope: scopeWithTargets(draft.scope.kind, scopeTargets(draft.scope)), sources: structuredClone(draft.sources),
     ...(current === undefined ? {} : { id: current.id, expectedRevision: current.revision }),
@@ -38,7 +37,6 @@ export function memoryOutcome(result: MemoryWriteResult, copy: ProjectsTranslate
 export function scopeTargets(scope: StoredMemoryScope): string {
   switch (scope.kind) {
     case 'project': return ''
-    case 'work': return scope.workIds.join('\n')
     case 'session': return scope.sessionIds.join('\n')
     case 'file': return scope.paths.join('\n')
     case 'topic': return scope.topics.join('\n')
@@ -54,7 +52,6 @@ export function scopeWithTargets(kind: MemoryScope['kind'], text: string, preser
     case 'session': return { kind, sessionIds: targets }
     case 'file': return { kind, paths: targets }
     case 'topic': return { kind, topics: targets }
-    default: throw new Error(LEGACY_MEMORY_SCOPE_NOTICE)
   }
 }
 

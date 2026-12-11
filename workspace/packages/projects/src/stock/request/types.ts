@@ -37,6 +37,8 @@ declare module '@deepseek-ai/dsh-llm' {
 /** Current value; null is an owner-confirmed absence, never a read failure. */
 export interface RequestCurrentBlock extends RequestCurrentBlockKey {
   readonly value: null | { readonly content: readonly ContentBlock[]; readonly source: MessageSource }
+  /** Retain prior historical occurrences in place when the block updates, instead of retiring them. */
+  readonly retainHistory?: boolean
 }
 /** One read-only external history message; it never enters the native Inbox or surface. */
 export interface RequestSourcedHistory {

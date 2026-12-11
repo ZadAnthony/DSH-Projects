@@ -25,12 +25,12 @@ import type {
   ProjectDetail, ProjectInstructionsSaveRequest, ProjectSummary,
   SessionInstructionsRequest, SessionInstructionsSaveRequest,
 } from '../public-types.ts'
-import type { Project, ProjectCarrierMembership, ProjectHostOwnership, ProjectSession, ProjectSnapshot } from '../records-types.ts'
-import { ProjectStore } from '../records.ts'
-import { projectDetail } from '../project-context.ts'
-import { initialSessionInstructions } from '../roles.ts'
-import { ProjectsRuntime, type ProjectsRuntimeOptions } from '../runtime.ts'
-import { createProjectPaths, type ProjectPaths } from './project-paths.ts'
+import type { Project, ProjectCarrierMembership, ProjectHostOwnership, ProjectSession, ProjectSnapshot } from '../records/records-types.ts'
+import { ProjectStore } from '../records/records.ts'
+import { projectDetail } from '../harness/project-context.ts'
+import { initialSessionInstructions } from '../harness/roles.ts'
+import { ProjectsRuntime, type ProjectsRuntimeOptions } from '../runtime/runtime.ts'
+import { createProjectPaths, type ProjectPaths } from './project-ports.ts'
 import { installProjectsReadPort, type ProjectReadPort } from './read/index.ts'
 import { projectInvocationPort } from './tools/runtime.ts'
 import { ProjectsNativeToolExecutorPlugin, ProjectsPtcExecutorPlugin } from './tools/index.ts'
@@ -46,8 +46,9 @@ import { ProjectsCompactionEngine } from './request/compaction.ts'
 import { installMemoryCompaction } from './request/memory-compaction.ts'
 import type { ProjectInstructions, SessionInstructions, SettingsWriteResult } from '../features/settings/types.ts'
 import { ProjectSettingsStore } from '../features/settings/store.ts'
-import { durableMutationDetails } from '../metadata-errors.ts'
+import { durableMutationDetails } from '../shared/metadata-errors.ts'
 import { createProjectsRuntimeGraph, type ProjectsRuntimeGraph, type ProjectsGraphCloseResult } from './graph.ts'
+import { createEnvObservabilitySink, type ProjectObservabilitySink } from './observability.ts'
 import type { ProjectsHostPorts } from './host-ports.ts'
 import {
   captureProjectsNativeFoundations, installProjectsNativeFoundations,
@@ -69,13 +70,14 @@ import type {
   ProjectUiSubagentPromptRequest, ProjectUiSubagentInterruptRequest, ProjectUiSubagentInfo, ProjectUiSubagentAddress, ProjectUiSubagentPromptReceipt, ProjectUiSubagentInterruptReceipt, ProjectUiJobKillRequest, ProjectUiAgentPresetSelectRequest, ProjectUiChangesRequest, ProjectUiChangesDiffRequest, ProjectUiChangesSummary,
 } from './ui-host/types.ts'
 
-export interface ProjectsFacadeConfig extends Pick<ProjectsRuntimeOptions, 'memoryModel' | 'sessionManagerModel' | 'sessionManagerTimeoutMs' | 'originalRecording'> { readonly dataRoot: string; readonly presetId?: string }
+export interface ProjectsFacadeConfig extends Pick<ProjectsRuntimeOptions, 'memoryModel' | 'sessionManagerModel' | 'sessionManagerTimeoutMs' | 'sessionManagerDebounceMs' | 'sessionManagerSkipFirstTurnWhenSingleCarrier' | 'originalRecording'> { readonly dataRoot: string; readonly presetId?: string }
 
 /** Internal test/composition seams, never part of the Projects Remote contract. */
 export interface ProjectsFacadeOptions {
   readonly hostPorts?: ProjectsHostPorts
   readonly foundationSnapshot?: ProjectsNativeFoundationSnapshot
   readonly automaticPower?: ProjectsRuntimeOptions['automaticPower']
+  readonly observabilitySink?: ProjectObservabilitySink
 }
 
 export type ProjectsUiControlFrame = ProjectSessionControlFrame
@@ -174,8 +176,10 @@ export class ProjectsFacade {
         ['@deepseek-ai/dsh-tool-executor-ptc', ProjectsPtcExecutorPlugin],
       ])
       const snapshot = this.options.foundationSnapshot ?? captureProjectsNativeFoundations(this.root)
+      const observabilitySink = this.options.observabilitySink ?? createEnvObservabilitySink()
       this.graph = await createProjectsRuntimeGraph(this.root, {
         dataRoot: this.dataRoot, presetId: this.config.presetId, hostPorts: this.options.hostPorts,
+        ...(observabilitySink === undefined ? {} : { observabilitySink }),
         registerRootCleanup: false,
         startupSignal: this.shutdown.signal,
         onConfigurationChange: publication => {

@@ -91,11 +91,16 @@ function identity(prefix: string, fields: readonly unknown[]): string {
   return `${prefix}:${createHash('sha256').update(JSON.stringify(fields)).digest('hex')}`
 }
 
+export interface ScheduleNativeFolder {
+  readonly observations: readonly ScheduleNativeObservation[]
+  apply(events: readonly SessionEvent[]): void
+}
+
 /**
- * 输入必须是公共 reader 取得的真实持久日志前缀；prepared 的合成 closer 无法由事件外形辨别。
+ * 增量折叠真实持久日志片段；与全量 `foldScheduleNativeEvents` 共享同一状态机。
  * 本函数不读取/补写日志、不合成 interruption、不从缺失事件推断失败或未投递。
  */
-export function foldScheduleNativeEvents(events: readonly SessionEvent[], hostSessionId: string): ScheduleNativeObservation[] {
+export function createScheduleNativeFolder(hostSessionId: string): ScheduleNativeFolder {
   const inbox: Record<InboxTarget, UserMessage[]> = { 'next-turn': [], 'next-step': [] }
   const observations: MutableObservation[] = []
   const current = new Map<string, MutableObservation>()
@@ -133,71 +138,84 @@ export function foldScheduleNativeEvents(events: readonly SessionEvent[], hostSe
     observation.startedAt = openTurn.startedAt
   }
 
-  for (const event of events) {
-    switch (event.type) {
-      case 'turn/start':
-        openTurn = { turn: event.data.turn, startedAt: event.time }
-        break
-      case 'agent/inbox/spliced': {
-        const splice = event.data
-        const pending = inbox[splice.target]
-        const removedCount = splice.removedCount ?? 0
-        // 与原生 Inbox projection 的合法索引和跨队列唯一性保持同一合同。
-        if (!Number.isSafeInteger(splice.start) || splice.start < 0 || splice.start > pending.length
-          || !Number.isSafeInteger(removedCount) || removedCount < 0
-          || splice.start + removedCount > pending.length) {
-          throw new Error(`invalid persisted inbox splice at session seq ${event.seq}`)
-        }
-        const removed = pending.slice(splice.start, splice.start + removedCount)
-        const next = pending.toSpliced(splice.start, removedCount, ...splice.inserted)
-        const other = inbox[splice.target === 'next-turn' ? 'next-step' : 'next-turn']
-        if (new Set([...next, ...other].map(message => message.id)).size !== next.length + other.length) {
-          throw new Error(`duplicate pending message at session seq ${event.seq}`)
-        }
-        inbox[splice.target] = next
-        for (const message of removed) {
-          const observation = observe(message)
-          if (observation === undefined) continue
-          delete observation.pending
-          if (splice.outcome === 'canceled') {
-            observation.discarded = true
-            observation.discardedAt = event.time
-          } else {
-            // 原生 claim 在 turn/start 之后移除；孤立的缺省移除不伪造 claim 或失败。
-            claim(observation, event.time)
+  const apply = (events: readonly SessionEvent[]): void => {
+    for (const event of events) {
+      switch (event.type) {
+        case 'turn/start':
+          openTurn = { turn: event.data.turn, startedAt: event.time }
+          break
+        case 'agent/inbox/spliced': {
+          const splice = event.data
+          const pending = inbox[splice.target]
+          const removedCount = splice.removedCount ?? 0
+          // 与原生 Inbox projection 的合法索引和跨队列唯一性保持同一合同。
+          if (!Number.isSafeInteger(splice.start) || splice.start < 0 || splice.start > pending.length
+            || !Number.isSafeInteger(removedCount) || removedCount < 0
+            || splice.start + removedCount > pending.length) {
+            throw new Error(`invalid persisted inbox splice at session seq ${event.seq}`)
           }
+          const removed = pending.slice(splice.start, splice.start + removedCount)
+          const next = pending.toSpliced(splice.start, removedCount, ...splice.inserted)
+          const other = inbox[splice.target === 'next-turn' ? 'next-step' : 'next-turn']
+          if (new Set([...next, ...other].map(message => message.id)).size !== next.length + other.length) {
+            throw new Error(`duplicate pending message at session seq ${event.seq}`)
+          }
+          inbox[splice.target] = next
+          for (const message of removed) {
+            const observation = observe(message)
+            if (observation === undefined) continue
+            delete observation.pending
+            if (splice.outcome === 'canceled') {
+              observation.discarded = true
+              observation.discardedAt = event.time
+            } else {
+              // 原生 claim 在 turn/start 之后移除；孤立的缺省移除不伪造 claim 或失败。
+              claim(observation, event.time)
+            }
+          }
+          for (const message of splice.inserted) {
+            const observation = observe(message, true)
+            if (observation === undefined) continue
+            observation.inserted = true
+            observation.insertedAt ??= event.time
+            observation.pending = splice.target
+            observation.message = structuredClone({ ...message, source: observation.source })
+          }
+          break
         }
-        for (const message of splice.inserted) {
-          const observation = observe(message, true)
-          if (observation === undefined) continue
-          observation.inserted = true
-          observation.insertedAt ??= event.time
-          observation.pending = splice.target
-          observation.message = structuredClone({ ...message, source: observation.source })
+        case 'user/message': {
+          // replacement 是模型上下文副本，不能成为新的原文或活动，也不能重关联旧轮次。
+          if (event.surfaceOp !== 'append') break
+          const observation = observe(event.data)
+          if (observation !== undefined) claim(observation, event.time)
+          break
         }
-        break
-      }
-      case 'user/message': {
-        // replacement 是模型上下文副本，不能成为新的原文或活动，也不能重关联旧轮次。
-        if (event.surfaceOp !== 'append') break
-        const observation = observe(event.data)
-        if (observation !== undefined) claim(observation, event.time)
-        break
-      }
-      case 'turn/end': {
-        for (const observation of observations) {
-          if (!observation.claimed || observation.turn !== event.data.turn) continue
-          observation.end = event.data.reason.kind
-          observation.endReason = structuredClone(event.data.reason)
-          observation.endedAt = event.time
-          if (event.data.reason.kind === 'error') observation.error = event.data.reason.error.message
+        case 'turn/end': {
+          for (const observation of observations) {
+            if (!observation.claimed || observation.turn !== event.data.turn) continue
+            observation.end = event.data.reason.kind
+            observation.endReason = structuredClone(event.data.reason)
+            observation.endedAt = event.time
+            if (event.data.reason.kind === 'error') observation.error = event.data.reason.error.message
+          }
+          if (openTurn?.turn === event.data.turn) openTurn = undefined
+          break
         }
-        if (openTurn?.turn === event.data.turn) openTurn = undefined
-        break
       }
     }
   }
-  return observations
+
+  return { observations, apply }
+}
+
+/**
+ * 输入必须是公共 reader 取得的真实持久日志前缀；prepared 的合成 closer 无法由事件外形辨别。
+ * 本函数不读取/补写日志、不合成 interruption、不从缺失事件推断失败或未投递。
+ */
+export function foldScheduleNativeEvents(events: readonly SessionEvent[], hostSessionId: string): ScheduleNativeObservation[] {
+  const folder = createScheduleNativeFolder(hostSessionId)
+  folder.apply(events)
+  return folder.observations as ScheduleNativeObservation[]
 }
 
 /** 严格核 producer 必需字段；旧 automatic 保持兼容，未知旧 manual 不补造请求事实。 */

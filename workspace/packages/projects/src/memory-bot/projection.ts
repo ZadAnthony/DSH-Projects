@@ -1,12 +1,12 @@
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import { BlockAssembler, expandAssistantStream, type AssistantStreamRecord } from '@deepseek-ai/dsh-llm'
-import { mintNativeProjectSource, nativeSourceDigest } from '../native-source-host.ts'
-import { projectVisibleNativeEvents } from '../source-reader.ts'
+import { mintNativeProjectSource, nativeSourceDigest } from '../shared/native-source-host.ts'
+import { projectVisibleNativeEvents } from '../sources/source-reader.ts'
 import { projectCommunicationVisibleBlocks } from '../communication/visible-reader.ts'
-import type { NativeProjectSourceItem } from '../source-reader.ts'
+import type { NativeProjectSourceItem } from '../sources/source-reader.ts'
 import type { MemoryBatchCoverage, MemoryBotCut, MemoryBotMessage, MemoryBotProjection, SavedWorkCut } from './types.ts'
 import type {} from '../stock/recording/events.ts'
-import type { NativeEventSource } from '../source-reference-types.ts'
+import type { NativeEventSource } from '../shared/source-reference-types.ts'
 
 export const MEMORY_BATCH_TURNS = 6
 export const MEMORY_BATCH_CHARACTERS = 6_000

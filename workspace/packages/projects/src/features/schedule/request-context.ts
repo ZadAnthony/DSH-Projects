@@ -1,8 +1,9 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContextSnapshotSection, UserMessage } from '@deepseek-ai/dsh-llm'
+import { SessionLogOffset, type Session } from '@deepseek-ai/dsh-session'
 import type { ScheduleRunTiming } from './contract.ts'
-import { currentScheduleObservations, foldScheduleNativeEvents } from './native.ts'
-import type { ScheduleNativeObservation } from './native.ts'
+import { createScheduleNativeFolder, currentScheduleObservations } from './native.ts'
+import type { ScheduleNativeFolder, ScheduleNativeObservation } from './native.ts'
 
 interface ScheduleTimingSource {
   readonly kind: 'project-schedule-timing'
@@ -18,6 +19,7 @@ interface ScheduleTimingSource {
 export interface ScheduleRequestCurrentBlock {
   readonly producer: 'projects'
   readonly key: string
+  readonly retainHistory?: boolean
   readonly value: { readonly content: UserMessage['content']; readonly source: ScheduleTimingSource }
 }
 declare module '@deepseek-ai/dsh-llm' {
@@ -43,10 +45,51 @@ export function scheduleRunTiming(row: ScheduleNativeObservation, observations: 
   return timing
 }
 
+interface ScheduleSessionFoldCache {
+  readonly hostSessionId: string
+  nextSeq: number
+  readonly folder: ScheduleNativeFolder
+}
+
+const sessionFoldCache = new WeakMap<Session, ScheduleSessionFoldCache>()
+
+function foldSessionScheduleEventsIncremental(session: Session, hostSessionId: string): readonly ScheduleNativeObservation[] {
+  const sessionSeq = typeof session.seq === 'number' ? session.seq : undefined
+  let cached = sessionFoldCache.get(session)
+  if (cached === undefined || cached.hostSessionId !== hostSessionId
+    || (sessionSeq !== undefined && sessionSeq < cached.nextSeq)) {
+    cached = { hostSessionId, nextSeq: 0, folder: createScheduleNativeFolder(hostSessionId) }
+    sessionFoldCache.set(session, cached)
+  }
+  if (sessionSeq !== undefined && sessionSeq === cached.nextSeq) return cached.folder.observations
+  const tail = session.snapshotEvents(SessionLogOffset(cached.nextSeq))
+  let delta = tail
+  if (tail.length > 0 && Number(tail[0]!.seq) < cached.nextSeq) {
+    // 测试桩可能忽略偏移量并返回整段日志；若尾部倒退则重建缓存，否则只增量消费未折叠事件。
+    if (Number(tail[tail.length - 1]!.seq) + 1 < cached.nextSeq) {
+      cached = { hostSessionId, nextSeq: 0, folder: createScheduleNativeFolder(hostSessionId) }
+      sessionFoldCache.set(session, cached)
+      delta = tail
+    } else {
+      delta = tail.filter(event => Number(event.seq) >= cached!.nextSeq)
+    }
+  }
+  if (delta.length > 0) {
+    try {
+      cached.folder.apply(delta)
+    } catch (error) {
+      sessionFoldCache.delete(session)
+      throw error
+    }
+    cached.nextSeq = Number(delta[delta.length - 1]!.seq) + 1
+  }
+  return cached.folder.observations
+}
+
 /** 首次user/message尚未append时，turn/start和真实Inbox claim已在原生日志中。 */
 export function prepareScheduleRequestContext(agent: Agent, scope: { projectId: string; sessionId: string }, turn?: number): readonly ScheduleRequestCurrentBlock[] {
   if (turn === undefined) return []
-  const observations = foldScheduleNativeEvents(agent.session.snapshotEvents(), String(agent.id))
+  const observations = foldSessionScheduleEventsIncremental(agent.session, String(agent.id))
   const runs = currentScheduleObservations(observations).filter(row => row.claimed && row.turn === turn
     && row.source.projectId === scope.projectId && row.source.sessionId === scope.sessionId).map(row => ({
     scheduleId: row.source.scheduleId, occurrenceId: row.source.occurrenceId, trigger: row.source.trigger,
@@ -61,7 +104,7 @@ export function prepareScheduleRequestContext(agent: Agent, scope: { projectId: 
     'queuedAt来自本输入最初真实入队；claimedAt来自实际领取；processingStartedAt来自关联原生turn/start，只表示处理回合开始，不表示模型请求发出、工具许可或业务完成。unknownFields列出的null为原来源未提供、未知，不能用计划、link.observedAt或现在回填；link.observedAt仍只是原运行关联的观察。完整设置与本次运行按project_schedule_list查询。',
     JSON.stringify({ projectId: scope.projectId, sessionId: scope.sessionId, turn, runs }),
   ].join('\n')
-  return [{ producer: 'projects', key, value: { content: [{ type: 'text', text }], source: {
+  return [{ producer: 'projects', key, retainHistory: true, value: { content: [{ type: 'text', text }], source: {
     kind: 'project-schedule-timing', producer: 'projects', form: 'snapshot', ...scope, turn,
     sections: [{ name: key, text }],
   } } }]

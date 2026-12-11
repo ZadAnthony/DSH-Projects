@@ -1,7 +1,7 @@
 /** 通信快照codec与host专用身份摘要；跨face纯类型使用types.ts。 */
 import { createHash } from 'node:crypto';
-import { canonicalJsonChunks as encodedChunks, codePointLength, sliceCodePoints } from '../canonical-chunks.ts';
-import { decodeNativeProjectSource } from '../native-source.ts';
+import { canonicalJsonChunks as encodedChunks, codePointLength, sliceCodePoints } from '../shared/canonical-chunks.ts';
+import { decodeNativeProjectSource } from '../shared/native-source.ts';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import type {
   CommunicationEndpoint,

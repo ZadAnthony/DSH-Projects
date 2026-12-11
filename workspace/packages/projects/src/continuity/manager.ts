@@ -1,28 +1,28 @@
 import { currentProjectDispatchCapture } from '../stock/request/records.ts'
-import { installBotCompaction } from '../stock/request/bot-compaction.ts'
 import { ProjectNativeToolExecutor } from '../stock/tools/index.ts'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 /** One finite evaluation on a real, isolated session-manager Agent. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { onProjectRequestPrepare, onProjectTurnSettled, measureProjectRequestCandidate, type PreparedRequestContext, type RequestContentProjection, type RequestDispatchCandidate } from '../stock/request/harness.ts'
+import { emitProjectObservability, hasProjectObservabilitySink, installProjectRoleHarness, onProjectTurnSettled, measureProjectRequestCandidate, type PreparedRequestContext, type RequestContentProjection, type RequestDispatchCandidate } from '../stock/request/harness.ts'
 import type { ProjectsRuntimePorts } from '../stock/project-ports.ts'
 import { createUserMessage, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-system-prompt'
+import type {} from '@deepseek-ai/dsh-compaction/types'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { estimateContent } from '@deepseek-ai/dsh-token-meter/estimate'
-import type { ProjectsCoreAccess } from '../core-access.ts'
-import type { ProjectMembership, SourceRef } from '../records-types.ts'
-import { decodeNativeProjectSource, nativeProjectSourceKey } from '../native-source.ts'
+import { estimateContent, estimateMessage } from '@deepseek-ai/dsh-token-meter/estimate'
+import type { ProjectsCoreAccess } from '../core/core-access.ts'
+import type { ProjectMembership, SourceRef } from '../records/records-types.ts'
+import { decodeNativeProjectSource, nativeProjectSourceKey } from '../shared/native-source.ts'
 import type { MainHistoryCapacity, MainHistoryWindow } from './history-types.ts'
-import { assertManagerJsonBudget, fitManagerInput, managerInputSources, MANAGER_INPUT_POINTS, type MainManagerInput } from './manager-input.ts'
+import { assertManagerJsonBudget, canonicalManagerExcerptText, fitManagerInput, managerInputBodyPoints, managerInputSources, MANAGER_INPUT_POINTS, renderManagerHistory, type MainManagerInput } from './manager-input.ts'
 import type { EvaluationEnvelope, SessionManagerDecision } from './types.ts'
 import { MAIN_SESSION_MANAGER_PROMPT } from './prompt.ts'
 import { isMainBusinessInput } from './business-input.ts'
-import { visibleSourceItemText } from '../model-visible-content.ts'
+import { visibleSourceItemText } from '../sources/model-visible-content.ts'
 import { deliveredManagerSources, managerReadDelivery, ManagerHistoryResultPages, parseSessionManagerDecision, SessionManagerEvaluationError } from './manager-parser.ts'
 import { installMainManagerTools, MAIN_SESSION_MANAGER_TOOLS, type MainManagerContextPorts, type MainManagerHistoryReader, type MainManagerObservations } from './manager-tools.ts'
 
@@ -40,8 +40,11 @@ export type { MainManagerContextPorts, MainManagerHistoryReader, MainManagerObse
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'project-session-evaluation': { readonly kind: 'project-session-evaluation'; readonly projectId: string; readonly attemptId: string }
+    'project-session-evaluation-prune': { readonly kind: 'project-session-evaluation-prune'; readonly projectId: string }
   }
 }
+
+const MANAGER_SURFACE_PRUNE_THRESHOLD = 200
 
 interface ObservedTurnStart { readonly seq: number; readonly turn: number }
 interface ObservedInput {
@@ -113,37 +116,47 @@ export class MainSessionManager {
     }
     try {
       disposers.push(agent.ctx.effect(() => dispose))
-      disposers.push(agent.ctx.tools.guard(exec => {
-        if (!MAIN_SESSION_MANAGER_TOOLS.has(exec.name)) return '会话管理Bot只允许读取本主会话历史及必要公共背景。'
-        const active = slot.active
-        if (active === undefined || active.cancelled || slot.disposed || exec.agent !== agent || exec.parent !== undefined
-          || agent.status !== 'running' || this.ctx.agents.get(agent.id) !== agent || this.ctx.agents.currentInitiator() !== agent) return '此工具不属于当前真实会话管理评估。'
-        const input = active.input, call = active.pendingCalls.get(String(exec.callId))
-        if (input?.start === undefined || call === undefined || call.name !== exec.name || call.seq <= input.seq || call.turn !== input.start.turn
-          || this.ports.invocations.get(exec)?.startEventSeq !== call.seq) return '工具调用不属于本次评估原生输入。'
-        active.pendingCalls.delete(String(exec.callId))
-        if (active.callSeqs.has(call.seq)) return '本次评估工具调用原始位置重复。'
-        active.callSeqs.add(call.seq); active.calls.add(exec.token)
-        return undefined
+      disposers.push(installProjectRoleHarness(agent, {
+        guard: exec => {
+          if (!MAIN_SESSION_MANAGER_TOOLS.has(exec.name)) return '会话管理Bot只允许读取本主会话历史及必要公共背景。'
+          const active = slot.active
+          if (active === undefined || active.cancelled || slot.disposed || exec.agent !== agent || exec.parent !== undefined
+            || agent.status !== 'running' || this.ctx.agents.get(agent.id) !== agent || this.ctx.agents.currentInitiator() !== agent) return '此工具不属于当前真实会话管理评估。'
+          const input = active.input, call = active.pendingCalls.get(String(exec.callId))
+          if (input?.start === undefined || call === undefined || call.name !== exec.name || call.seq <= input.seq || call.turn !== input.start.turn
+            || this.ports.invocations.get(exec)?.startEventSeq !== call.seq) return '工具调用不属于本次评估原生输入。'
+          active.pendingCalls.delete(String(exec.callId))
+          if (active.callSeqs.has(call.seq)) return '本次评估工具调用原始位置重复。'
+          active.callSeqs.add(call.seq); active.calls.add(exec.token)
+          return undefined
+        },
+        executor: new MainManagerToolExecutor(agent.ctx),
+        systemPromptSection: {
+          name: `projects:session-manager:${membership.session.id}`,
+          order: agent.ctx.systemPrompt.getSectionOrder('TEAM_POLICY'),
+          text: MAIN_SESSION_MANAGER_PROMPT,
+          complete: true,
+          interpolate: false,
+        },
+        suppressRuntimeContext: true,
+        prepareRequest: async (payload, _previous) => {
+          const active = this.active(slot)
+          payload.signal?.throwIfAborted()
+          const surfaceNodes = new Set(agent.session.surface.nodes)
+          return { role: 'manager' as const, inputPolicy: 'identified-only' as const,
+            currentBlocks: [], sourcedHistory: [],
+            ...(payload.purpose !== 'compaction' && this.replacedInput(active, agent.session, surfaceNodes) ? { currentRequirements: this.checkpoint(active) } : {}),
+            projectCandidate: this.projectCandidate(slot, active, payload.purpose === 'compaction'),
+            historySeqs: active.historySeqs.filter(seq => surfaceNodes.has(seq) && agent.session.eventAt(seq)?.type !== 'system/message') }
+        },
+        compaction: { name: 'Manager', checkpoint: () => this.checkpoint(this.active(slot), 'compaction') },
       }))
-      disposers.push(agent.ctx.tools.setExecutor(new MainManagerToolExecutor(agent.ctx)))
-      disposers.push(agent.ctx.systemPrompt.section({ name: `projects:session-manager:${membership.session.id}`,
-        order: agent.ctx.systemPrompt.getSectionOrder('TEAM_POLICY'), text: MAIN_SESSION_MANAGER_PROMPT, complete: true, interpolate: false }))
-      disposers.push(agent.ctx.systemPrompt.suppressRuntimeContext())
+      // Prepend outside WorkingDirectoryService's prepended system-prompt/assemble hook
+      // so runtime-context:working-directory:current is never injected into Manager requests.
       disposers.push(agent.ctx.on('system-prompt/assemble', async (_assembly, input, next) => {
         const assembly = await next()
         return input.agent !== agent ? assembly : { ...assembly, contexts: [] }
-      }))
-      disposers.push(onProjectRequestPrepare(agent, async (payload, _previous) => {
-        const active = this.active(slot)
-        payload.signal?.throwIfAborted()
-        return { role: 'manager' as const, refresh: true as const, inputPolicy: 'identified-only' as const,
-          currentBlocks: [], sourcedHistory: [],
-          ...(payload.purpose !== 'compaction' && this.replacedInput(active, agent.session) ? { currentRequirements: this.checkpoint(active) } : {}),
-          projectCandidate: this.projectCandidate(slot, active, payload.purpose === 'compaction'),
-          historySeqs: active.historySeqs.filter(seq => agent.session.surface.nodes.includes(seq) && agent.session.eventAt(seq)?.type !== 'system/message') }
-      }))
-      installBotCompaction(agent.ctx, agent, { name: 'Manager', checkpoint: () => this.checkpoint(this.active(slot), 'compaction') })
+      }, { prepend: true }))
       disposers.push(agent.ctx.on('session/event', (session, event) => {
         const active = slot.active
         if (session !== agent.session || active === undefined || active.cancelled || event.seq < active.startSeq) return
@@ -207,13 +220,52 @@ export class MainSessionManager {
     slot.active = active
     const abort = () => this.cancel(slot, active, '本次会话管理评估已取消。')
     signal.addEventListener('abort', abort, { once: true })
-    const settlement = this.run(slot, active, signal).finally(() => { if (slot.active === active) delete slot.active })
+    const startedAtMs = Date.now()
+    const settlement = this.run(slot, active, signal).finally(() => {
+      if (slot.active === active) {
+        delete slot.active
+        this.pruneSurfaceIfNeeded(slot)
+      }
+    })
     input.onSettlement?.(settlement)
     if (signal.aborted) abort()
-    try { return await Promise.race([settlement, cancelled]) }
+    try {
+      const decision = await Promise.race([settlement, cancelled])
+      if (hasProjectObservabilitySink(this.ctx)) {
+        const endedAtMs = Date.now()
+        emitProjectObservability(this.ctx, {
+          kind: 'bot.session-manager',
+          timestampMs: endedAtMs,
+          projectId: envelope.projectId,
+          carrierId: String(agent.id),
+          attemptId: envelope.attemptId,
+          outcome: 'decided',
+          decisionAction: decision.decision,
+          durationMs: Math.max(0, endedAtMs - startedAtMs),
+          readPoints: active.readPoints,
+        })
+      }
+      return decision
+    }
     catch (error) {
-      if (error instanceof SessionManagerEvaluationError) throw error
-      throw new SessionManagerEvaluationError(signal.aborted ? 'cancelled' : 'failed', error instanceof Error ? error.message : String(error), { cause: error })
+      const normalized = error instanceof SessionManagerEvaluationError
+        ? error
+        : new SessionManagerEvaluationError(signal.aborted ? 'cancelled' : 'failed', error instanceof Error ? error.message : String(error), { cause: error })
+      if (hasProjectObservabilitySink(this.ctx)) {
+        const endedAtMs = Date.now()
+        emitProjectObservability(this.ctx, {
+          kind: 'bot.session-manager',
+          timestampMs: endedAtMs,
+          projectId: envelope.projectId,
+          carrierId: String(agent.id),
+          attemptId: envelope.attemptId,
+          outcome: normalized.code === 'cancelled' ? 'cancelled' : 'failed',
+          durationMs: Math.max(0, endedAtMs - startedAtMs),
+          readPoints: active.readPoints,
+          errorCode: normalized.code,
+        })
+      }
+      throw normalized
     } finally { signal.removeEventListener('abort', abort) }
   }
 
@@ -356,7 +408,7 @@ export class MainSessionManager {
       if (!fits(fitted)) {
         fitted = fitManagerInput(active.window, 0)
         if (!fits(fitted)) throw new SessionManagerEvaluationError('failed', '实际会话管理最小合法请求仍超出容量；保持旧入口。')
-        let low = 0, high = MANAGER_INPUT_POINTS
+        let low = 0, high = Math.min(MANAGER_INPUT_POINTS, managerInputBodyPoints(active.window))
         while (low < high) { const middle = Math.ceil((low + high) / 2), candidate = fitManagerInput(active.window, middle); if (fits(candidate)) { low = middle; fitted = candidate } else high = middle - 1 }
       }
       input.signal.throwIfAborted()
@@ -365,9 +417,12 @@ export class MainSessionManager {
     }
   }
 
-  private replacedInput(active: ActiveEvaluation, session: Session): boolean {
-    return active.input !== undefined && !session.surface.nodes.includes(active.input.seq as SessionSeq)
-      && session.surface.nodes.some(seq => active.inputReplacements.has(seq))
+  private replacedInput(active: ActiveEvaluation, session: Session, surfaceNodes?: ReadonlySet<SessionSeq>): boolean {
+    if (active.input === undefined) return false
+    const nodes = surfaceNodes ?? new Set(session.surface.nodes)
+    if (nodes.has(active.input.seq as SessionSeq)) return false
+    for (const seq of active.inputReplacements) if (nodes.has(seq)) return true
+    return false
   }
 
   private observeReplacement(active: ActiveEvaluation, event: SessionEvent<'user/message'>, session: Session): boolean {
@@ -386,15 +441,24 @@ export class MainSessionManager {
   private checkpoint(active: ActiveEvaluation, purpose: 'evaluation' | 'compaction' = 'evaluation'): string {
     return 'Continue only this finite Manager evaluation. Preserve its exact identity, allowed read routes and original source locators. A compacted summary is context, not a new original source, read receipt, admission or permission. Reread a locator when its original text is no longer present; the cumulative read budget is not reset. '
       + (purpose === 'compaction' ? 'Preserve these facts for the same evaluation after compaction; do not decide keep/switch in this auxiliary request.\n' : 'Return only the required final decision JSON.\n')
-      + JSON.stringify({ evaluation: active.envelope, admissionMessageId: active.messageId,
-        background: { history: { tool: 'project_history', session_ids: [active.envelope.mainSessionId] },
-          board: 'project_overview_read', memoryIndex: 'project_memory_list', memoryBody: 'project_memory_read' } })
+      + JSON.stringify({ evaluation: active.envelope, admissionMessageId: active.messageId })
   }
 
   private renderInput(active: ActiveEvaluation, window: MainManagerInput) {
     const { envelope, observations } = active
-    const value = { evaluation: envelope, history: window, observations, sources: managerInputSources(window),
-      background: { history: { tool: 'project_history', session_ids: [envelope.mainSessionId] }, board: 'project_overview_read', memoryIndex: 'project_memory_list', memoryBody: 'project_memory_read' } }
+    const renderedObservations = observations === undefined ? undefined : {
+      observedAt: observations.observedAt,
+      state: observations.state,
+      contextUsage: observations.contextUsage,
+      ...(observations.limitations.length === 0 ? {} : { limitations: observations.limitations }),
+      ...(observations.sources.length === 0 ? {} : { sources: observations.sources }),
+    }
+    const value = {
+      evaluation: envelope,
+      history: renderManagerHistory(window),
+      ...(renderedObservations === undefined ? {} : { observations: renderedObservations }),
+      sources: managerInputSources(window),
+    }
     assertManagerJsonBudget(value, MANAGER_INPUT_POINTS)
     return [{ type: 'text' as const, text: JSON.stringify(value) }]
   }
@@ -457,9 +521,24 @@ export class MainSessionManager {
       if (raw.format === 'projects-native-content/v1' && typeof raw.text === 'string' && raw.text.length > 0) {
         const source = rangedBodySource(raw); if (source !== undefined) active.readBodies.add(bodyKey(source, raw.text))
       }
-      const history = raw.history as MainManagerInput | undefined
-      if (Array.isArray(history?.currentInputs) && Array.isArray(history.replies)) for (const message of [...history.currentInputs, ...history.replies.flatMap(turn => turn.reply === undefined ? [] : [turn.reply])]) {
-        for (const excerpt of message.content) active.readBodies.add(bodyKey(excerpt.source, excerpt.text))
+      const history = record(raw.history), topSources = Array.isArray(raw.sources) ? raw.sources : undefined
+      if (Array.isArray(history?.currentInputs) && Array.isArray(history.replies)) {
+        const messages = [
+          ...history.currentInputs,
+          ...history.replies.flatMap(turn => record(turn)?.reply === undefined ? [] : [record(turn)!.reply]),
+        ]
+        for (const item of messages) {
+          const contentList = record(item)?.content
+          if (!Array.isArray(contentList)) continue
+          for (const rawExcerpt of contentList) {
+            const excerpt = record(rawExcerpt)
+            if (excerpt === undefined) continue
+            const rawSource = excerpt.source ?? (typeof excerpt.sourceIndex === 'number' ? topSources?.[excerpt.sourceIndex] : undefined)
+            const canonicalText = canonicalManagerExcerptText(excerpt)
+            if (rawSource === undefined || canonicalText === undefined) continue
+            try { active.readBodies.add(bodyKey(decodeNativeProjectSource(rawSource), canonicalText)) } catch { /* ignore malformed */ }
+          }
+        }
       }
     }
   }
@@ -468,6 +547,39 @@ export class MainSessionManager {
     for (const source of sources) {
       if (source.kind === 'native-event' && (source.projectId !== active.envelope.projectId || source.sessionId !== active.envelope.mainSessionId)) continue
       active.sources.set(nativeProjectSourceKey(source), source)
+    }
+  }
+
+  private pruneSurfaceIfNeeded(slot: ManagerSlot): void {
+    if (slot.disposed || slot.active !== undefined || slot.agent.status !== 'idle') return
+    const session = slot.agent.session, nodes = session.surface.nodes
+    if (nodes.length <= MANAGER_SURFACE_PRUNE_THRESHOLD) return
+    const startIdx = session.eventAt(nodes[0]!)?.type === 'system/message' ? 1 : 0
+    if (nodes.length - startIdx < 2) return
+    const shadowed = [...nodes.slice(startIdx)]
+    const startSeq = shadowed[0]!, endSeq = shadowed[shadowed.length - 1]!
+    let shadowedTokenCount = 0
+    for (const seq of shadowed) {
+      const event = session.eventAt(seq)
+      if (event === undefined) continue
+      const derived = session.deriveEventMessage(event)
+      if (derived !== null) shadowedTokenCount += estimateMessage(derived)
+    }
+    try {
+      session.append('compaction/prune', {
+        shadowedRange: { start: startSeq, end: endSeq },
+        shadowedSeqs: shadowed,
+        shadowedTokenCount,
+      })
+      session.append('user/message', createUserMessage({
+        source: { kind: 'project-session-evaluation-prune', projectId: slot.membership.project.id },
+        content: [],
+      }), {
+        surfaceOp: { op: 'replace', startSeq, endSeq },
+        sourceEventSeqs: shadowed,
+      })
+    } catch (error) {
+      this.ctx.logger.warn(`会话管理Bot表面节点收敛跳过：${error instanceof Error ? error.message : String(error)}`)
     }
   }
 

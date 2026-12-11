@@ -39,6 +39,7 @@ packages/core/tools/src/batch.ts
  */
 
 import { withProjectToolCall, bindProjectToolToken, releaseProjectToolToken } from './runtime.ts'
+import { isProjectStreamingToolBatch, PROJECT_STREAM_TOOL_BATCH, type ProjectToolBatchObservability } from './protocol.ts'
 import type { ProjectDriverPersistence } from '../request/dispatch.ts'
 import { createToolResultMessage, type ToolCallBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionSeq, UserMessage } from '@deepseek-ai/dsh-session'
@@ -49,6 +50,7 @@ import { assertNever } from '@deepseek-ai/dsh-util-values'
 /** One tool call after argument parsing, ready to schedule. */
 interface PlannedCall {
   block: ToolCallBlock
+  parsedArguments: unknown
   exec: ToolExecutionInput
 }
 
@@ -100,18 +102,23 @@ export async function executeProjectToolBatch(
   if (!Number.isInteger(maxParallelToolCalls) || maxParallelToolCalls < 1) throw new RangeError('maxParallelToolCalls must be a positive integer')
 
   // Inputs are distinct because tools/execute wrappers may replace `exec.signal`.
-  const planned: PlannedCall[] = toolCalls.map(block => ({
-    block,
-    exec: {
-      callId: block.id,
-      name: block.name,
-      arguments: parseArguments(block.arguments),
-      agent,
-      signal,
-      ...toolSet === undefined ? {} : { toolSet },
-    },
-  }))
+  const planned: PlannedCall[] = toolCalls.map(block => {
+    const parsedArguments = parseArguments(block.arguments)
+    return {
+      block,
+      parsedArguments,
+      exec: {
+        callId: block.id,
+        name: block.name,
+        arguments: parsedArguments,
+        agent,
+        signal,
+        ...toolSet === undefined ? {} : { toolSet },
+      },
+    }
+  })
 
+  const observability = isProjectStreamingToolBatch(input) ? input[PROJECT_STREAM_TOOL_BATCH].observability : undefined
   let next = 0
   let concluded = false
   while (next < planned.length) {
@@ -121,12 +128,12 @@ export async function executeProjectToolBatch(
     const mode = pipeline.executionMode(first.exec).kind
     const group = mode === 'parallel' ? planned.slice(next) : [first]
     const outcome = await runGroup(
-      pipeline, agent, turn, step, group, mode, signal, acceptContext, maxParallelToolCalls, persistence,
+      pipeline, agent, turn, step, group, mode, signal, acceptContext, maxParallelToolCalls, persistence, observability,
     )
     next += outcome.consumed
     concluded ||= outcome.concluded
     if (outcome.aborted) {
-      for (const call of planned.slice(next)) appendSkippedToolCall(session, turn, step, call.block)
+      for (const call of planned.slice(next)) appendSkippedToolCall(session, turn, step, call.block, call.parsedArguments)
       return { concluded }
     }
   }
@@ -162,6 +169,7 @@ async function runGroup(
   acceptContext: (context: UserMessage) => void,
   maxParallelToolCalls: number,
   persistence: ProjectDriverPersistence,
+  observability?: ProjectToolBatchObservability,
 ): Promise<GroupOutcome> {
   const { session } = agent
   const slots: (Slot | undefined)[] = group.map(() => undefined)
@@ -198,6 +206,7 @@ async function runGroup(
     }
   }
   const flushCommitted = async (): Promise<void> => {
+    if (released === committed) return
     await persistence.flush()
     // Original values are already recorded and the ordered results/contexts
     // are durable. Keep only outcomes still awaiting their own commit; a slow
@@ -212,12 +221,13 @@ async function runGroup(
     // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded index
     const call = group[index]!
     persistence.assertHealthy()
-    callSeqs[index] = appendToolCall(session, turn, step, call.block)
+    callSeqs[index] = appendToolCall(session, turn, step, call.block, call.parsedArguments)
     await persistence.flush()
     started++
-    const prepared = await withProjectToolCall({ agent, callSeq: callSeqs[index]!, persistence }, () => pipeline.prepare(call.exec))
+    const binding = { agent, callSeq: callSeqs[index]!, persistence, turn, step, ...observability }
+    const prepared = await withProjectToolCall(binding, () => pipeline.prepare(call.exec))
     executions.add(prepared.exec.token)
-    withProjectToolCall({ agent, callSeq: callSeqs[index]!, persistence }, () => bindProjectToolToken(prepared.exec))
+    withProjectToolCall(binding, () => bindProjectToolToken(prepared.exec))
     throwSchedulerFailure()
     switch (prepared.kind) {
       case 'dispatch': {
@@ -293,7 +303,7 @@ async function runGroup(
   if (aborted) {
     // Started calls and accepted context settle first; every remaining model
     // call then receives an ordered synthetic result before the turn aborts.
-    for (const call of group.slice(started)) appendSkippedToolCall(session, turn, step, call.block)
+    for (const call of group.slice(started)) appendSkippedToolCall(session, turn, step, call.block, call.parsedArguments)
     return { consumed: group.length, aborted: true, concluded }
   }
   /* v8 ignore next -- unreachable: a non-aborted group commits every started call */
@@ -302,8 +312,8 @@ async function runGroup(
 }
 
 /** Append the durable call/result pair for a model call skipped after cancellation. */
-function appendSkippedToolCall(session: Session, turn: number, step: number, block: ToolCallBlock): void {
-  const callSeq = appendToolCall(session, turn, step, block)
+function appendSkippedToolCall(session: Session, turn: number, step: number, block: ToolCallBlock, parsedArguments: unknown): void {
+  const callSeq = appendToolCall(session, turn, step, block, parsedArguments)
   appendToolResult(session, turn, step, block, {
     content: [{ type: 'text', text: 'Error: tool call aborted before dispatch' }],
     isError: true,
@@ -315,13 +325,13 @@ function appendSkippedToolCall(session: Session, turn: number, step: number, blo
 }
 
 /** Append a requested call and return the event seq that its result must cite. */
-function appendToolCall(session: Session, turn: number, step: number, block: ToolCallBlock): SessionSeq {
+function appendToolCall(session: Session, turn: number, step: number, block: ToolCallBlock, parsedArguments: unknown): SessionSeq {
   const event = session.append('tool/call', { turn, step, callId: block.id, name: block.name, arguments: block.arguments })
   // Keep the actual parser output separate from the model's original string,
   // including invalid JSON and calls later skipped before body dispatch.
   session.append('projects/tool-proposal', {
     turn, step, startEventSeq: event.seq, callId: String(block.id), name: block.name,
-    rawArguments: block.arguments, parsedArguments: parseArguments(block.arguments) as import('@deepseek-ai/dsh-util-values').JsonValue,
+    rawArguments: block.arguments, parsedArguments: parsedArguments as import('@deepseek-ai/dsh-util-values').JsonValue,
   })
   return event.seq
 }

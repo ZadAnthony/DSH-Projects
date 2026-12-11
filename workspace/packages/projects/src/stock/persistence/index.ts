@@ -59,9 +59,9 @@ import { installProjectModelSchemas } from '../model/schema.ts'
 import { installContinuityEventSchemas } from '../../continuity/events.ts'
 import { recordLocator, rowDigest } from './directory.ts'
 import { ProjectPayloadStore } from './payload.ts'
-import { nativeSourceDigest } from '../../native-source-host.ts'
-import type { CommittedRange, ProjectLegacyRecordReference, ProjectPayloadRef, ProjectPayloadReference, ProjectRangeOptions, ProjectRecordDirectory, ProjectRecordLocator, ProjectRunTransform, ProjectRunVisitorOptions, ProjectWriterRoute } from './types.ts'
-export type { CommittedRange, ProjectLegacyRecordReference, ProjectPayloadRef, ProjectPayloadReference, ProjectRangeOptions, ProjectRecordDirectory, ProjectRecordLocator, ProjectRunTransform } from './types.ts'
+import { nativeSourceDigest } from '../../shared/native-source-host.ts'
+import type { CommittedRange, ProjectPayloadRef, ProjectPayloadReference, ProjectRangeOptions, ProjectRecordDirectory, ProjectRecordLocator, ProjectRunVisitorOptions, ProjectWriterRoute } from './types.ts'
+export type { CommittedRange, ProjectPayloadRef, ProjectPayloadReference, ProjectRangeOptions, ProjectRecordDirectory, ProjectRecordLocator } from './types.ts'
 
 export type { ProjectEventValidator, ProjectSessionOwner } from './codec.ts'
 export { PROJECT_DATA_FORMAT, PROJECT_JOURNAL_FORMAT, STOCK_SESSION_VERSION } from './codec.ts'
@@ -74,7 +74,7 @@ const JOURNAL_FILENAME = 'journal.v1.jsonl'
 // Kept on this one open operation, never on a long-lived SessionHandle.
 const captureReadSnapshot = Symbol('Projects read snapshot')
 type SnapshotOpenOptions = SessionPersistenceOpenOptions & { [captureReadSnapshot]?: (events: readonly SessionEvent[]) => void }
-type RunOpenOptions = SnapshotOpenOptions & { transform?: ProjectRunTransform; through?: CommittedRange }
+type RunOpenOptions = SnapshotOpenOptions & { through?: CommittedRange }
 interface DirectoryState {
   readonly path: string; readonly storage: JournalHeader; readonly identity: string; readonly fileIdentity: string
   records: ProjectRecordLocator[]; byteEnd: number; sizeBytes: number; revision: number; stamp: string
@@ -85,10 +85,9 @@ function fileIdentity(value: { dev: bigint; ino: bigint; birthtimeNs: bigint }):
 function fileStamp(value: { size: bigint; mtimeNs: bigint; ctimeNs: bigint }): string { return `${value.size}:${value.mtimeNs}:${value.ctimeNs}` }
 function assertPayloadHolder(storage: JournalHeader, event: SessionEvent): void {
   const payload = (event.data as unknown as Record<string, unknown>)?.payload as ProjectPayloadRef | undefined
-  if (payload?.kind !== 'projects-payload' && payload?.kind !== 'projects-legacy-record') return
+  if (payload?.kind !== 'projects-payload') return
   const owner = payload.owner
   if (owner?.projectId !== storage.projectId || owner.logicalSessionId !== storage.logicalSessionId || owner.carrierId !== storage.carrierId || owner.createdAt !== storage.header.createdAt) throw new SessionPersistenceCorruptionError('Projects payload reference does not belong to its canonical journal holder', { cause: new Error('PROJECT_PAYLOAD_HOLDER_MISMATCH') })
-  if (payload.kind === 'projects-legacy-record') throw new SessionPersistenceCorruptionError('A derived legacy reference is not a canonical journal record', { cause: new Error('PROJECT_CANONICAL_JOURNAL_HAS_DERIVED_REFERENCE') })
 }
 
 function freeze<T>(value: T): T {
@@ -199,10 +198,10 @@ export class ProjectSessionPersistence extends SessionPersistence {
   }
 
   /** Verified native inheritance owns independent payload copies; provenance points only one hop back. */
-  copyInheritedSeed(childId: SessionId, parentId: SessionId, seed: readonly SessionEvent[], transform: ProjectRunTransform, options: { signal?: AbortSignal } = {}): Promise<readonly SessionEvent[]> {
-    return this.trackOpening([childId, parentId], () => this.copyInheritedSeedOwned(childId, parentId, seed, transform, options))
+  copyInheritedSeed(childId: SessionId, parentId: SessionId, seed: readonly SessionEvent[], options: { signal?: AbortSignal } = {}): Promise<readonly SessionEvent[]> {
+    return this.trackOpening([childId, parentId], () => this.copyInheritedSeedOwned(childId, parentId, seed, options))
   }
-  private async copyInheritedSeedOwned(childId: SessionId, parentId: SessionId, seed: readonly SessionEvent[], transform: ProjectRunTransform, options: { signal?: AbortSignal }): Promise<readonly SessionEvent[]> {
+  private async copyInheritedSeedOwned(childId: SessionId, parentId: SessionId, seed: readonly SessionEvent[], options: { signal?: AbortSignal }): Promise<readonly SessionEvent[]> {
     this.assertOpen(); this.assertCarrierOpen(childId); options.signal?.throwIfAborted()
     const child = this.writers.get(childId)
     if (child === undefined || child === null || !child.header.isSeeded || child.header.parentSession !== parentId || child.inheritedEventCount !== seed.length) throw new Error('PROJECT_INHERITED_SOURCE_NOT_CONFIRMED')
@@ -210,31 +209,24 @@ export class ProjectSessionPersistence extends SessionPersistence {
     const source = await this.recordDirectory(parentId, options)
     if (source.owner.projectId !== child.owner.projectId || source.nextSeq < seed.length) throw new Error('PROJECT_INHERITED_SOURCE_NOT_CONFIRMED')
     const cut = await this.confirmThrough(parentId, seed.length, options)
-    const sourceDirectory = this.directoryStates.get(parentId)!
     const owner = { ...child.owner, carrierId: childId, createdAt: child.header.createdAt }
     const copied: SessionEvent[] = []
     for (const event of seed) {
       options.signal?.throwIfAborted(); child.assertStaging(); this.assertCarrierOpen(parentId)
       const row = source.records[event.seq]
       if (row === undefined || event.seq !== copied.length || event.seq >= cut.nextSeq) throw new Error('PROJECT_INHERITED_PREFIX_MISMATCH')
+      if (nativeSourceDigest(event) !== row.eventDigest) throw new Error('PROJECT_INHERITED_PREFIX_MISMATCH')
       const data = event.data as unknown as Record<string, unknown>
-      const prior = data.payload as ProjectPayloadRef | undefined
-      if (data.representation === 'legacy-derived' && prior?.kind === 'projects-legacy-record') {
-        if (prior.owner.carrierId !== parentId || prior.seq !== event.seq || prior.eventDigest !== row.eventDigest || prior.type !== row.type || prior.time !== row.time) throw new Error('PROJECT_INHERITED_PREFIX_MISMATCH')
-      } else if (nativeSourceDigest(event) !== row.eventDigest) throw new Error('PROJECT_INHERITED_PREFIX_MISMATCH')
-      const run = transform(event, this.legacyReference(sourceDirectory.storage, row))
-      const runData = run.data as unknown as Record<string, unknown>
-      const reference = runData.payload as ProjectPayloadRef | undefined
-      if (reference === undefined) { copied.push(run); continue }
-      if (!['projects-payload', 'projects-legacy-record'].includes(reference.kind) || reference.owner.carrierId !== parentId || reference.owner.createdAt !== source.header.createdAt) throw new Error('PROJECT_INHERITED_SOURCE_NOT_CONFIRMED')
+      const reference = data.payload as ProjectPayloadRef | undefined
+      if (reference === undefined) { copied.push(event); continue }
+      if (reference.kind !== 'projects-payload' || reference.owner.carrierId !== parentId || reference.owner.createdAt !== source.header.createdAt) throw new Error('PROJECT_INHERITED_SOURCE_NOT_CONFIRMED')
       const value = await this.readPayload(parentId, reference, options)
-      const payload = this.payloads.stage(owner, { codec: reference.codec.replace(/\/v1$/, '/v2'), value,
-        inheritedFrom: { carrierId: parentId, createdAt: source.header.createdAt, seq: Number(event.seq), eventDigest: row.eventDigest,
-          ...(reference.kind === 'projects-payload' ? { payloadDigest: reference.digest } : {}) } })
+      const payload = this.payloads.stage(owner, { codec: reference.codec, value,
+        inheritedFrom: { carrierId: parentId, createdAt: source.header.createdAt, seq: Number(event.seq), eventDigest: row.eventDigest, payloadDigest: reference.digest } })
       await child.assertOwned()
       await this.payloads.publish(dirname(child.journalPath), payload, owner)
       await child.assertOwned()
-      const rebound = { ...run, data: { ...runData, representation: 'recorded', payload } } as SessionEvent
+      const rebound = { ...event, data: { ...data, representation: 'recorded', payload } } as SessionEvent
       this.validateBatch(child.header, [rebound], child.journalPath, Number(event.seq))
       copied.push(rebound)
     }
@@ -246,14 +238,12 @@ export class ProjectSessionPersistence extends SessionPersistence {
     this.assertOpen(); this.assertCarrierOpen(id); options.signal?.throwIfAborted()
     const release = this.beginRead(id)
     try {
-    const directory = await this.ensureDirectory(id)
-    const owner = { projectId: directory.storage.projectId, logicalSessionId: directory.storage.logicalSessionId, carrierId: id, createdAt: directory.storage.header.createdAt }
-    if (ref.owner?.carrierId !== id || ref.owner.createdAt !== owner.createdAt || ref.owner.projectId !== owner.projectId || ref.owner.logicalSessionId !== owner.logicalSessionId) throw new Error('PROJECT_PAYLOAD_OWNER_OR_REFERENCE_MISMATCH')
-    if (ref.kind === 'projects-payload') { const value = await this.payloads.read(dirname(directory.path), ref, owner, options.signal); this.assertCarrierOpen(id); return value }
-    const row = directory.records[ref.seq]
-    if (ref.kind !== 'projects-legacy-record' || ref.version !== 1 || row === undefined || row.type !== ref.type || row.time !== ref.time
-      || row.byteStart !== ref.byteStart || row.byteEnd !== ref.byteEnd || row.rawLineDigest !== ref.rawLineDigest || row.eventDigest !== ref.eventDigest) throw new Error('PROJECT_LEGACY_PAYLOAD_REFERENCE_MISMATCH')
-    return (await this.readCanonicalEvent(id, ref.seq, options))!.data
+      const directory = await this.ensureDirectory(id)
+      const owner = { projectId: directory.storage.projectId, logicalSessionId: directory.storage.logicalSessionId, carrierId: id, createdAt: directory.storage.header.createdAt }
+      if (ref.owner?.carrierId !== id || ref.owner.createdAt !== owner.createdAt || ref.owner.projectId !== owner.projectId || ref.owner.logicalSessionId !== owner.logicalSessionId || ref.kind !== 'projects-payload') throw new Error('PROJECT_PAYLOAD_OWNER_OR_REFERENCE_MISMATCH')
+      const value = await this.payloads.read(dirname(directory.path), ref, owner, options.signal)
+      this.assertCarrierOpen(id)
+      return value
     } finally { release() }
   }
 
@@ -309,40 +299,36 @@ export class ProjectSessionPersistence extends SessionPersistence {
     return 'route' in selected ? selected.route.confirmThrough(targetNext, options.signal) : selected.cut
   }
 
-  async openForRun(id: SessionId, transform: ProjectRunTransform, options: SessionPersistenceOpenOptions = {}): Promise<{ handle: ProjectSessionHandle; events: readonly SessionEvent[]; eventState: 'detached'; canonicalCount: number }> {
-    return this.openRunView(id, 'write', transform, options)
+  async openForRun(id: SessionId, options: SessionPersistenceOpenOptions = {}): Promise<{ handle: ProjectSessionHandle; events: readonly SessionEvent[]; eventState: 'detached'; canonicalCount: number }> {
+    return this.openRunView(id, 'write', options)
   }
   /** Read-only derived seed. No write lease, tail repair, Agent, or resume marker is produced here. */
-  readForRun(id: SessionId, transform: ProjectRunTransform, options: ProjectRunVisitorOptions): Promise<{ handle: ProjectSessionHandle; eventState: 'detached'; canonicalCount: number }>
-  readForRun(id: SessionId, transform: ProjectRunTransform, options?: ProjectRangeOptions): Promise<{ handle: ProjectSessionHandle; events: readonly SessionEvent[]; eventState: 'detached'; canonicalCount: number }>
-  async readForRun(id: SessionId, transform: ProjectRunTransform, options: ProjectRangeOptions | ProjectRunVisitorOptions = {}): Promise<{ handle: ProjectSessionHandle; events?: readonly SessionEvent[]; eventState: 'detached'; canonicalCount: number }> {
+  readForRun(id: SessionId, options: ProjectRunVisitorOptions): Promise<{ handle: ProjectSessionHandle; eventState: 'detached'; canonicalCount: number }>
+  readForRun(id: SessionId, options?: ProjectRangeOptions): Promise<{ handle: ProjectSessionHandle; events: readonly SessionEvent[]; eventState: 'detached'; canonicalCount: number }>
+  async readForRun(id: SessionId, options: ProjectRangeOptions | ProjectRunVisitorOptions = {}): Promise<{ handle: ProjectSessionHandle; events?: readonly SessionEvent[]; eventState: 'detached'; canonicalCount: number }> {
     if (options.through !== undefined) {
       const directory = await this.ensureDirectory(id, undefined, options.signal)
       if (!this.issuedRanges.has(options.through) || options.through.header.id !== id || options.through.journalIdentity !== directory.identity) throw new Error('PROJECT_COMMITTED_RANGE_MISMATCH')
     }
-    if ('visit' in options) return this.trackOpening([id], () => this.visitRunView(id, transform, options))
-    return this.openRunView(id, 'read', transform, options)
+    if ('visit' in options) return this.trackOpening([id], () => this.visitRunView(id, options))
+    return this.openRunView(id, 'read', options)
   }
-  private async visitRunView(id: SessionId, transform: ProjectRunTransform, options: ProjectRunVisitorOptions): Promise<{ handle: ProjectSessionHandle; eventState: 'detached'; canonicalCount: number }> {
+  private async visitRunView(id: SessionId, options: ProjectRunVisitorOptions): Promise<{ handle: ProjectSessionHandle; eventState: 'detached'; canonicalCount: number }> {
     this.assertOpen(); this.assertCarrierOpen(id); options.signal?.throwIfAborted()
     const directory = await this.ensureDirectory(id, undefined, options.signal), through = options.through
     if (typeof options.visit !== 'function' || !this.issuedRanges.has(through) || through.header.id !== id || through.journalIdentity !== directory.identity
       || through.header.createdAt !== directory.storage.header.createdAt || through.owner.projectId !== directory.storage.projectId
       || through.owner.logicalSessionId !== directory.storage.logicalSessionId || through.nextSeq > directory.records.length) throw new Error('PROJECT_COMMITTED_RANGE_MISMATCH')
-    // Keep the strict full-prefix scan, including legacy bytes and schemas, but
-    // reuse its admitted locators instead of retaining another directory/seed.
+    // Keep the strict full-prefix scan, reusing its admitted locators instead of retaining another directory/seed.
     let visitorFailure: { error: unknown } | undefined
-    const decoded = await this.scanAt(directory.path, id, { signal: options.signal, throughBytes: through.byteEnd, onEvent: (event, row, storage) => {
+    const decoded = await this.scanAt(directory.path, id, { signal: options.signal, throughBytes: through.byteEnd, onEvent: (event, row) => {
       options.signal?.throwIfAborted()
       const locator = directory.records[event.seq]
       if (locator === undefined || event.seq >= through.nextSeq || locator.byteStart !== row.byteStart || locator.byteEnd !== row.byteEnd || locator.rawLineDigest !== rowDigest(row.raw)) {
         const error = new SessionPersistenceCorruptionError('Projects strict run read observed changed admitted bytes', { cause: new Error('record digest mismatch') })
         this.invalidate(id, error); throw error
       }
-      const run = transform(event, this.legacyReference(storage, locator))
-      if (run.seq !== event.seq || run.time !== event.time) throw new Error('PROJECT_RUN_VIEW_CHANGED_EVENT_IDENTITY')
-      this.validateBatch(storage.header, [run], directory.path, Number(event.seq))
-      try { options.visit(run) } catch (error) { visitorFailure = { error }; throw error }
+      try { options.visit(event) } catch (error) { visitorFailure = { error }; throw error }
     } }).catch(error => {
       options.signal?.throwIfAborted()
       if (visitorFailure !== undefined) throw visitorFailure.error
@@ -358,9 +344,9 @@ export class ProjectSessionPersistence extends SessionPersistence {
     this.install(handle)
     return { handle, eventState: 'detached', canonicalCount: decoded.eventCount }
   }
-  private async openRunView(id: SessionId, access: SessionAccess, transform: ProjectRunTransform, options: SessionPersistenceOpenOptions & { through?: CommittedRange }): Promise<{ handle: ProjectSessionHandle; events: readonly SessionEvent[]; eventState: 'detached'; canonicalCount: number }> {
+  private async openRunView(id: SessionId, access: SessionAccess, options: SessionPersistenceOpenOptions & { through?: CommittedRange }): Promise<{ handle: ProjectSessionHandle; events: readonly SessionEvent[]; eventState: 'detached'; canonicalCount: number }> {
     let events: readonly SessionEvent[] | undefined
-    const handle = await this.open(id, access, { ...options, transform, [captureReadSnapshot]: value => { events = value } } as RunOpenOptions) as ProjectSessionHandle
+    const handle = await this.open(id, access, { ...options, [captureReadSnapshot]: value => { events = value } } as RunOpenOptions) as ProjectSessionHandle
     if (events === undefined) { await handle.close(); throw new Error('PROJECT_RUN_SEED_UNAVAILABLE') }
     return { handle, events, eventState: 'detached', canonicalCount: events.length }
   }
@@ -501,20 +487,14 @@ export class ProjectSessionPersistence extends SessionPersistence {
       const path = await this.findPath(id)
       if (path === undefined) throw new SessionPersistenceNotFoundError(id)
       const capture = (options as RunOpenOptions | undefined)?.[captureReadSnapshot]
-      const transform = (options as RunOpenOptions | undefined)?.transform
       const through = (options as RunOpenOptions | undefined)?.through
       const events: SessionEvent[] | undefined = capture === undefined ? undefined : []
       let records: ProjectRecordLocator[] = []
       const cached = capture === undefined && access === 'write' ? await this.ensureDirectory(id, path, options?.signal) : undefined
-      const decoded = cached === undefined ? await this.scanAt(path, id, { ...(options?.signal === undefined ? {} : { signal: options.signal }), ...(through === undefined ? {} : { throughBytes: through.byteEnd }), onEvent: (event, row, storage) => {
+      const decoded = cached === undefined ? await this.scanAt(path, id, { ...(options?.signal === undefined ? {} : { signal: options.signal }), ...(through === undefined ? {} : { throughBytes: through.byteEnd }), onEvent: (event, row) => {
         const locator = recordLocator(event, row.byteStart, row.byteEnd, row.raw)
         records.push(locator)
-        if (events !== undefined) {
-          const run = transform === undefined ? event : transform(event, this.legacyReference(storage, locator))
-          if (run.seq !== event.seq || run.time !== event.time) throw new Error('PROJECT_RUN_VIEW_CHANGED_EVENT_IDENTITY')
-          if (transform !== undefined) this.validateBatch(storage.header, [run], path, Number(event.seq))
-          events.push(run)
-        }
+        if (events !== undefined) events.push(event)
       } }) : { storage: cached.storage, eventCount: cached.records.length, committedBytes: cached.byteEnd, sizeBytes: cached.sizeBytes, fileIdentity: cached.fileIdentity, stamp: cached.stamp }
       if (through !== undefined && decoded.eventCount !== through.nextSeq) throw new Error('PROJECT_COMMITTED_RANGE_MISMATCH')
       if (cached !== undefined) records = cached.records
@@ -655,11 +635,6 @@ export class ProjectSessionPersistence extends SessionPersistence {
     if (handle.access === 'write') this.payloads.discard(handle.id)
   }
 
-  private legacyReference(storage: JournalHeader, row: ProjectRecordLocator): ProjectLegacyRecordReference {
-    return Object.freeze({ kind: 'projects-legacy-record', version: 1, codec: 'projects-record/v1',
-      owner: Object.freeze({ projectId: storage.projectId, logicalSessionId: storage.logicalSessionId, carrierId: storage.carrierId, createdAt: storage.header.createdAt }),
-      seq: row.seq, type: row.type, time: row.time, byteStart: row.byteStart, byteEnd: row.byteEnd, rawLineDigest: row.rawLineDigest, eventDigest: row.eventDigest })
-  }
   private directoryRevision(directory: DirectoryState): string { return `${this.revisionScope}:${directory.identity}:${directory.records.length}:${directory.byteEnd}` }
   private invalidate(id: SessionId, error: unknown): void {
     this.confirmedCuts.delete(id)
@@ -728,7 +703,6 @@ export class ProjectSessionPersistence extends SessionPersistence {
     if (payload === undefined) return
     const ref = payload as ProjectPayloadReference
     if (ref.kind === 'projects-payload') await this.payloads.publish(dirname(handle.journalPath), ref, { ...handle.owner, carrierId: handle.id, createdAt: handle.header.createdAt })
-    else if (ref.kind === 'projects-legacy-record') throw new Error('PROJECT_DERIVED_LEGACY_RECORD_CANNOT_BE_APPENDED')
   }
   /** @internal Failed batches release unpublished payload intentions, not canonical references. */
   abandonEventPayloads(handle: ProjectSessionHandle, events: readonly SessionEvent[]): void {
@@ -1090,18 +1064,11 @@ export class ProjectSessionHandle implements SessionHandle {
       const canonical: SessionEvent[] = []
       let reusedEventCount = 0
       let changed = false
-      const current = await this.scanCurrent((event, row) => {
+      const current = await this.scanCurrent((event) => {
         if (event.seq < prefix.length) {
           const live = prefix[event.seq]!
           if (sameJournalValue(event, live)) { canonical.push(live); reusedEventCount++ }
-          else {
-            const data = live.data as unknown as Record<string, unknown>, original = data.payload as ProjectLegacyRecordReference | undefined
-            if (data.version !== 2 || data.representation !== 'legacy-derived' || original?.kind !== 'projects-legacy-record' || live.type !== `${event.type}-v2` || live.seq !== event.seq || live.time !== event.time || original.owner.carrierId !== this.id
-              || original.owner.createdAt !== this.header.createdAt || original.owner.projectId !== this.owner.projectId || original.owner.logicalSessionId !== this.owner.logicalSessionId
-              || original.seq !== event.seq || original.type !== event.type || original.time !== event.time || original.eventDigest !== nativeSourceDigest(event)
-              || original.byteStart !== row.byteStart || original.byteEnd !== row.byteEnd || original.rawLineDigest !== rowDigest(row.raw)) throw new SessionPersistenceCorruptionError(`session "${this.id}" persisted event at seq ${event.seq} differs from the live prefix`, { cause: new Error('live prefix mismatch') })
-            canonical.push(freeze(event)); changed = true
-          }
+          else throw new SessionPersistenceCorruptionError(`session "${this.id}" persisted event at seq ${event.seq} differs from the live prefix`, { cause: new Error('live prefix mismatch') })
         } else { canonical.push(freeze(event)); changed = true }
       }, options)
       if (current.eventCount < prefix.length) throw new SessionPersistenceCorruptionError(`session "${this.id}" stored prefix is shorter than the flushed live prefix`, { cause: new Error('missing live prefix') })

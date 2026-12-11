@@ -1,4 +1,4 @@
-import type { RootWriteScope } from '../../metadata-files.ts'
+import type { RootWriteScope } from '../../shared/metadata-files.ts'
 import { randomUUID } from 'node:crypto'
 import { ScheduleInputError } from '@deepseek-ai/dsh-schedule'
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol'
