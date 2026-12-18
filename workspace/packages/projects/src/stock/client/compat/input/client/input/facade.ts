@@ -15,7 +15,7 @@ import {
   createSnapshotStore, type ObservableSnapshot, type SnapshotStore,
 } from '@deepseek-ai/dsh-client-store'
 import type { LexicalEditor } from 'lexical'
-import { formatQuoteText, type QuoteSummary } from '@deepseek-ai/dsh-client-ui-primitives'
+import { formatQuoteText, type QuoteSummary } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   CommandClaim, ConsumeTokenRequest, DraftAttachmentId,
   InputActions, InputEffect, InputNotice, InputState, InputTriggerController, PickOutcome,
@@ -274,6 +274,16 @@ export class SessionInputShell implements SessionInput {
     return true
   }
 
+  addReferences(references: readonly ReferenceInsert[]): boolean {
+    if (!this.canInsertReferences()) return false
+    return this.addFiles(references, [])
+  }
+
+  canInsertReferences(): boolean {
+    const { phase } = this.snapshot
+    return !this.disposed && phase !== 'adjudicating' && phase !== 'submitting' && phase !== 'sending'
+  }
+
   /**
    * Remove one attachment id from this draft. Busy admission phases refuse, like
    * {@link addAttachments}: a removal landing while a command submit serializes
@@ -374,6 +384,10 @@ export class SessionInputShell implements SessionInput {
     return inputTriggers.onSpace()
     // No re-track here: applying the claim/insert mutates the editor, and the
     // update listener re-tracks at the settled caret on its own.
+  }
+
+  recallHistory(_direction: 'older' | 'newer'): boolean {
+    return false
   }
 
   /** Dismiss the popupSelect shell (any interaction outside the box). */

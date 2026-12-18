@@ -146,21 +146,90 @@ function metadataEvent(row: ProjectRecordLocator): SessionEvent {
   if ((row.type === 'compaction/start' || row.type === 'compaction/end') && data.turn === undefined) data.turn = null
   return { seq: row.seq, time: row.time, type: row.type, data } as SessionEvent
 }
+
+const USAGE_FOLD_CACHE_MAX = 64
+const USAGE_READ_EVENT_CONCURRENCY = 8
+
+interface FoldedUsagePrefix {
+  readonly inherited: number
+  readonly nextSeq: number
+  readonly lastEventDigest: string | undefined
+  readonly lastByteEnd: number | undefined
+  readonly events: readonly SessionEvent[]
+  readonly children: readonly SubagentCatalogEntry[]
+  readonly descriptorFact: NativeSourceObservation['descriptorFact']
+  readonly turns: readonly NativeUsageTurn[] | null
+}
+
+const usageFoldCache = new Map<string, FoldedUsagePrefix>()
+
+function usageFoldCacheKey(directory: ProjectDirectoryObservation['directory']): string {
+  return `${directory.journalIdentity}\0${String(directory.header.id)}\0${directory.header.createdAt}\0${Number(directory.inheritedEventCount)}`
+}
+
+function recordFoldedUsagePrefix(key: string, entry: FoldedUsagePrefix): void {
+  if (usageFoldCache.has(key)) usageFoldCache.delete(key)
+  usageFoldCache.set(key, entry)
+  if (usageFoldCache.size > USAGE_FOLD_CACHE_MAX) {
+    const oldest = usageFoldCache.keys().next().value
+    if (oldest !== undefined) usageFoldCache.delete(oldest)
+  }
+}
+
 /** Append only new narrow facts; repeat queries do no event/body I/O or re-fold. */
-async function foldUsageDirectory(observation: ProjectDirectoryObservation) {
+export async function foldUsageDirectory(observation: ProjectDirectoryObservation) {
   const { directory, readEvent } = observation
   const inherited = Number(directory.inheritedEventCount)
-  const events: SessionEvent[] = []
-  const children: SubagentCatalogEntry[] = []
-  let descriptorFact: NativeSourceObservation['descriptorFact'] = { count: 0 }
-  for (let seq = events.length; seq < directory.nextSeq; seq++) {
+  const key = usageFoldCacheKey(directory)
+  const cached = usageFoldCache.get(key)
+  let prefixValid = cached !== undefined
+    && cached.inherited === inherited
+    && directory.nextSeq >= cached.nextSeq
+  if (prefixValid && cached!.nextSeq > 0) {
+    const boundary = directory.records[cached!.nextSeq - 1]
+    prefixValid = boundary !== undefined
+      && boundary.seq === cached!.nextSeq - 1
+      && boundary.eventDigest === cached!.lastEventDigest
+      && boundary.byteEnd === cached!.lastByteEnd
+  }
+  if (prefixValid && cached!.nextSeq === directory.nextSeq) {
+    recordFoldedUsagePrefix(key, cached!)
+    return { turns: cached!.turns, children: cached!.children, descriptorFact: cached!.descriptorFact }
+  }
+  const events: SessionEvent[] = prefixValid ? cached!.events.slice() : []
+  const children: SubagentCatalogEntry[] = prefixValid ? cached!.children.slice() : []
+  let descriptorFact: NativeSourceObservation['descriptorFact'] = prefixValid ? cached!.descriptorFact : { count: 0 }
+  const startSeq = events.length
+  const needsBodySeqs: number[] = []
+  for (let seq = startSeq; seq < directory.nextSeq; seq++) {
     const row = directory.records[seq]
     if (row === undefined || row.seq !== seq || !Number.isSafeInteger(row.time) || row.time < 0) throw new Error('PROJECT_USAGE_DIRECTORY_INVALID')
     const model = row.type.startsWith('projects/model-request-')
-    const needsBody = model || seq >= inherited && (readUsageTypes.has(row.type) || row.type === 'subagent/catalog' || row.type === 'subagent/descriptor')
+    if (model || seq >= inherited && (readUsageTypes.has(row.type) || row.type === 'subagent/catalog' || row.type === 'subagent/descriptor')) {
+      needsBodySeqs.push(seq)
+    }
+  }
+  const fetched = new Map<number, { readonly ok: true; readonly event: SessionEvent | undefined } | { readonly ok: false; readonly error: unknown }>()
+  if (needsBodySeqs.length > 0) {
+    let cursor = 0
+    const workerCount = Math.min(USAGE_READ_EVENT_CONCURRENCY, needsBodySeqs.length)
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        const index = cursor++
+        if (index >= needsBodySeqs.length) return
+        const seq = needsBodySeqs[index]!
+        try { fetched.set(seq, { ok: true, event: await readEvent(seq) }) }
+        catch (error) { fetched.set(seq, { ok: false, error }) }
+      }
+    }))
+  }
+  for (let seq = startSeq; seq < directory.nextSeq; seq++) {
+    const row = directory.records[seq]!
     let event = metadataEvent(row)
-    if (needsBody) {
-      const original = await readEvent(seq)
+    const entry = fetched.get(seq)
+    if (entry !== undefined) {
+      if (!entry.ok) throw entry.error
+      const original = entry.event
       if (original === undefined || original.seq !== seq || original.type !== row.type || original.time !== row.time) throw new Error('PROJECT_USAGE_RECORD_MISMATCH')
       event = narrowUsageEvent(original)
       if (seq >= inherited && original.type === 'subagent/catalog') {
@@ -177,7 +246,19 @@ async function foldUsageDirectory(observation: ProjectDirectoryObservation) {
     }
     events.push(event)
   }
-  return { turns: deriveNativeUsageTurns(events, inherited), children, descriptorFact }
+  const turns = deriveNativeUsageTurns(events, inherited)
+  const tail = directory.nextSeq > 0 ? directory.records[directory.nextSeq - 1] : undefined
+  recordFoldedUsagePrefix(key, {
+    inherited,
+    nextSeq: directory.nextSeq,
+    lastEventDigest: tail?.eventDigest,
+    lastByteEnd: tail?.byteEnd,
+    events,
+    children,
+    descriptorFact,
+    turns,
+  })
+  return { turns, children, descriptorFact }
 }
 
 export interface NativeUsageTurn {

@@ -72,8 +72,11 @@ export function createProjectMemorySurface(agent: Agent, membership: ProjectMemb
       const suppliedState = { ...candidate, readRevisions: {} }
       const source: MemoryIndexSource = { kind: 'project-memory-index', producer: 'projects', form: 'catalog', projectId,
         delivery: 'full', state: suppliedState, entries: candidate.entries }
+      const hadRemovedOrWithdrawn = state.entries.some(old => !current.entries.some(entry => entry.id === old.id))
+      const retireHistory = current.availability === 'unreadable' || hadRemovedOrWithdrawn
       const renderRole = membership.session.role === 'memory' ? 'memory' as const : 'work' as const
       const memoryBlock: RequestCurrentBlock = { producer: 'projects', key: `memory-index:${projectId}`,
+        ...(retireHistory ? { retireHistory: true } : {}),
         value: { content: [{ type: 'text', text: renderMemoryContext(current, { role: renderRole }) }], source } }
       const projection = projectReadEvidence(projectId, events, current, { memoryBlock }, preparedEvidence, work)
       return deepFreeze({ current, currentBlocks: [memoryBlock],

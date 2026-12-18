@@ -82,7 +82,7 @@ interface MarkdownReplacement { readonly start: number; readonly end: number; re
 
 /** One grammar and source-offset traversal owns both summary and full-record presentation. */
 function historyMarkdownProjection(text: string, sourcePartial: boolean) {
-  const root = fromMarkdown(text, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
+  const root = fromMarkdown(text, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] } as unknown as Parameters<typeof fromMarkdown>[1]);
   const definitions = new Map<string, string>();
   function collectDefinitions(node: MarkdownNode): void {
     if (node.type === 'definition' && node.identifier !== undefined && node.url !== undefined && !definitions.has(node.identifier)) definitions.set(node.identifier, node.url);

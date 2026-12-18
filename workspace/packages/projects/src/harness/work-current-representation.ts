@@ -1,56 +1,226 @@
-/** Request-only references to complete, verified current supplies. Canonical tool results stay intact. */
+/** Request-only references to complete, verified current or warm-prefix supplies. Canonical tool results stay intact. */
 import { isDeepStrictEqual } from 'node:util'
 import type { RequestCandidateMessage, RequestCurrentBlock } from '../stock/request/harness.ts'
 import type { ProjectInstructions, SessionInstructions } from '../features/settings/types.ts'
 import { estimateContent } from '@deepseek-ai/dsh-token-meter/estimate'
 
 type Value = Record<string, unknown>
+export interface WorkInstructionSupply {
+  readonly sectionName: string
+  readonly sectionText: string
+  readonly value: ProjectInstructions | SessionInstructions
+}
 export interface WorkCurrentSupply {
-  readonly instructions: readonly {
-    readonly sectionName: string
-    readonly sectionText: string
-    readonly value: ProjectInstructions | SessionInstructions
-  }[]
+  readonly sessionId?: string
+  readonly instructions: readonly WorkInstructionSupply[]
+  /** All non-empty rendered project/session instruction sections for this turn (including unreadable notices). */
+  readonly instructionSections?: readonly string[]
+  /** Previously supplied available instructions on this agent (warm turns). */
+  readonly historicalInstructions?: readonly WorkInstructionSupply[]
   readonly currentBlocks: readonly RequestCurrentBlock[]
   readonly invocationInputs?: { readonly key: string; readonly value: readonly unknown[] }
 }
 export type WorkCurrentSupplyReader = () => WorkCurrentSupply | undefined
 
-/** Each invocation closes over one prepare's snapshots and verifies their presence in this candidate. */
+const AVAILABLE_INSTRUCTION_SOURCE = '以下为用户补充的保存原文，用于本项目要求与具体分工，不覆盖开发者内置职责、边界和工作标准；承载位置不产生新授权'
+const UNAVAILABLE_INSTRUCTION_SOURCE = '以下为系统读取状态，来源为当前指令设置读取；不是用户保存原文，也不表示指令已清空'
+
+function instructionHeaderPrefix(
+  scope: { readonly projectId: string; readonly sessionId?: string },
+  local: boolean,
+): string {
+  return `${local ? '当前单会话用户补充指令' : '当前项目用户补充指令/共享约定'}（适用对象：${JSON.stringify(scope)}；`
+}
+
+/** Shared canonical rendering for available project/session user-supplement instructions. */
+export function formatAvailableInstructionSection(
+  scope: { readonly projectId: string; readonly sessionId?: string },
+  body: string,
+  local: boolean,
+  revision?: number,
+): string {
+  const rev = revision !== undefined && Number.isSafeInteger(revision) ? `revision：${revision}；` : ''
+  return `${instructionHeaderPrefix(scope, local)}${rev}${AVAILABLE_INSTRUCTION_SOURCE}）：\n${body}`
+}
+
+function findSectionAtBoundary(text: string, needle: string): number {
+  let from = 0
+  while (from <= text.length - needle.length) {
+    const idx = text.indexOf(needle, from)
+    if (idx < 0) return -1
+    const startOk = idx === 0 || text.slice(idx - 2, idx) === '\n\n'
+    const end = idx + needle.length
+    const endOk = end === text.length || text.slice(end, end + 2) === '\n\n'
+    if (startOk && endOk) return idx
+    from = idx + 1
+  }
+  return -1
+}
+
+function findHeaderAtBoundary(text: string, prefix: string): number {
+  let from = 0
+  while (from <= text.length - prefix.length) {
+    const idx = text.indexOf(prefix, from)
+    if (idx < 0) return -1
+    if (idx === 0 || text.slice(idx - 2, idx) === '\n\n') return idx
+    from = idx + 1
+  }
+  return -1
+}
+
+function extractEarlierInstructionSlot(
+  earlierSystem: string,
+  latestSystem: string | undefined,
+  currentSections: readonly string[],
+  projectId: string,
+  sessionId?: string,
+): string | undefined {
+  if (latestSystem === undefined) return undefined
+  if (currentSections.length > 0) {
+    const curSlot = currentSections.join('\n\n')
+    const slotStart = findSectionAtBoundary(latestSystem, curSlot)
+    if (slotStart < 0) return undefined
+    const preSlot = latestSystem.slice(0, slotStart)
+    const tailAfterSlot = latestSystem.slice(slotStart + curSlot.length)
+    if (earlierSystem.length < preSlot.length + tailAfterSlot.length) return undefined
+    if (!earlierSystem.startsWith(preSlot) || !earlierSystem.endsWith(tailAfterSlot)) return undefined
+    return earlierSystem.slice(preSlot.length, earlierSystem.length - tailAfterSlot.length)
+  }
+  const projectPrefix = instructionHeaderPrefix({ projectId }, false)
+  const sessionPrefix = sessionId === undefined
+    ? `当前单会话用户补充指令（适用对象：{"projectId":${JSON.stringify(projectId)},"sessionId":`
+    : instructionHeaderPrefix({ projectId, sessionId }, true)
+  const pIdx = findHeaderAtBoundary(earlierSystem, projectPrefix)
+  const sIdx = findHeaderAtBoundary(earlierSystem, sessionPrefix)
+  const slotStart = pIdx >= 0 && (sIdx < 0 || pIdx < sIdx) ? pIdx : sIdx
+  if (slotStart < 0) return undefined
+  const pre = slotStart === 0 ? '' : earlierSystem.slice(0, slotStart - 2)
+  let preSlot: string
+  let tailAfterSlot: string
+  if (pre === '') {
+    preSlot = ''
+    tailAfterSlot = latestSystem === '' ? '' : `\n\n${latestSystem}`
+  } else if (latestSystem === pre) {
+    preSlot = `${pre}\n\n`
+    tailAfterSlot = ''
+  } else if (latestSystem.startsWith(`${pre}\n\n`)) {
+    preSlot = `${pre}\n\n`
+    tailAfterSlot = latestSystem.slice(pre.length)
+  } else {
+    return undefined
+  }
+  if (earlierSystem.length < preSlot.length + tailAfterSlot.length) return undefined
+  if (!earlierSystem.startsWith(preSlot) || !earlierSystem.endsWith(tailAfterSlot)) return undefined
+  return earlierSystem.slice(preSlot.length, earlierSystem.length - tailAfterSlot.length)
+}
+
+function slotContainsExactInstructionSection(
+  slot: string,
+  sectionText: string,
+  local: boolean,
+  projectId: string,
+  sessionId?: string,
+): boolean {
+  if (slot === sectionText) return true
+  if (!local) {
+    const rest = slot.startsWith(`${sectionText}\n\n`) ? slot.slice(sectionText.length + 2) : undefined
+    if (rest === undefined) return false
+    const sessionPrefix = sessionId === undefined
+      ? `当前单会话用户补充指令（适用对象：{"projectId":${JSON.stringify(projectId)},"sessionId":`
+      : instructionHeaderPrefix({ projectId, sessionId }, true)
+    if (!rest.startsWith(sessionPrefix)) return false
+    const lineEnd = rest.indexOf('\n')
+    if (lineEnd < 0) return false
+    const headerLine = rest.slice(0, lineEnd)
+    return headerLine.endsWith(`；${AVAILABLE_INSTRUCTION_SOURCE}）：`)
+      || headerLine.endsWith(`；${UNAVAILABLE_INSTRUCTION_SOURCE}）：`)
+  }
+  const projectPrefix = instructionHeaderPrefix({ projectId }, false)
+  return slot.startsWith(projectPrefix) && slot.endsWith(`\n\n${sectionText}`)
+}
+
+/** Each invocation closes over one prepare's snapshots and verifies keepers present in this candidate. */
 export function prepareWorkCurrentRepresentation(projectId: string, history: readonly RequestCandidateMessage[], supply?: WorkCurrentSupply): (tool: string | undefined, input: unknown) => unknown {
-  const instructions = (supply?.instructions ?? []).filter(item => item.value.projectId === projectId
+  if (supply === undefined) return (_tool, input) => input
+  const systemMessages = history.flatMap(({ message }) => {
+    if (message.role !== 'system') return []
+    const texts = message.content.flatMap(block => block.type === 'text' && block.text.length > 0 ? [block.text] : [])
+    return texts.length > 0 ? [texts.join('')] : []
+  })
+  const latestSystem = systemMessages.at(-1)
+  const earlierSystems = systemMessages.slice(0, -1)
+  const currentSections = (supply.instructionSections ?? supply.instructions.map(item => item.sectionText))
+    .filter(text => text.length > 0)
+  const earlierSlots = earlierSystems.flatMap(sysText => {
+    const slot = extractEarlierInstructionSlot(sysText, latestSystem, currentSections, projectId, supply.sessionId)
+    return slot !== undefined && slot.length > 0 ? [slot] : []
+  })
+  const instructions = supply.instructions.filter(item => item.value.projectId === projectId
     && item.value.instructions.length > 0 && item.sectionText.length > 0
     && Number.isSafeInteger(item.value.revision)
-    && history.filter(({ message }) => message.role === 'system'
-      && message.content.some(block => block.type === 'text' && block.text.includes(item.sectionText))).length === 1)
-  const blocks = (supply?.currentBlocks ?? []).flatMap(block => {
-    if (block.producer !== 'projects' || block.value === null) return []
-    const source = record(block.value.source)
-    if (source?.kind !== 'project-request-context' || source.projectId !== projectId || source.status !== 'available') return []
-    const candidates = history.filter(({ message }) => message.role === 'user' && 'currentBlock' in message
-      && message.currentBlock?.producer === block.producer && message.currentBlock.key === block.key
-      && isDeepStrictEqual(message.content, block.value!.content) && isDeepStrictEqual(message.source, block.value!.source))
-    const visible = candidates[0]
-    if (candidates.length !== 1 || visible === undefined || visible.message.id === undefined || block.value.content.length !== 1
-      || visible.origin.kind === 'literal' && visible.origin.history !== undefined) return []
-    const content = block.value.content[0]
-    if (content?.type !== 'text') return []
-    const object = record(source.object), value = object?.kind === 'runtime' && supply?.invocationInputs?.key === block.key
-      ? { invocationInputs: supply.invocationInputs.value } : parse(content.text)
-    if (object?.key !== block.key || value?.projectId !== projectId && object?.kind !== 'runtime') return []
-    return [{ key: block.key, object, value, messageId: visible.message.id }]
+    && latestSystem !== undefined && latestSystem.includes(item.sectionText))
+  const historicalInstructions = (supply.historicalInstructions ?? []).filter(item => item.value.projectId === projectId
+    && item.value.instructions.length > 0 && item.sectionText.length > 0
+    && Number.isSafeInteger(item.value.revision)
+    && earlierSlots.some(slot => slotContainsExactInstructionSection(slot, item.sectionText, 'sessionId' in item.value, projectId, supply.sessionId)))
+  // Collect all verified projects currentBlock messages present in this candidate (both
+  // warm-prefix historical copies and the latest copy) so earlier tool results never
+  // flip back and forth between shortened refs and full JSON when blocks evolve.
+  const blocks = history.flatMap(({ message, origin }) => {
+    if (message.role !== 'user' || !('currentBlock' in message) || message.currentBlock?.producer !== 'projects') return []
+    if (message.id === undefined || origin.kind === 'literal' && origin.history !== undefined) return []
+    const source = record(message.source)
+    if (source?.kind !== 'project-request-context' || source.producer !== 'projects'
+      || source.projectId !== projectId || source.status !== 'available') return []
+    if (message.content.length !== 1 || message.content[0]?.type !== 'text') return []
+    const object = record(source.object)
+    if (object?.key !== message.currentBlock.key) return []
+    const text = message.content[0].text
+    const parsed = parse(text) ?? parse(text.slice(text.lastIndexOf('\n') + 1))
+    if (object.kind === 'overview') {
+      if (parsed?.projectId !== projectId || record(parsed.block) === undefined) return []
+      return [{ key: message.currentBlock.key, object, value: parsed, messageId: message.id }]
+    }
+    if (object.kind === 'runtime' && supply.invocationInputs?.key === message.currentBlock.key) {
+      const invocationInputs = Array.isArray(parsed?.invocationInputs) ? parsed.invocationInputs : undefined
+      if (invocationInputs === undefined) return []
+      return [{ key: message.currentBlock.key, object, value: { invocationInputs }, messageId: message.id }]
+    }
+    return []
   })
   const instruction = (raw: unknown, target: Value): unknown => {
     const value = record(raw)
     if (value === undefined || partial(value)) return raw
-    const keeper = instructions.find(item => isDeepStrictEqual(item.value, value)
+    const matchTarget = (item: WorkInstructionSupply) => isDeepStrictEqual(item.value, value)
       && (target.kind === 'project' ? !('sessionId' in item.value)
-        : target.kind === 'session' && 'sessionId' in item.value && item.value.sessionId === target.session_id))
-    if (keeper === undefined) return raw
-    const { instructions: _body, ...metadata } = value
-    return shorter(value, { ...metadata, instructions_ref: {
-      keeper: 'sessionId' in keeper.value ? '本请求当前单会话用户补充指令' : '本请求当前项目用户补充指令/共享约定', range: '完整原文',
-    } })
+        : target.kind === 'session' && 'sessionId' in item.value && item.value.sessionId === target.session_id)
+    const keeper = instructions.find(matchTarget) ?? historicalInstructions.find(matchTarget)
+    if (keeper !== undefined) {
+      const { instructions: _body, ...metadata } = value
+      return shorter(value, { ...metadata, instructions_ref: {
+        keeper: 'sessionId' in keeper.value ? '本请求当前单会话用户补充指令' : '本请求当前项目用户补充指令/共享约定', range: '完整原文',
+      } })
+    }
+    if (earlierSlots.length > 0 && value.projectId === projectId
+      && typeof value.instructions === 'string' && value.instructions.length > 0
+      && Number.isSafeInteger(value.revision)) {
+      const local = target.kind === 'session'
+      if (target.kind === 'project' && !('sessionId' in value)
+        || local && typeof value.sessionId === 'string' && value.sessionId === target.session_id) {
+        const scope = local ? { projectId, sessionId: value.sessionId as string } : { projectId }
+        const withRevision = formatAvailableInstructionSection(scope, value.instructions, local, value.revision as number)
+        const withoutRevision = formatAvailableInstructionSection(scope, value.instructions, local)
+        if (earlierSlots.some(slot =>
+          slotContainsExactInstructionSection(slot, withRevision, local, projectId, supply.sessionId)
+          || slotContainsExactInstructionSection(slot, withoutRevision, local, projectId, supply.sessionId))) {
+          const { instructions: _body, ...metadata } = value
+          return shorter(value, { ...metadata, instructions_ref: {
+            keeper: local ? '本请求当前单会话用户补充指令' : '本请求当前项目用户补充指令/共享约定', range: '完整原文',
+          } })
+        }
+      }
+    }
+    return raw
   }
   const overviewBlock = (raw: unknown): unknown => {
     const value = record(raw)

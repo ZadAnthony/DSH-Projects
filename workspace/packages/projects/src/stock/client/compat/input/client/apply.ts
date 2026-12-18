@@ -3,10 +3,11 @@ import type {} from '@deepseek-ai/dsh-client-product-analytics/client'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type { ISessions, SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
-import { IconPaperclipOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconPaperclipOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { createSnapshotStore, type BoundActions } from '@deepseek-ai/dsh-client-store'
-import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots'
+import { resolveSlotLabel } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 // Type-only service and declaration merges used by this assembly.
 import type {} from '@deepseek-ai/dsh-client-locale/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
@@ -17,8 +18,8 @@ import type { ShortcutCommandId, ShortcutFixedCommand } from '@deepseek-ai/dsh-c
 import { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ViewTab } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {
-  ComposerBarInjected, ConversationInjected, ConversationSessionHeaderInjected,
-  ConversationSessionInjected, DraftFileUploads,
+  ComposerBarInjected, ConversationFocus, ConversationFocusKind, ConversationInjected,
+  ConversationSessionHeaderInjected, ConversationSessionInjected, ConversationShellInjected, DraftFileUploads,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { InputNotice } from './contract/input.ts'
 import type { ReferenceInsert } from './contract/draft-editor.ts'
@@ -49,7 +50,7 @@ import { CONVERSATION_SETTINGS_NAMESPACE, type ConversationSettings } from '../s
 
 /** Services required by the Conversation plugin. */
 export const inject = [
-  'slots', 'sessions', 'fileUpload', 'uiSession', 'uiWorkspace', 'locale', 'configForms',
+  'slots', 'sessions', 'fileUpload', 'uiSession', 'uiSession.sessionStatus', 'uiWorkspace', 'locale', 'configForms', 'uiResponsive',
 ]
 
 /** Conversation runtime configuration. */
@@ -106,7 +107,7 @@ function hostPathBridge(): HostPathBridge | undefined {
 interface WorkspaceNavigation {
   openSession(sessionId: SessionId): void
   openWorkspace(
-    workspaceId: Parameters<ConversationInjected['selectWorkspace']>[0],
+    workspaceId: WorkspaceId,
     beforeOpen: (sessionId: SessionId) => void,
   ): Promise<void>
 }
@@ -297,6 +298,10 @@ export function applyProjectConversation(ctx: Context, config: Config = Config({
     },
   })
 
+  const shellInjected: ConversationShellInjected = {
+    openWorkspace: (workspaceId, adopt) => workspaceNavigation.openWorkspace(workspaceId, adopt),
+  }
+
   const registerConversationRoot = () => slots.register({
     name: 'main.conversation',
     children: {
@@ -327,7 +332,7 @@ export function applyProjectConversation(ctx: Context, config: Config = Config({
       hooks: {
         composerBlock: sessionId === undefined ? ABSENT_BLOCK : composerBlocks.storeFor(sessionId),
       },
-      selectWorkspace: workspaceId => workspaceNavigation.openWorkspace(workspaceId, () => {}),
+      moveDraft: () => {},
     }),
   }, ConversationContent)
 
@@ -338,29 +343,38 @@ export function applyProjectConversation(ctx: Context, config: Config = Config({
     },
     store: conversationStore,
     inject: (sessionId: SessionId, actions: BoundActions<typeof conversationStore>): ConversationSessionInjected => {
-      const openView = (view: string, focus: string): void => {
+      const openView = (view: string, focus: ConversationFocus): void => {
         if (!viewTabs().some(tab => tab.id === view)) return
+        const definition = uiConversation.views.entries().find(entry => entry.target === view)
+        if (definition?.accepts?.includes(focus.kind) !== true) return
         activateView(sessionId, view)
         actions.openView(view, focus)
       }
-      const inspectionTarget = () => uiConversation.views.entries().find(definition =>
-        definition.toolCallFocus !== undefined
+      const inspectionTarget = (kind: ConversationFocusKind) => uiConversation.views.entries().find(definition =>
+        definition.accepts?.includes(kind) === true
         && conversationViews.getSnapshot().some(view => view.id === definition.target),
       )
-      const inspectCall = (callId: string): void => {
-        const target = inspectionTarget()
-        if (target?.toolCallFocus !== undefined) openView(target.target, target.toolCallFocus(callId))
+      const inspect = (focus: ConversationFocus): void => {
+        const target = inspectionTarget(focus.kind)
+        if (target !== undefined) openView(target.target, focus)
+      }
+      const inspectCall = (callId: string): void => { inspect({ kind: 'tool-call', callId }) }
+      const inspectRequest = (turn: number, step: number): void => { inspect({ kind: 'request', turn, step }) }
+      const subscribeInspection = (listener: () => void): () => void => {
+        const disposeViews = conversationViews.subscribe(listener)
+        const disposeDefinitions = uiConversation.views.subscribe(listener)
+        return () => { disposeViews(); disposeDefinitions() }
       }
       return {
         hooks: {
           conversationViews,
           inspectCall: {
-            getSnapshot: () => inspectionTarget() === undefined ? undefined : inspectCall,
-            subscribe: (listener) => {
-              const disposeViews = conversationViews.subscribe(listener)
-              const disposeDefinitions = uiConversation.views.subscribe(listener)
-              return () => { disposeViews(); disposeDefinitions() }
-            },
+            getSnapshot: () => inspectionTarget('tool-call') === undefined ? undefined : inspectCall,
+            subscribe: subscribeInspection,
+          },
+          inspectRequest: {
+            getSnapshot: () => inspectionTarget('request') === undefined ? undefined : inspectRequest,
+            subscribe: subscribeInspection,
           },
         },
         bindDraftPersistence: write => inputHub.shell(sessionId).bindDraftPersistence(write),
@@ -528,7 +542,7 @@ export function applyProjectConversation(ctx: Context, config: Config = Config({
     yield slots.register({
       name: 'main',
       key: 'conversation',
-      children: { 'main.conversation': { kind: 'single', scope: 'session-maybe' } },
+      children: { 'main.conversation': { kind: 'single', scope: 'session-maybe', inject: shellInjected } },
     }, ConversationPanel)
     yield registerConversationRoot()
     yield registerConversationContent()
@@ -541,7 +555,7 @@ export function applyProjectConversation(ctx: Context, config: Config = Config({
   ctx.plugin(ConversationController, {
     input: inputHub,
     blocks: composerBlocks,
-    maxConcurrentFileUploads,
+    maxConcurrentFileUploads: { getSnapshot: () => maxConcurrentFileUploads, subscribe: () => () => {} },
   })
   ctx.plugin(todoDockEntry)
   ctx.plugin(queueDockEntry)

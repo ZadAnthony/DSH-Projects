@@ -11,6 +11,10 @@ import type { TranscriptViewMode } from '../chat-settings.ts'
 export interface ChatPresentationPolicy {
   /** Mode this policy was derived from; for diagnostics, never for branching in renderers. */
   readonly mode: TranscriptViewMode
+  /** Saved collapse timing; completion retains the default immediate folding and scrolling. */
+  readonly collapseTiming: 'completion' | 'next-input'
+  /** Assistant replies that stay visible while a completed Turn folds: every reply, or only the final answer. */
+  readonly foldedReplies: 'all' | 'final'
   /** Whether a normally completed Turn folds its process rows behind the whole-Turn control. */
   readonly foldCompletedTurns: boolean
   /** Collapsible group headers for all Turns, historical Turns only, or no Turns. */
@@ -19,36 +23,50 @@ export interface ChatPresentationPolicy {
   readonly liveProcessDetail: boolean
   /** Whether a settled reasoning row previews its first line beside the Think title. */
   readonly settledReasoningPreview: boolean
+  /** Whether program call rows show their source row and sub-calls open, without a collapse action. */
+  readonly programCallsOpen: boolean
 }
 
 const POLICIES: Readonly<Record<TranscriptViewMode, ChatPresentationPolicy>> = {
   compact: {
     mode: 'compact',
+    collapseTiming: 'completion',
+    foldedReplies: 'all',
     foldCompletedTurns: true,
     stepGrouping: 'collapsed',
     liveProcessDetail: false,
     settledReasoningPreview: false,
+    programCallsOpen: false,
   },
   standard: {
     mode: 'standard',
+    collapseTiming: 'completion',
+    foldedReplies: 'all',
     foldCompletedTurns: true,
     stepGrouping: 'collapsed',
     liveProcessDetail: true,
     settledReasoningPreview: true,
+    programCallsOpen: false,
   },
   detailed: {
     mode: 'detailed',
+    collapseTiming: 'completion',
+    foldedReplies: 'all',
     foldCompletedTurns: true,
     stepGrouping: 'history',
     liveProcessDetail: true,
     settledReasoningPreview: true,
+    programCallsOpen: false,
   },
   verbose: {
     mode: 'verbose',
+    collapseTiming: 'completion',
+    foldedReplies: 'all',
     foldCompletedTurns: false,
     stepGrouping: 'none',
     liveProcessDetail: false,
     settledReasoningPreview: true,
+    programCallsOpen: true,
   },
 }
 

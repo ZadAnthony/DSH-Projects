@@ -1,6 +1,7 @@
 /** 公共接线只读取模块 owner；整体正文不复制到 Core 或其它载体。 */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
+import type {} from '@deepseek-ai/dsh-api-settings-controller'
 import type { ProjectsCoreAccess } from '../core/core-access.ts'
 import type { LibraryService } from '../library/library-service.ts'
 import type { ProjectMemoryService } from '../memory/memory-service.ts'
@@ -64,7 +65,7 @@ export class ProjectFeatureModules {
         return { projectId: view.project.id, projectDirectory: view.projectRoot,
           sessionId: session.id, hostSessionId: session.hostSessionId, role: session.role }
       },
-    }, dshSettingsModelPort(ctx.sessionController), sessionInstructionAdmission)
+    }, dshSettingsModelPort(ctx.modelController), sessionInstructionAdmission)
     const usageLineage = new ProjectUsageLineage(nativeUsageLineagePorts(ctx))
     this.usage = new ProjectUsageService({
       resolveProject: async (projectId, sessionId, signal) => {
@@ -177,22 +178,25 @@ export class ProjectFeatureModules {
     throw new Error('缺少真实定时管理调用上下文。')
   }
 
-  overview(actor: OverviewAccess['actor'] = { kind: 'user' }): OverviewService {
-    return new OverviewService({ store: this.overviewStore, core: this.overviewPort(actor) })
+  overview(actor: OverviewAccess['actor'] = { kind: 'user' }, signal?: AbortSignal): OverviewService {
+    return new OverviewService({ store: this.overviewStore, core: this.overviewPort(actor, signal) })
   }
-  async overviewSource(request: OverviewRequest & { reference: OverviewSourceRef }): Promise<OverviewSourceView> {
-    return this.overview().readSource(request)
+  async overviewSource(request: OverviewRequest & { reference: OverviewSourceRef }, signal?: AbortSignal): Promise<OverviewSourceView> {
+    signal?.throwIfAborted()
+    return this.overview({ kind: 'user' }, signal).readSource(request, signal)
   }
-  private overviewPort(actor: OverviewAccess['actor']): OverviewCorePort {
+  private overviewPort(actor: OverviewAccess['actor'], signal?: AbortSignal): OverviewCorePort {
     return {
       withMetadataWrite: (request, prepared, action) => this.core.withMetadataWrite(request.projectId, fresh => {
         if (prepared.actor.kind !== 'session' || prepared.actor.role !== 'main' || actor.kind !== 'session'
           || actor.sessionId !== prepared.actor.sessionId || actor.hostSessionId === undefined) throw new Error('看板保存缺少实际主会话承载。')
         this.core.assertMetadataSession(fresh, { sessionId: actor.sessionId, hostSessionId: actor.hostSessionId,
           roles: ['main'], activity: 'active' })
-      }, scope => action(scope)),
+      }, scope => action(scope), signal),
       resolveAccess: async request => {
+        signal?.throwIfAborted()
         const view = await this.core.forProject(request.projectId)
+        signal?.throwIfAborted()
         if (actor.kind === 'user') return { projectId: view.project.id, actor: { kind: 'user' } }
         const session = view.snapshot.sessions.find(item => item.id === actor.sessionId)
         if (session === undefined || (session.role !== 'main' && session.role !== 'execution')) throw new Error('看板调用方不属于当前项目工作会话。')
@@ -200,7 +204,9 @@ export class ProjectFeatureModules {
           ...(actor.hostSessionId === undefined ? {} : { hostSessionId: actor.hostSessionId }) } }
       },
       readProjectFacts: async access => {
+        signal?.throwIfAborted()
         const view = await this.core.forProject(access.projectId)
+        signal?.throwIfAborted()
         return { status: 'available', readAt: new Date().toISOString(), value: {
           projectId: view.project.id, name: view.project.name, projectRoot: view.projectRoot,
           archived: view.project.archived,
@@ -210,7 +216,9 @@ export class ProjectFeatureModules {
         } }
       },
       readRuntime: async access => {
+        signal?.throwIfAborted()
         const { snapshot } = await this.core.forProject(access.projectId)
+        signal?.throwIfAborted()
         // The registry contains only this process's loaded instances. Retained
         // sessions may stay cold until activation; absence is not a task result.
         const live = new Map(this.ctx.agents.list().map(agent => [String(agent.id), agent]))
@@ -221,9 +229,11 @@ export class ProjectFeatureModules {
             observedAt: new Date().toISOString(), ...(agent === undefined ? { reason: '当前进程没有加载此会话的活动实例；仅凭此信息无法判断任务结果。' } : {}) }
         }) }
       },
-      readSource: (access, reference) => this.readOverviewSource(access, reference),
+      readSource: (access, reference) => this.readOverviewSource(access, reference, signal),
       finalizeSources: async (access, sources) => {
+        signal?.throwIfAborted()
         const {snapshot} = await this.core.forProject(access.projectId)
+        signal?.throwIfAborted()
         return sources.map(source => {
           const reference = source.reference
           const session = reference.kind === 'native'
@@ -238,13 +248,15 @@ export class ProjectFeatureModules {
     }
   }
 
-  private async readOverviewSource(access: OverviewAccess, reference: OverviewSourceRef): Promise<OverviewSourceView> {
+  private async readOverviewSource(access: OverviewAccess, reference: OverviewSourceRef, signal?: AbortSignal): Promise<OverviewSourceView> {
+    signal?.throwIfAborted()
     const readAt = new Date().toISOString()
     const unavailable = (message: string, status: 'missing' | 'unreadable' | 'unavailable' = 'unavailable'): OverviewSourceView =>
       ({ projectId: access.projectId, reference, label: '原始来源', status, readAt, rows: [], message })
     const base = { projectId: access.projectId, reference, readAt, status: 'available' as const }
     if (reference.kind === 'native') {
-      const read = await this.core.readSource(access.projectId, reference.source)
+      const read = await this.core.readSource(access.projectId, reference.source, signal)
+      signal?.throwIfAborted()
       if (!read.readable) {
         const explanation = read.code === 'deleted' ? '来源会话已删除。'
           : read.code === 'not-found' ? '原始记录不存在或不在可读取范围。'
@@ -261,12 +273,14 @@ export class ProjectFeatureModules {
       })) }
     }
     if (reference.kind === 'memory') {
-      const memory = await this.memory.read({ projectId: access.projectId, actor: { kind: 'settings' } }, reference.topicId)
+      const memory = await this.memory.read({ projectId: access.projectId, actor: { kind: 'settings' }, signal }, reference.topicId)
+      signal?.throwIfAborted()
       if (memory === undefined) return unavailable('该共享记忆已撤回或不存在。', 'missing')
       return { ...base, label: '共享记忆', rows: [{ id: memory.id, title: memory.title,
         fields: [{ label: '当前正文', value: memory.body }], ownerUpdatedAt: memory.updatedAt, links: [] }] }
     }
     const view = await this.core.forProject(access.projectId)
+    signal?.throwIfAborted()
     if (reference.kind === 'session') {
       const session = view.snapshot.sessions.find(item => item.id === reference.id)
       if (session === undefined) return unavailable('来源会话当前不可读；没有已删除的确证。', 'unreadable')
@@ -279,7 +293,8 @@ export class ProjectFeatureModules {
     // UI 使用项目真实会话的文件 scope，不伪造一个 main 工具调用。
     const sessionId = access.actor.kind === 'session' ? access.actor.sessionId : view.project.mainSessionId
     if (sessionId === undefined) return unavailable('项目没有可读取文件的会话。')
-    const opened = await this.library.open({ projectId: access.projectId, sessionId, location: reference.location })
+    const opened = await this.library.open({ projectId: access.projectId, sessionId, location: reference.location }, signal)
+    signal?.throwIfAborted()
     if (opened.status === 'unavailable') {
       const explanation = { missing: '原文件缺失。', permissionDenied: '没有读取原文件的权限。', tooLarge: '原文件超过读取大小限制。', unsupported: '当前不支持读取该文件类型。', readFailed: '原文件当前位置读取失败，可刷新看板后重试。' }[opened.reason]
       return { ...unavailable(explanation, 'unreadable'), diagnostic: opened.message }

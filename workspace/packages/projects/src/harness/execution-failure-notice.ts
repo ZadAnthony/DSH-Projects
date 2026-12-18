@@ -1,4 +1,4 @@
-/** 将真实工作轮 error 终态一次性投递为系统输入；不调失败模型、不自动补救。 */
+/** 将真实工作轮 error 或 max-tokens 终态一次性投递为系统输入；不调失败模型、不自动补救。 */
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
@@ -24,6 +24,7 @@ export interface ProjectExecutionFailureMessageSource {
   readonly inputs: readonly ProjectExecutionFailureInput[]
   readonly failedAt: number
   readonly reason: { readonly code: string; readonly message: string }
+  readonly terminationKind?: 'error' | 'max-tokens'
   readonly sessionEntry: { readonly kind: 'execution'; readonly sessionId: string; readonly hostSessionId: string }
   readonly sideEffects: 'unknown'
 }
@@ -89,12 +90,17 @@ export function installExecutionFailureNotices(agent: Agent, identity: Execution
     const ended = current
     // 消费后即释放此轮身份；重复事件、投递失败或后来 idle 不会再发同轮通知。
     current = undefined
-    if (identity.role !== 'execution' || event.data.reason.kind !== 'error' || !ports.canNotify()
+    const reasonKind = event.data.reason.kind
+    if (identity.role !== 'execution' || (reasonKind !== 'error' && reasonKind !== 'max-tokens') || !ports.canNotify()
       || !['user', 'project-delivery', 'project-schedule', 'goal'].includes(ended.trigger ?? '') || ended.inputs.size === 0) return
+    const reason = reasonKind === 'error'
+      ? { code: event.data.reason.error.code, message: event.data.reason.error.message }
+      : { code: 'MAX_TOKENS', message: '该轮生成触发单次输出上限（max-tokens），最终回复或汇报可能已截断，未完成正常收尾。' }
     const source: ProjectExecutionFailureMessageSource = {
       kind: 'project-execution-failure', projectId: identity.projectId, sessionId: identity.sessionId, hostSessionId: identity.hostSessionId,
       run: { ...ended.run, endSeq: event.seq }, inputs: [...ended.inputs.values()], failedAt: event.time,
-      reason: { code: event.data.reason.error.code, message: event.data.reason.error.message },
+      reason,
+      ...(reasonKind === 'max-tokens' ? { terminationKind: 'max-tokens' as const } : {}),
       sessionEntry: { kind: 'execution', sessionId: identity.sessionId, hostSessionId: identity.hostSessionId }, sideEffects: 'unknown',
     }
     const message = executionFailureMessage(source)
@@ -116,6 +122,19 @@ export function installExecutionFailureNotices(agent: Agent, identity: Execution
 
 /** 原生消息带系统 producer，正文只声明已知终止事实与未确认副作用。 */
 export function executionFailureMessage(source: ProjectExecutionFailureMessageSource): UserMessage {
+  const isMaxTokens = source.terminationKind === 'max-tokens' || source.reason.code === 'MAX_TOKENS'
+  if (isMaxTokens) {
+    return createUserMessage({ source, content: [{ type: 'text', text: [
+      '系统运行输出截断通知（max-tokens，不是用户指令，也不是执行 Agent 完整汇报）',
+      `项目：${source.projectId}；执行会话：${source.sessionId}；原生会话：${source.hostSessionId}`,
+      `截断运行：turn ${source.run.turn}，原生日志 ${source.run.startSeq}–${source.run.endSeq}；时间：${new Date(source.failedAt).toISOString()}`,
+      `原输入来源：${JSON.stringify(source.inputs)}`,
+      `终止原因：${source.reason.code}：${source.reason.message}`,
+      `原会话入口：${JSON.stringify(source.sessionEntry)}`,
+      '已确认该轮因达到输出长度上限（max-tokens）终止（并非一般技术错误）；输出正文或向主会话的汇报可能已被截断，已发生的文件、工具或外部操作范围未知，不能假定未发生或已完整交付。',
+      '通知不授予自动重试、重派或恢复工作的权限。请核对已有产出、聊天记录与原授权后决定是否续跑；收到或回应不等于任务已完成。',
+    ].join('\n') }] })
+  }
   return createUserMessage({ source, content: [{ type: 'text', text: [
     '系统运行失败通知（不是用户指令，也不是执行 Agent 汇报）',
     `项目：${source.projectId}；执行会话：${source.sessionId}；原生会话：${source.hostSessionId}`,

@@ -31,7 +31,9 @@ const FOUNDATION_MODULES = new Set([
   '@deepseek-ai/dsh-workspace-changes',
   '@deepseek-ai/dsh-session-reference', '@deepseek-ai/dsh-file-reference-local',
   '@deepseek-ai/dsh-working-directory',
+  '@deepseek-ai/dsh-deepseek-auth',
   '@deepseek-ai/dsh-web-search-deepseek', '@deepseek-ai/dsh-web-fetch-http', '@deepseek-ai/dsh-mcp-resources',
+  '@deepseek-ai/dsh-cordis-host-runner',
 ])
 
 export function isProjectsNativeFoundationModule(name: string): boolean { return FOUNDATION_MODULES.has(name) }

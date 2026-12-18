@@ -1,7 +1,7 @@
 /** Stock delivery-file cards over one exact private FileReader callback. */
 import { useEffect, useRef, useState } from 'react'
-import { Button, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import { Button, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ProjectPresentedFilesPorts } from './index.ts'
 import { PresentedFileCard } from './PresentedFileCard.tsx'

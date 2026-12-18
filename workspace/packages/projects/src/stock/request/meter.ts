@@ -26,7 +26,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { projectToolUpdates } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, ImageBlock, RequestMessage, LlmImageRequestPricing, ToolSchema, ToolHistory, ToolUpdate } from '@deepseek-ai/dsh-llm'
 import type { EpochHeader, Session } from '@deepseek-ai/dsh-session'
-import { headerEquals } from '@deepseek-ai/dsh-session'
+import { headerEquals } from '@deepseek-ai/dsh-session-store'
 import { estimateContent, estimateMessage, estimateStructuralBlock, estimateToolsTokens, ROLE_OVERHEAD } from './meter-estimate.ts'
 import type { RequestDispatchCandidate } from './types.ts'
 type FileAttachmentRef = Extract<ContentBlock, { type: 'file' }>['attachment']

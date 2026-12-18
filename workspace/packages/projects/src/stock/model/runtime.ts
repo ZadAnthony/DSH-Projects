@@ -6,7 +6,7 @@ import LlmRuntime, { LlmAdapter, type AdapterRegistrationHandle, type ConfigureC
 import type { ImageAttachmentRef, ImageRequestTarget } from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-compaction/types'
 import type {} from '@deepseek-ai/dsh-session-title-llm'
-import type { Session, SessionId } from '@deepseek-ai/dsh-session'
+import { SessionSeq, type Session, type SessionEvent, type SessionId } from '@deepseek-ai/dsh-session'
 import type { ProjectsModelHostPort, ProjectsProviderSnapshot } from '../host-ports.ts'
 import type { ProjectSessionPersistence } from '../persistence/index.ts'
 import type { StockCapabilityOwnership } from '../control/capabilities.ts'
@@ -17,6 +17,17 @@ import { usageMetrics } from './schema.ts'
 import { computeCacheHitRate, emitProjectObservability, hasProjectObservabilitySink } from '../observability.ts'
 
 export { preparedProjectImagePricing, preparedProjectConfigurationGeneration } from './capture.ts'
+
+function findLastSessionEvent<K extends SessionEvent['type']>(
+  session: Session,
+  type: K,
+): SessionEvent<K> | undefined {
+  for (let index = Number(session.seq) - 1; index >= 0; index--) {
+    const event = session.eventAt(SessionSeq(index))
+    if (event?.type === type) return event as SessionEvent<K>
+  }
+  return undefined
+}
 
 /** The public registry keeps one family owner while each prepare captures its immutable adapter. */
 class GenerationAdapter extends LlmAdapter {
@@ -34,6 +45,8 @@ class GenerationAdapter extends LlmAdapter {
   stream(options: GenerateOptions) { return this.bound.adapter.stream(options) }
 }
 interface ManagedGeneration { generation: string; wrapper: GenerationAdapter; registration: AdapterRegistrationHandle }
+
+const MAX_SETTLEMENT_FAILURES = 50
 
 export class ProjectsLlmRuntime extends LlmRuntime {
   static inject = ['sessions', 'sessionPersistence']
@@ -79,6 +92,12 @@ export class ProjectsLlmRuntime extends LlmRuntime {
     return [...local, ...this.host.listProviders().filter(route => !local.some(own => own.id === route.id))]
   }
   override listModels(provider: string): Promise<LlmModelInfo[]> { return this.host.listProviders().some(route => route.id === provider) ? this.host.listModels(provider) : super.listModels(provider) }
+  override async isModelInCatalog(provider: string, model: string): Promise<boolean> {
+    if (this.host.listProviders().some(route => route.id === provider)) {
+      return (await this.host.listModels(provider)).some(entry => entry.id === model)
+    }
+    return super.isModelInCatalog(provider, model)
+  }
   override resolveModelInfo(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
     this.native(provider)
     return this.local(provider) ? super.resolveModelInfo(provider, model, signal) : this.host.resolveModelInfo(provider, model, signal)
@@ -162,8 +181,7 @@ export class ProjectsLlmRuntime extends LlmRuntime {
       this.active.delete(controller); done.resolve()
       throw new Error('PROJECT_MODEL_AGENT_OWNER_UNAVAILABLE')
     }
-    let untrack: void | (() => void) = undefined
-    let tail: Promise<void> = Promise.resolve(), failure: unknown, ordinal = 0, previous: string | undefined, previousCounters: string | undefined
+    let ordinal = 0, previous: string | undefined, previousCounters: string | undefined, pendingUsage = false
     let iterator: AsyncIterator<StreamChunk> | undefined, begun = false
     let outcome: 'completed' | 'failed' | 'cancelled' | 'consumer-closed' = 'consumer-closed'
     const startedAtMs = Date.now()
@@ -185,16 +203,15 @@ export class ProjectsLlmRuntime extends LlmRuntime {
       previous = fingerprint; previousCounters = counters
       Object.assign(latestCounters, sample.counters)
       session.append('projects/model-request-usage', { requestId, attemptId, ordinal: ordinal++, sample })
-      tail = tail.then(flush).catch(error => { failure ??= error; controller.abort(error); throw error })
-      void tail.catch(() => {})
+      pendingUsage = true
     }
     try {
-      if (this.ownership !== undefined) untrack = this.ownership.track({ owner: realOwner!, kind: 'model', cancel: () => controller.abort(new Error('Projects model owner is retiring')), done: done.promise })
+      if (this.ownership !== undefined) this.ownership.track({ owner: realOwner!, kind: 'model', cancel: () => controller.abort(new Error('Projects model owner is retiring')), done: done.promise })
       const owner = await persistence.resolveOwner(session.id)
       if (owner === undefined) throw new Error('PROJECT_MODEL_MEMBERSHIP_UNAVAILABLE')
       const lastDispatch = latestProjectDispatch(session)
-      const auxiliary = options.purpose === 'compaction' ? session.snapshotEvents().findLast(event => event.type === 'compaction/start')
-        : options.purpose === 'session-title' ? session.snapshotEvents().findLast(event => event.type === 'session/title-llm-request') : undefined
+      const auxiliary = options.purpose === 'compaction' ? findLastSessionEvent(session, 'compaction/start')
+        : options.purpose === 'session-title' ? findLastSessionEvent(session, 'session/title-llm-request') : undefined
       const identity: ProjectModelIdentity = {
         requestId, attemptId, ...owner, carrierId: session.id, carrierCreatedAt: session.header.createdAt,
         role: binding?.identity.role ?? 'work', purpose: options.purpose ?? 'conversation', provider: options.provider, model: options.model,
@@ -212,15 +229,13 @@ export class ProjectsLlmRuntime extends LlmRuntime {
       iterator = withProjectUsageReceiver(receiver, () => open(actual)[Symbol.asyncIterator]())
       while (true) {
         const next = await withProjectUsageReceiver(receiver, () => iterator!.next())
-        await tail
-        if (failure !== undefined) throw failure
         if (next.done) break
         const chunk = next.value
         if (firstChunkAtMs === undefined) firstChunkAtMs = Date.now()
         if (chunk.type === 'usage' && chunk.usage !== undefined && !raw) {
           const counters: ProjectUsageSample['counters'] = {}
           for (const metric of usageMetrics) if (chunk.usage[metric] !== undefined) counters[metric] = chunk.usage[metric]
-          receiver({ counters, incomplete: [], reporter: 'host-normalized' }); await tail
+          receiver({ counters, incomplete: [], reporter: 'host-normalized' })
         }
         if (chunk.type === 'finish') {
           finishReason = chunk.reason.kind
@@ -233,17 +248,16 @@ export class ProjectsLlmRuntime extends LlmRuntime {
       if (errorCode === undefined && error !== null && typeof error === 'object' && 'code' in error && typeof (error as { code?: unknown }).code === 'string') {
         errorCode = (error as { code: string }).code
       }
-      outcome = failure !== undefined ? 'failed' : options.signal?.aborted || controller.signal.aborted ? 'cancelled' : 'failed'
+      outcome = options.signal?.aborted || controller.signal.aborted ? 'cancelled' : 'failed'
       throw error
     }
     finally {
       let settlementFailure: unknown
       try {
         if (iterator?.return !== undefined) await withProjectUsageReceiver(receiver, () => iterator!.return!())
-        await tail
-        if (failure !== undefined) throw failure
+        if (pendingUsage) await flush()
         if (begun) { session.append('projects/model-request-end', { requestId, attemptId, outcome }); await flush() }
-      } catch (error) { settlementFailure = error; this.settlementFailures.push(error); throw error }
+      } catch (error) { settlementFailure = error; this.recordSettlementFailure(error); throw error }
       finally {
         if (begun && recordedIdentity !== undefined && hasProjectObservabilitySink(this.ctx)) {
           const endedAtMs = Date.now()
@@ -277,8 +291,13 @@ export class ProjectsLlmRuntime extends LlmRuntime {
         }
         this.active.delete(controller)
         if (settlementFailure === undefined) done.resolve(); else done.reject(settlementFailure)
-        if (typeof untrack === 'function') untrack()
       }
+    }
+  }
+  private recordSettlementFailure(error: unknown): void {
+    this.settlementFailures.push(error)
+    if (this.settlementFailures.length > MAX_SETTLEMENT_FAILURES) {
+      this.settlementFailures.splice(0, this.settlementFailures.length - MAX_SETTLEMENT_FAILURES)
     }
   }
   /** Graph owner calls this before its Session writers/providers are released. */

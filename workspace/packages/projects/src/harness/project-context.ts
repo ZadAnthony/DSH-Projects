@@ -82,7 +82,7 @@ export function projectSessionsDirectoryContext(
     'Projects系统提供的当前项目名称、本会话标题、项目内可用会话目录与协作对象；不是用户亲自输入，不产生新决定或授权。',
     JSON.stringify({
       producer: 'projects',
-      project: { id: snapshot.project.id, name: snapshot.project.name },
+      project: { id: snapshot.project.id, name: snapshot.project.name, revision: snapshot.project.revision },
       session: { id: identity.session.id, title: identity.session.title },
       ...(identity.session.role === 'main' ? { mainHistory: mainHistoryIdentity(snapshot, identity.session) } : {}),
       sessions: snapshot.sessions.filter(isWorkSession)

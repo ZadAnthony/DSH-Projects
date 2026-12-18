@@ -3,7 +3,7 @@ import { Fragment, memo, useCallback, useEffect, useMemo, useState } from 'react
 import type { ReactNode } from 'react'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { MessageImageSource } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import { fileExtension, FileTypeIcon, fileSizeText, JsonBlock, StateDot, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives'
+import { fileExtension, FileTypeIcon, fileSizeText, JsonBlock, StateDot, TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ChatNodeOwnerProps, ChatNodeViewProps, ChatViewSlotProps } from '../contract/slots.ts'
 import type { ModelRetryNode, TurnErrorNode, UserMessageNode } from '../contract/snapshot.ts'
 import { CompactionItem } from './CompactionItem.tsx'
@@ -48,6 +48,16 @@ interface RetryCountdown {
   seconds: number
 }
 
+const QUOTA_OR_CREDIT_CODE_PATTERN = /^(?:402|INSUFFICIENT_QUOTA|PAYMENT_REQUIRED|INSUFFICIENT_CREDITS?)$/i
+const QUOTA_OR_CREDIT_MESSAGE_PATTERN =
+  /\bno\s+credits?\s+remaining\b|\binsufficient[_\s-]*(?:quota|credits?|balance|funds)\b|\b(?:quota\s+exceeded|exceeded\s+(?:your\s+)?(?:current\s+)?quota)\b|\b(?:credit\s+balance\s+(?:is\s+)?too\s+low|out\s+of\s+credits?)\b|\bpayment\s+required\b|\bbilling\b|(?:\b(?:http(?:\/[\d.]+)?|status(?:\s+code)?|error|code|api)\s*[:=(-]?\s*402\b|\b402\s+payment\s+required\b|^402(?:\b|:))/i
+
+export function isQuotaOrCreditFailure(message: string, code: unknown): boolean {
+  if (code === 402) return true
+  if (typeof code === 'string' && QUOTA_OR_CREDIT_CODE_PATTERN.test(code.trim())) return true
+  return QUOTA_OR_CREDIT_MESSAGE_PATTERN.test(message)
+}
+
 function failureMessage(
   message: string,
   code: unknown,
@@ -59,6 +69,23 @@ function failureMessage(
   if (code === 'QUOTA' || code === 'ACCOUNT_QUOTA') return t('message.failure.quota')
   if (code === 'INTERRUPTED') return t('message.failure.interrupted')
   return code === 'AUTH' ? t('message.failure.auth') : fallback
+}
+
+export function classifyTurnFailure(
+  message: string,
+  code: unknown,
+  t: ChatViewSlotProps['t'],
+  projectStatusText: ChatViewSlotProps['projectStatusText'],
+): string {
+  if (message.trim() === 'Attachment object is missing.') {
+    return projectStatusText('failure.attachmentMissing')
+  }
+  const known = failureMessage(message, code, t, '')
+  if (known !== '') return known
+  if (isQuotaOrCreditFailure(message, code)) {
+    return projectStatusText('failure.quotaExhausted')
+  }
+  return projectStatusText('failure.unrecognized')
 }
 
 function ModelRetryItem({ node, active, t }: {
@@ -149,9 +176,7 @@ function TurnErrorItem({ node, t, projectStatusText }: {
           <span className={css.turnErrorTitle}>{projectStatusText(node.code === 'ACCOUNT_SIGNED_OUT' ? 'failure.stoppedTurn' : 'failure.failedTurn', { turn: node.turn })}</span>
           <time className={css.turnErrorTime} dateTime={validTime ? date.toISOString() : undefined}>{projectStatusText('failure.occurredAt', { time: timestamp })}</time>
         </div>
-        <div className={css.turnErrorMessage}>{node.message.trim() === 'Attachment object is missing.'
-          ? projectStatusText('failure.attachmentMissing')
-          : failureMessage(node.message, node.code, t, projectStatusText('failure.unrecognized'))}</div>
+        <div className={css.turnErrorMessage}>{classifyTurnFailure(node.message, node.code, t, projectStatusText)}</div>
         {(node.message !== '' || node.code !== undefined) && (
           <details className={css.turnErrorDetails}>
             <summary>{projectStatusText('failure.details')}</summary>
@@ -381,7 +406,24 @@ export const ContextMessageNodeView = memo(function ContextMessageNodeView({ nod
 
 /** Automatic compaction keyed Chat renderer. */
 export const CompactionNodeView = memo(function CompactionNodeView({ node, t }: ChatNodeViewProps<'compaction'>) {
-  return <CompactionItem node={node.data} t={t} />
+  const data = node.data
+  if (data.kind === 'compaction-progress') {
+    const title = t('message.compaction.commandTitle')
+    const running = data.status === 'running'
+    const error = data.status === 'interrupted' ? t('message.taskStopped') : data.status === 'ended' ? data.error : undefined
+    const summary = running ? t('message.compaction.running') : error ?? t('command.done')
+    return (
+      <div className={css.compactionRow}>
+        <div className={css.compactionButton}>
+          <StateDot state={running ? 'ongoing' : error === undefined ? 'done' : 'error'} />
+          <span className={css.compactionTitle}>{title}</span>
+          <span className={css.compactionSep} aria-hidden />
+          <span className={css.compactionSummary}>{summary}</span>
+        </div>
+      </div>
+    )
+  }
+  return <CompactionItem node={data} t={t} />
 })
 
 /** Correlated retry-chain keyed Chat renderer. */

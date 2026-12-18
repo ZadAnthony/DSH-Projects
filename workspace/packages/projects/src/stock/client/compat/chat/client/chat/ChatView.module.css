@@ -62,10 +62,37 @@
   flex-direction: column;
 }
 
+/* Seamless prior-carrier continuity prefix embedded directly in the active chat flow. */
+.continuityPrefix {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+.continuityPrefix > :not([hidden]) ~ :not([hidden]) {
+  margin-top: 12px;
+}
+
+.continuityCarrier,
+.continuityMount {
+  width: 100%;
+  min-width: 0;
+}
+
+.flowColumn {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 /* `hidden="until-found"` retains a zero-height box so browser find can reveal
    its subtree. Direct Chat Node Seats and auxiliary rows share one flow;
    hidden and empty Seats do not contribute spacing. */
 .column > :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty)))
+  ~ :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))),
+.flowColumn > :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty)))
   ~ :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))) {
   margin-top: var(--dsh-chat-flow-gap, 6px);
 }
@@ -77,6 +104,10 @@
 }
 
 .column > [data-chat-group-part="response"]:not([hidden]):not(:empty)
+  + :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))):not(.running),
+.flowColumn > [data-chat-group-part="response"]:not([hidden]):not(:empty)
+  + :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))):not(.running),
+.column > .continuityPrefix:not([hidden])
   + :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))):not(.running) {
   --dsh-chat-flow-gap: 12px;
 }
@@ -90,7 +121,8 @@
 /* The Turn header has 16px clearance from its input and following content. */
 .flowItem[data-chat-flow-kind="turn-process"],
 .flowItem[data-turn-process-answer],
-.column > [data-chat-flow-kind="turn-process"] + :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))):not(.running) {
+.column > [data-chat-flow-kind="turn-process"] + :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))):not(.running),
+.flowColumn > [data-chat-flow-kind="turn-process"] + :not([hidden]):not(.flowItem:is(:empty, :has(> [data-slot="conversation.chat.node"]:empty))):not(.running) {
   --dsh-chat-flow-gap: 16px;
 }
 
@@ -220,6 +252,37 @@
 
 /* Floating controls sit outside the clipped transcript. A standalone Chat
    anchors them to its frame; the shared host supplies the sticky scrollport. */
+/* The aside layer: zero height at the frame's top, sticky in a shared
+   scrollport so its occupant stays put while the transcript scrolls and
+   inherits the scrollport's --dsh-composer-height and
+   --dsh-conversation-viewport-height. Above the turn rail (7) and the
+   back-to-bottom control (8). It publishes the end gutter, the inline space
+   between the transcript column and the frame's end edge, for the
+   occupant's inline sizes. */
+.asideSlot {
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  z-index: 9;
+  height: 0;
+  margin-inline-end: calc(-1 * var(--dsh-chat-end-inset, 0px));
+  pointer-events: none;
+  container-type: inline-size;
+  --dsh-chat-aside-gutter: calc(
+    var(--dsh-chat-end-inset, 0px)
+    + max(0px, (100% - var(--dsh-chat-end-inset, 0px) - var(--dsh-chat-content-width, 100%)) / 2)
+  );
+}
+
+.asideSlot:has([data-session-panel-moving]) {
+  transition: margin-inline-end 160ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.asideSlot:is(:global([data-conversation-scroll]) *) {
+  position: sticky;
+}
+
 .toBottomSlot {
   position: absolute;
   right: 0;

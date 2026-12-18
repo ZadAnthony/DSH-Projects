@@ -5,6 +5,7 @@ import type { OverviewBlockInput, OverviewRequest } from './contract.ts'
 import type { OverviewService } from './service.ts'
 import { durableMutationDetails } from '../../shared/metadata-files.ts'
 import { jsonOutputSpec } from '../../sources/tool-result-retention.ts'
+import { resolveOverviewSourceInput, sessionSourceHandles, type SessionSourceHandleRegistry } from '../../sources/source-handles.ts'
 import { projectOverviewModelResult } from './model-result.ts'
 
 const OVERVIEW_CONTENT = {
@@ -26,12 +27,18 @@ const OVERVIEW_CONTENT = {
 } as const
 
 const OVERVIEW_SOURCE = {
-  type: 'object',
-  additionalProperties: true,
-  description: '{kind:"native",source} | {kind:"library",location:{kind:"project-file",relativePath}|{kind:"reference",entryId}} | {kind:"session",id} | {kind:"memory",topicId}.',
-  properties: {
-    kind: { type: 'string', required: true, enum: ['native', 'library', 'session', 'memory'] },
-  },
+  description: 'Handle ("H1"/{source_handle}) or {kind:"native",source}|{kind:"library",location}|{kind:"session",id}|{kind:"memory",topicId}.',
+  oneOf: [
+    { type: 'string' },
+    {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        kind: { type: 'string', enum: ['native', 'library', 'session', 'memory'] },
+        source_handle: { type: 'string' },
+      },
+    },
+  ],
 } as const
 
 const OVERVIEW_BLOCK_OBJECT = {
@@ -39,14 +46,14 @@ const OVERVIEW_BLOCK_OBJECT = {
   additionalProperties: false,
   properties: {
     id: { type: 'string', required: true, description: 'ASCII `[A-Za-z0-9][A-Za-z0-9_-]*`.' },
-    title: { type: 'string', required: true, description: 'Non-blank block title.' },
-    summary: { type: 'string', description: 'Optional literal scan summary; omit only to clear.' },
+    title: { type: 'string', required: true },
+    summary: { type: 'string', description: 'Optional scan summary; omit only to clear.' },
     content: { ...OVERVIEW_CONTENT, required: true },
     sources: { type: 'array', required: true, items: OVERVIEW_SOURCE },
   },
 } as const
 
-function decodeOverviewBlockArg(raw: unknown): OverviewBlockInput {
+function decodeOverviewBlockArg(raw: unknown, sourceHandles?: SessionSourceHandleRegistry): OverviewBlockInput {
   let value: unknown = raw
   if (typeof raw === 'string') {
     try { value = JSON.parse(raw) }
@@ -56,6 +63,16 @@ function decodeOverviewBlockArg(raw: unknown): OverviewBlockInput {
   }
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     throw new ToolArgsError(['block_json: must be a structured OverviewBlockInput object (or JSON string encoding one) with id, title, content, and sources.'])
+  }
+  const block = value as Record<string, unknown>
+  if (Array.isArray(block.sources)) {
+    let changed = false
+    const sources = block.sources.map((entry, index) => {
+      const resolved = resolveOverviewSourceInput(entry, sourceHandles, `block_json.sources[${index}]`)
+      if (resolved !== entry) changed = true
+      return resolved
+    })
+    if (changed) return { ...block, sources } as unknown as OverviewBlockInput
   }
   return value as OverviewBlockInput
 }
@@ -68,6 +85,7 @@ export interface OverviewToolBindings {
 /** 维护权限只在 service 看板写入处检查，不成为其它会话工具的门槛。 */
 export function installOverviewTools(agent: Agent, bindings: OverviewToolBindings, installationRole: 'main' | 'execution' = 'main'): () => void {
   const disposers: Array<() => unknown> = []
+  const sourceHandles = sessionSourceHandles(agent)
   const run = async (exec: ToolRunContext, operation: (call: Awaited<ReturnType<OverviewToolBindings['resolveCall']>>) => Promise<unknown>): Promise<JsonValue> => {
     exec.signal.throwIfAborted()
     try { return await operation(await bindings.resolveCall(exec)) as JsonValue }
@@ -80,38 +98,37 @@ export function installOverviewTools(agent: Agent, bindings: OverviewToolBinding
   try {
     disposers.push(agent.ctx.tools.register(defineTool({
       name: 'project_overview_read',
-      description: 'Read current Project goals, plans, progress, issues, and source links with saved summaries and full content (does not wake Agents). Missing sources report honestly; newer user chat overrides board content.',
-      parameters: {}, output: jsonOutputSpec(), execute: (_args, exec) => run(exec, async call => projectOverviewModelResult(await call.service.read(call.request))),
+      description: 'Read Project board blocks, summaries, and source links without waking Agents. Newer user chat overrides board.',
+      parameters: {}, output: jsonOutputSpec(), isConcurrencySafe: () => true, execute: (_args, exec) => run(exec, async call => projectOverviewModelResult(await call.service.read(call.request, exec.signal))),
     })))
     if (installationRole === 'main') {
       disposers.push(agent.ctx.tools.register(defineTool({
         name: 'project_overview_put_block',
-        description: 'Main session only: add or replace one project board block (pass `block_json` as a structured object with `id`, `title`, optional `summary`, `content`, `sources`; legacy JSON string also accepted). Write `summary` to scan alongside complete `content` (note important pending decisions, constraints, unknowns; omit only to clear summary). `content` is `{type:"text",text}` | `{type:"list",items}` | `{type:"table",columns,rows}`; `sources` accept full native/library/session/memory locators. On `unknown`, reread before retrying.',
+        description: 'Main only: add/replace one board block (`block_json` object or legacy JSON string). Include scan `summary` alongside `content`; omit `summary` only to clear. Reread on `unknown`.',
         parameters: {
           block_json: {
             required: true,
-            description: 'Prefer passing a structured object (`id`, `title`, optional `summary`, `content`, `sources`); legacy JSON string encoding of the same object is also accepted.',
             oneOf: [
               OVERVIEW_BLOCK_OBJECT,
-              { type: 'string', description: 'Legacy JSON string of OverviewBlockInput.' },
+              { type: 'string' },
             ],
           },
         }, output: jsonOutputSpec(),
         execute: (args, exec) => {
           exec.signal.throwIfAborted()
-          const block = decodeOverviewBlockArg(args.block_json)
+          const block = decodeOverviewBlockArg(args.block_json, sourceHandles)
           return run(exec, call => call.service.putBlock({ ...call.request, block }))
         },
       })))
       disposers.push(agent.ctx.tools.register(defineTool({
         name: 'project_overview_remove_block',
-        description: 'Main session only: remove one block from the project board (preserves chat, files, Memory, and actual user decisions). Reread before retrying on `unknown`.',
+        description: 'Main only: remove one board block (preserves chat, files, Memory). Reread on `unknown`.',
         parameters: { block_id: { type: 'string', required: true } }, output: jsonOutputSpec(),
         execute: (args, exec) => run(exec, call => call.service.removeBlock({ ...call.request, blockId: args.block_id })),
       })))
       disposers.push(agent.ctx.tools.register(defineTool({
         name: 'project_overview_reorder',
-        description: 'Main session only: reorder all current project board blocks (include every current `block_id` once). Reread before retrying on `unknown`.',
+        description: 'Main only: reorder board blocks (list every current `block_id` once). Reread on `unknown`.',
         parameters: { block_ids: { type: 'array', required: true, items: { type: 'string' } } }, output: jsonOutputSpec(),
         execute: (args, exec) => run(exec, call => call.service.reorderBlocks({ ...call.request, blockIds: args.block_ids })),
       })))

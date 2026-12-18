@@ -90,7 +90,9 @@ class ProjectsReadService extends Service implements ProjectReadPort {
 
   constructor(ctx: Context, private readonly config: ProjectsReadConfig) {
     super(ctx, 'projectsRead')
-    this.attachments = new CarrierAttachmentOwner(config.persistence)
+    this.attachments = new CarrierAttachmentOwner(config.persistence, {
+      isPinned: id => this.ctx.get('agents')?.get(id) !== undefined,
+    })
     this.readSessionSource = config.readSessionSource === undefined
       ? config.store === undefined ? undefined : (id, owner) => config.store!.findSessionSourceByHostSessionId(id, owner)
       : (id, owner) => config.readSessionSource!(id, owner.projectId)
@@ -144,7 +146,7 @@ class ProjectsReadService extends Service implements ProjectReadPort {
         await validate()
         assertCurrent()
       }
-      await revalidate()
+      assertCurrent()
       // Capture the acknowledged boundary before waiting for its writer barrier.
       // Later appends do not silently enlarge this read's selected range.
       const sessions = this.ctx.get('sessions')
@@ -158,29 +160,33 @@ class ProjectsReadService extends Service implements ProjectReadPort {
         || cut.owner.projectId !== directory.owner.projectId || cut.owner.logicalSessionId !== directory.owner.logicalSessionId) throw new Error('PROJECT_SOURCE_CHANGED_DURING_CONFIRMATION')
       await revalidate()
       const rangeOptions = { through: cut, ...(options.signal === undefined ? {} : { signal: options.signal }) }
-      const withOperation = <U>(work: () => Promise<U>): Promise<U> => {
+      const runWithScope = async <U>(work: () => Promise<U>, prevalidated: boolean): Promise<U> => {
         assertCurrent()
         const inherited = operations.getStore()
-        const pending = (async () => {
-          if (inherited?.active) {
-            const result = await work()
-            assertCurrent()
-            // Unjoined work cannot publish under an operation which has ended.
-            if (!inherited.active) await validate()
-            assertCurrent()
-            return result
-          }
+        if (inherited?.active) {
+          const result = await work()
+          assertCurrent()
+          // Unjoined work cannot publish under an operation which has ended.
+          if (!inherited.active) await validate()
+          assertCurrent()
+          return result
+        }
+        if (!prevalidated) {
           await validate()
           assertCurrent()
-          const scope = { active: true }
-          try {
-            const result = await operations.run(scope, work)
-            assertCurrent()
-            await validate()
-            assertCurrent()
-            return result
-          } finally { scope.active = false }
-        })()
+        }
+        const scope = { active: true }
+        try {
+          const result = await operations.run(scope, work)
+          assertCurrent()
+          await validate()
+          assertCurrent()
+          return result
+        } finally { scope.active = false }
+      }
+      const withOperation = <U>(work: () => Promise<U>): Promise<U> => {
+        assertCurrent()
+        const pending = runWithScope(work, false)
         this.track(id, pending)
         return pending
       }
@@ -191,21 +197,22 @@ class ProjectsReadService extends Service implements ProjectReadPort {
         async *readRange(from, to) {
           service.assertNotUnavailable(id)
           options.signal?.throwIfAborted()
+          const inherited = operations.getStore()
           const drained = Promise.withResolvers<void>()
           service.track(id, drained.promise)
           try {
-            await revalidate()
+            if (!inherited?.active) await revalidate()
+            else assertCurrent()
             for await (const event of service.config.persistence.readCanonicalRange(id, from, to, rangeOptions)) {
               assertCurrent()
               yield event
             }
-            await revalidate()
+            if (!inherited?.active) await revalidate()
+            else assertCurrent()
           } finally { drained.resolve() }
         },
       }
-      const result = await withOperation(() => Promise.resolve(action(observation)))
-      options.signal?.throwIfAborted()
-      await revalidate()
+      const result = await runWithScope(() => Promise.resolve(action(observation)), true)
       options.signal?.throwIfAborted()
       return result
     })()
@@ -475,6 +482,7 @@ class ProjectsReadService extends Service implements ProjectReadPort {
     }
     const recorded = async (event: SessionEvent, remember = true): Promise<boolean> => {
       signal?.throwIfAborted()
+      if (event.type === 'projects/request-dispatch' || event.type === 'projects/request-dispatch-v2') return false
       if (contains(event.data, Number(event.seq), remember)) return true
       const payload = (event.data as unknown as { payload?: ProjectPayloadRef }).payload
       return payload?.kind === 'projects-payload' && await observation.withOperation(async () =>

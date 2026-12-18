@@ -1,4 +1,5 @@
 /** Permanent deletion retains ProjectStore progress and removes only this graph's owned namespaces. */
+import { createHash } from 'node:crypto'
 import { lstat, readdir, unlink, rmdir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
@@ -184,9 +185,9 @@ export class ProjectSourceDeletion {
         if (life().progress.nativeSchedules === undefined) { const report = await purgeSessionSchedules(this.ctx, this.port.nativeStorageDataRoot, [SessionId(group.root.hostSessionId), ...group.owned.members.map(member => member.header.id)]); if (!report.complete) throw new Error(`私图计划部分清理：${report.failure ?? '未知'}`); group.owned = { ...group.owned, members: group.owned.members.map(member => ({ ...member, progress: { ...member.progress, nativeSchedules: 'cleared' } })) }; await save(group, { ...life().progress, nativeSchedules: 'cleared' }) }
         stage = 'session-log'
         for (const member of [...group.owned.members].reverse()) {
-          if (member.progress.sessionLog === undefined) { await this.port.control.removeCarrier(member.header.id); group.owned = { ...group.owned, members: group.owned.members.map(row => row.header.id === member.header.id ? { ...row, progress: { ...row.progress, projectionCache: 'cleared', sessionLog: 'removed', queryIndex: 'not-present', sessionInstructions: 'not-applicable' } } : row) }; await save(group, life().progress) }
+          if (member.progress.sessionLog === undefined) { await this.port.control.removeCarrier(member.header.id); await removeCarrierSpillDirectory(this.port.nativeStorageDataRoot, String(member.header.id)); group.owned = { ...group.owned, members: group.owned.members.map(row => row.header.id === member.header.id ? { ...row, progress: { ...row.progress, projectionCache: 'cleared', sessionLog: 'removed', queryIndex: 'not-present', sessionInstructions: 'not-applicable' } } : row) }; await save(group, life().progress) }
         }
-        if (life().progress.sessionLog === undefined) { await this.port.control.removeCarrier(SessionId(group.root.hostSessionId)); await save(group, { ...life().progress, projectionCache: 'cleared', sessionLog: group.absent ? 'already-absent' : 'removed', queryIndex: 'not-present' }) }
+        if (life().progress.sessionLog === undefined) { await this.port.control.removeCarrier(SessionId(group.root.hostSessionId)); await removeCarrierSpillDirectory(this.port.nativeStorageDataRoot, group.root.hostSessionId); await save(group, { ...life().progress, projectionCache: 'cleared', sessionLog: group.absent ? 'already-absent' : 'removed', queryIndex: 'not-present' }) }
         stage = 'session-instructions'
         if (life().progress.sessionInstructions === undefined) { const owner = new ProjectSettingsStore(projectId, join(this.dataRoot, projectId)); const removed = group.root.preparation === undefined ? await metadataCleanup(group, scope => owner.removeInstructionsWithin(scope, group.root.id), () => owner.removeInstructions(group.root.id)) : 'already-absent' as const; await save(group, { ...life().progress, sessionInstructions: removed }) }
         stage = 'final-project-record'; await refresh(group)
@@ -222,6 +223,35 @@ export class ProjectSourceDeletion {
   }
 }
 function describe(error: unknown): string { return error instanceof AggregateError ? `${error.message} ${error.errors.map(describe).join('；')}` : error instanceof Error ? error.message : String(error) }
+/** Derive the exact `@deepseek-ai/dsh-spill-local` session directory under `<nativeStorageDataRoot>/native-spills`. */
+export function carrierSpillDirectory(nativeStorageDataRoot: string, hostSessionId: string): string {
+  const hash = createHash('sha256').update(hostSessionId).digest('hex').slice(0, 12)
+  return join(nativeStorageDataRoot, 'native-spills', `session-${hash}`)
+}
+async function removeCarrierSpillDirectory(nativeStorageDataRoot: string, hostSessionId: string): Promise<void> {
+  const spillsRoot = join(nativeStorageDataRoot, 'native-spills')
+  let rootStatus
+  try { rootStatus = await lstat(spillsRoot) }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }
+  if (!rootStatus.isDirectory() || rootStatus.isSymbolicLink()) return
+  const target = carrierSpillDirectory(nativeStorageDataRoot, hostSessionId)
+  let targetStatus
+  try { targetStatus = await lstat(target) }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }
+  if (!targetStatus.isDirectory() || targetStatus.isSymbolicLink()) return
+  const remove = async (path: string): Promise<void> => {
+    let item
+    try { item = await lstat(path) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }
+    if (item.isDirectory() && !item.isSymbolicLink()) {
+      for (const name of await readdir(path)) await remove(join(path, name))
+      await rmdir(path)
+    } else {
+      await unlink(path)
+    }
+  }
+  await remove(target)
+}
 async function removeProjectContents(directory: string): Promise<void> {
   const status = await lstat(directory); if (!status.isDirectory() || status.isSymbolicLink()) throw new Error('项目存储根不是本owner的本地目录。')
   const remove = async (path: string): Promise<void> => { let item; try { item = await lstat(path) } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error }; if (item.isDirectory() && !item.isSymbolicLink()) { for (const name of await readdir(path)) await remove(join(path, name)); await rmdir(path) } else await unlink(path) }

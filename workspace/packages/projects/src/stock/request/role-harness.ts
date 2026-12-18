@@ -1,5 +1,5 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { ToolExecutor, ToolGuard } from '@deepseek-ai/dsh-tools'
+import type { ToolGuard, ToolRegistry } from '@deepseek-ai/dsh-tools'
 import { installBotCompaction } from './bot-compaction.ts'
 import { onProjectRequestPrepare, type PreparedRequestContext, type ProjectPrepareInput } from './harness.ts'
 
@@ -13,7 +13,7 @@ export interface ProjectRolePromptSection {
 
 export interface ProjectRoleHarnessOptions {
   readonly guard?: ToolGuard
-  readonly executor?: ToolExecutor
+  readonly executor?: ToolRegistry
   readonly systemPromptSection?: ProjectRolePromptSection
   readonly suppressRuntimeContext?: boolean
   readonly prepareRequest?: (
@@ -38,7 +38,7 @@ export function installProjectRoleHarness(agent: Agent, options: ProjectRoleHarn
       disposers.push(agent.ctx.tools.guard(options.guard))
     }
     if (options.executor !== undefined) {
-      disposers.push(agent.ctx.tools.setExecutor(options.executor))
+      disposers.push(agent.ctx.tools.setRoot(options.executor))
     }
     if (options.systemPromptSection !== undefined) {
       disposers.push(agent.ctx.systemPrompt.section(options.systemPromptSection))
@@ -48,7 +48,7 @@ export function installProjectRoleHarness(agent: Agent, options: ProjectRoleHarn
       disposers.push(agent.ctx.on('system-prompt/assemble', async (_assembly, input, next) => {
         const assembly = await next()
         return input.agent !== agent ? assembly : { ...assembly, contexts: [] }
-      }))
+      }, { prepend: true }))
     }
     if (options.prepareRequest !== undefined) {
       disposers.push(onProjectRequestPrepare(agent, options.prepareRequest))

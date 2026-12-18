@@ -1,5 +1,5 @@
 import type { ISessions } from "@deepseek-ai/dsh-api-session-controller/client";
-import type { HostObservable } from "@deepseek-ai/dsh-client-ui-slots";
+import type { HostObservable } from "@deepseek-ai/dsh-client-ui-slots/client";
 import type { SessionId } from "@deepseek-ai/dsh-session/types";
 
 import type {
@@ -7,6 +7,7 @@ import type {
   ProjectNavigationTarget,
 } from "../public-types.ts";
 import { projectSourceNavigation } from "./workflow-navigation.ts";
+import { projectDocumentCopy } from "./ui/copy.ts";
 import { createFeatureActions } from "./controller/feature-actions.ts";
 import {
   ProjectReferenceManager,
@@ -15,6 +16,7 @@ import {
 import {
   valueOf,
   type NativeFileOpenPort,
+  type ProjectBackgroundBotStatus,
   type ProjectId,
   type ProjectLogicalBinding,
   type ProjectPanelBindingPort,
@@ -30,9 +32,14 @@ import {
 } from "./controller/types.ts";
 import { createObservableSlot, ProjectWatchManager } from "./controller/watch.ts";
 
+function controllerCopy() {
+  return projectDocumentCopy(typeof document === "undefined" ? undefined : document);
+}
+
 export {
   projectCarrierIdentity,
   type NativeFileOpenPort,
+  type ProjectBackgroundBotStatus,
   type ProjectLogicalBinding,
   type ProjectPanelBindingPort,
   type ProjectPanelNavigation,
@@ -90,12 +97,13 @@ export class ProjectsPanelController {
         projectNavigation: this.navigationSlot.observable,
       },
       ...features,
+      memoryWatchDisconnected: this.watcher.memoryWatchDisconnectedSource,
       locateProjectSource: async (projectId, source, read) => {
         const assertCurrent = this.beginNavigation();
         const detail = await this.readNavigationProject(projectId, assertCurrent);
         this.refs.applySourceInvalidations(detail);
         const target = projectSourceNavigation(detail, source, read);
-        if (target === undefined) throw new Error('这条来源没有可定位的原会话坐标；仍可读取原话。');
+        if (target === undefined) throw new Error(controllerCopy()('controller.sourceNoNavigationTarget'));
         const session = detail.sessions.find(row => row.id === target.sessionId);
         const carrier = session?.carriers?.find(row => row.isCurrent && row.hostSessionId === session.hostSessionId);
         assertCurrent();
@@ -158,7 +166,7 @@ export class ProjectsPanelController {
       const carrier = session?.carriers?.find(row => row.isCurrent && row.hostSessionId === session.hostSessionId);
       if (session?.hostSessionId !== expectedCarrier.hostSessionId
         || expectedCarrier.sessionCreatedAt !== undefined && carrier?.sessionCreatedAt !== expectedCarrier.sessionCreatedAt)
-        throw new Error('原聊天载体已变化；请重新读取来源后定位。');
+        throw new Error(controllerCopy()('controller.carrierChanged'));
     }
     const keepExecution =
       this.watcher.projectId === projectId
@@ -190,7 +198,7 @@ export class ProjectsPanelController {
     detail: ProjectDetail,
     target: ProjectNavigationTarget,
   ): void {
-    if (detail.project.sourceLifecycle !== undefined) throw new Error("项目正在删除或已删除，来源不可用。");
+    if (detail.project.sourceLifecycle !== undefined) throw new Error(controllerCopy()("controller.projectDeletingSourceUnavailable"));
     const session = detail.sessions.find(
       (candidate) => candidate.id === target.sessionId,
     );

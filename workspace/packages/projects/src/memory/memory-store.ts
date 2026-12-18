@@ -43,9 +43,10 @@ export interface MemorySettingsSourceRead {
 
 const INDEX = 'index.md'
 const WITHDRAWALS = '.withdrawn.json'
-const METADATA_ENTRIES_MAX = 128
-const METADATA_BYTES_MAX = 1024 * 1024
+const METADATA_ENTRIES_MAX = 2048
+const METADATA_BYTES_MAX = 16 * 1024 * 1024
 const METADATA_ENTRY_BYTES_MAX = 64 * 1024
+const LOAD_CONCURRENCY = 16
 
 /** 一个项目的正文/索引唯一写入口；不读写核心 record.json，不拥有来源授权。 */
 export class ProjectMemoryStore {
@@ -53,6 +54,7 @@ export class ProjectMemoryStore {
   readonly projectDirectory: string
   // Derived from complete successful parses, never a body or a reusable success snapshot.
   private readonly metadata = new Map<string, ValidatedMetadata>()
+  private readonly idToFile = new Map<string, string>()
   private metadataBytes = 0
   private metadataNamespace?: string
 
@@ -66,10 +68,50 @@ export class ProjectMemoryStore {
   }
 
   async read(id: string, signal?: AbortSignal): Promise<ProjectMemory | undefined> {
+    const direct = await this.readDirect(id, signal)
+    if (direct.hit) return direct.memory
     const data = await this.load({ bodyId: id, signal })
     const memory = data.memory
     if (memory === undefined && data.issues.length > 0) throw new Error(data.issues.map(item => item.message).join('; '))
     return memory
+  }
+
+  /** O(1) direct read via cached id->filename mapping; fails closed to full scan on miss/mismatch/withdrawal. */
+  async readDirect(id: string, signal?: AbortSignal): Promise<{ hit: true; memory: ProjectMemory } | { hit: false }> {
+    const trimmedId = id.trim()
+    if (!trimmedId) return { hit: false }
+    const file = this.idToFile.get(trimmedId)
+    if (file === undefined) return { hit: false }
+    try {
+      const namespace = await this.readDirectoryNamespace(signal)
+      if (namespace === undefined || namespace !== this.metadataNamespace) {
+        this.clearMetadata()
+        return { hit: false }
+      }
+      const withdrawals = await this.readWithdrawals(signal)
+      const fullPath = join(this.directory, file)
+      let memory: MemoryMetadata | ProjectMemory
+      try {
+        memory = await this.readMetadata(file, { bodyId: trimmedId, signal })
+      } catch (error) {
+        signal?.throwIfAborted()
+        this.forgetMetadata(fullPath)
+        return { hit: false }
+      }
+      if (namespace !== await this.currentMetadataNamespace(signal)) {
+        this.clearMetadata()
+        throw new Error('memory 目录在读取期间发生变化，请重新读取。')
+      }
+      if (!('body' in memory) || typeof memory.body !== 'string' || memory.id !== trimmedId) {
+        return { hit: false }
+      }
+      if (isWithdrawn(memory, withdrawals)) return { hit: false }
+      return { hit: true, memory }
+    } catch (error) {
+      signal?.throwIfAborted()
+      this.clearMetadata()
+      throw error
+    }
   }
 
   /** 同一次读取取得正文及其索引；供上下文组装使用。 */
@@ -148,8 +190,22 @@ export class ProjectMemoryStore {
       ? input.topic === undefined ? randomUUID() : safeTopic(input.topic)
       : basename(current.path, '.md')
     const path = `memory/${topic}.md`
-    if (current === undefined && await this.exists(join(this.directory, `${topic}.md`), signal)) {
-      return { kind: 'conflict', message: '该主题文件已存在，请读取后按其标识纠正，或使用另一主题名。' }
+    const filePath = join(this.directory, `${topic}.md`)
+    if (current === undefined && await this.exists(filePath, signal)) {
+      // A partial withdraw can leave a ghost .md behind whose id is already recorded in .withdrawn.json.
+      // Reclaim such a ghost cleanly instead of permanently blocking reuse of the topic filename.
+      let reclaimableGhost = false
+      try {
+        const existingText = await this.readRegular(filePath, signal)
+        const existingMemory = parseMemory(existingText, this.projectId, path, { signal })
+        reclaimableGhost = isWithdrawn(existingMemory, data.withdrawals)
+      } catch (error) {
+        signal?.throwIfAborted()
+        reclaimableGhost = false
+      }
+      if (!reclaimableGhost) {
+        return { kind: 'conflict', message: '该主题文件已存在，请读取后按其标识纠正，或使用另一主题名。' }
+      }
     }
     const now = new Date().toISOString()
     // 旧撤回标记没有末次修订号；恢复建立新实例，不能把旧草稿的同修订号当作当前版本。
@@ -213,7 +269,9 @@ export class ProjectMemoryStore {
     try {
       signal?.throwIfAborted()
       await this.assertScope(scope, signal)
-      await removeFileDurable(join(this.projectDirectory, current.path))
+      const bodyPath = join(this.projectDirectory, current.path)
+      await removeFileDurable(bodyPath)
+      this.forgetMetadata(bodyPath)
       bodyRemoved = true
     } catch (error) {
       failure = messageOf(error)
@@ -297,11 +355,14 @@ export class ProjectMemoryStore {
   private async load(options: ContextReadOptions): Promise<MetadataDiskRead>
   private async load(options?: ContextReadOptions, signal = options?.signal): Promise<MetadataDiskRead> {
     try {
-      if (!await this.checkDirectory(signal)) { this.clearMetadata(); return { memories: [], withdrawals: [], issues: [] } }
       let namespace: string | undefined
       if (options !== undefined) {
-        namespace = await this.currentMetadataNamespace(signal)
+        namespace = await this.readDirectoryNamespace(signal)
+        if (namespace === undefined) { this.clearMetadata(); return { memories: [], withdrawals: [], issues: [] } }
         if (namespace !== this.metadataNamespace) { this.clearMetadata(); this.metadataNamespace = namespace }
+      } else if (!await this.checkDirectory(signal)) {
+        this.clearMetadata()
+        return { memories: [], withdrawals: [], issues: [] }
       }
       const withdrawals = await this.readWithdrawals(signal)
       const data: MetadataDiskRead = { memories: [], withdrawals, issues: [] }
@@ -312,28 +373,53 @@ export class ProjectMemoryStore {
         const currentPaths = new Set(files.map(file => join(this.directory, file)))
         for (const path of this.metadata.keys()) if (!currentPaths.has(path)) this.forgetMetadata(path)
       }
-      for (const file of files) {
-        if (!file.endsWith('.md') || file === INDEX) continue
-        try {
-          const memory = options === undefined
-            ? parseMemory(await this.readRegular(join(this.directory, file), signal), this.projectId, `memory/${file}`)
-            : await this.readMetadata(file, options)
+      const mdFiles = files.filter(file => file.endsWith('.md') && file !== INDEX)
+      const seenIds = new Set<string>()
+      for (let start = 0; start < mdFiles.length; start += LOAD_CONCURRENCY) {
+        signal?.throwIfAborted()
+        const chunk = mdFiles.slice(start, start + LOAD_CONCURRENCY)
+        const settled = await Promise.allSettled(chunk.map(file => options === undefined
+          ? this.readRegular(join(this.directory, file), signal).then(text => parseMemory(text, this.projectId, `memory/${file}`))
+          : this.readMetadata(file, options)))
+        signal?.throwIfAborted()
+        for (let i = 0; i < chunk.length; i++) {
+          const file = chunk[i]!, outcome = settled[i]!
+          if (outcome.status === 'rejected') {
+            this.forgetMetadata(join(this.directory, file))
+            data.issues.push({ path: `memory/${file}`, message: messageOf(outcome.reason) })
+            continue
+          }
+          const memory = outcome.value
           if (isWithdrawn(memory, withdrawals)) continue
-          if (data.memories.some(item => item.id === memory.id)) throw new Error('重复的记忆标识。')
+          if (seenIds.has(memory.id)) {
+            this.forgetMetadata(join(this.directory, file))
+            data.issues.push({ path: `memory/${file}`, message: '重复的记忆标识。' })
+            continue
+          }
+          seenIds.add(memory.id)
           if (options !== undefined && 'body' in memory && typeof memory.body === 'string') {
             const { body: _body, ...metadata } = memory
             data.memories.push(metadata)
             data.memory = { ...metadata, body: memory.body }
           } else data.memories.push(memory)
-        } catch (error) {
-          signal?.throwIfAborted()
-          this.forgetMetadata(join(this.directory, file))
-          data.issues.push({ path: `memory/${file}`, message: messageOf(error) })
         }
       }
+      data.memories.sort(compareMemoryRecency)
       if (namespace !== undefined && namespace !== await this.currentMetadataNamespace(signal)) throw new Error('memory 目录在读取期间发生变化，请重新读取。')
       return data
     } catch (error) { this.clearMetadata(); throw error }
+  }
+
+  private async readDirectoryNamespace(signal?: AbortSignal): Promise<string | undefined> {
+    signal?.throwIfAborted()
+    const projectDirectory = await realpath(this.projectDirectory)
+    signal?.throwIfAborted()
+    try {
+      const info = await lstat(this.directory, { bigint: true })
+      signal?.throwIfAborted()
+      if (info.isSymbolicLink() || !info.isDirectory()) throw new Error('memory 必须是当前项目内的真实目录。')
+      return `${this.projectId}\n${projectDirectory}\n${fileIdentity(info)}`
+    } catch (error) { signal?.throwIfAborted(); if (isMissing(error)) return undefined; throw error }
   }
 
   private async currentMetadataNamespace(signal?: AbortSignal): Promise<string> {
@@ -346,7 +432,7 @@ export class ProjectMemoryStore {
     return `${this.projectId}\n${projectDirectory}\n${fileIdentity(info)}`
   }
 
-  /** Every hit still opens the current file; unchanged bytes only reuse their validated metadata. */
+  /** Validate unchanged cached metadata via lstat (no open/fstat); full TOCTOU-checked open+read on miss/change/bodyId. */
   private async readMetadata(file: string, options: ContextReadOptions): Promise<MemoryMetadata | ProjectMemory> {
     const signal = options.signal
     signal?.throwIfAborted()
@@ -354,26 +440,27 @@ export class ProjectMemoryStore {
     const initialPath = await lstat(path, { bigint: true })
     signal?.throwIfAborted()
     if (!initialPath.isFile() || initialPath.isSymbolicLink()) throw new Error(`${file} 不是当前项目内的普通文件。`)
+    const pathVersion = fileVersion(initialPath)
+    const cached = this.metadata.get(path)
+    if (cached !== undefined && cached.version === pathVersion && cached.memory.id !== options.bodyId) {
+      // Refresh bounded LRU order without reopening or copying metadata into the cache again.
+      if (this.metadata.get(path) === cached) { this.metadata.delete(path); this.metadata.set(path, cached) }
+      return structuredClone(cached.memory)
+    }
     const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0))
     try {
       signal?.throwIfAborted()
       const initial = await handle.stat({ bigint: true }), version = fileVersion(initial)
       signal?.throwIfAborted()
-      if (!initial.isFile() || version !== fileVersion(initialPath)) throw new Error(`${relativePath} 在读取期间发生变化，请重新读取。`)
-      const cached = this.metadata.get(path)
-      const memory = cached?.version === version && cached.memory.id !== options.bodyId
-        ? structuredClone(cached.memory)
-        : parseMemory(await handle.readFile({ encoding: 'utf8', signal }), this.projectId, relativePath, options)
+      if (!initial.isFile() || version !== pathVersion) throw new Error(`${relativePath} 在读取期间发生变化，请重新读取。`)
+      const memory = parseMemory(await handle.readFile({ encoding: 'utf8', signal }), this.projectId, relativePath, options)
       signal?.throwIfAborted()
       const [held, current] = await Promise.all([handle.stat({ bigint: true }), lstat(path, { bigint: true })])
       signal?.throwIfAborted()
       if (!current.isFile() || current.isSymbolicLink() || version !== fileVersion(held) || version !== fileVersion(current)) {
         throw new Error(`${relativePath} 在读取期间发生变化，请重新读取。`)
       }
-      if (cached?.version === version && cached.memory.id !== options.bodyId) {
-        // Refresh bounded insertion order without copying metadata into the cache again.
-        if (this.metadata.get(path) === cached) { this.metadata.delete(path); this.metadata.set(path, cached) }
-      } else this.rememberMetadata(path, version, memory)
+      this.rememberMetadata(path, version, memory)
       return memory
     } finally { await handle.close() }
   }
@@ -384,6 +471,7 @@ export class ProjectMemoryStore {
     this.forgetMetadata(path)
     if (bytes > METADATA_ENTRY_BYTES_MAX) return
     this.metadata.set(path, { version, memory: structuredClone(metadata), bytes })
+    this.idToFile.set(metadata.id, basename(path))
     this.metadataBytes += bytes
     while (this.metadata.size > METADATA_ENTRIES_MAX || this.metadataBytes > METADATA_BYTES_MAX) {
       this.forgetMetadata(this.metadata.keys().next().value!)
@@ -392,11 +480,15 @@ export class ProjectMemoryStore {
 
   private forgetMetadata(path: string): void {
     const previous = this.metadata.get(path)
-    if (previous !== undefined) { this.metadata.delete(path); this.metadataBytes -= previous.bytes }
+    if (previous !== undefined) {
+      this.metadata.delete(path)
+      this.metadataBytes -= previous.bytes
+      if (this.idToFile.get(previous.memory.id) === basename(path)) this.idToFile.delete(previous.memory.id)
+    }
   }
 
   private clearMetadata(): void {
-    this.metadata.clear(); this.metadataBytes = 0; this.metadataNamespace = undefined
+    this.metadata.clear(); this.idToFile.clear(); this.metadataBytes = 0; this.metadataNamespace = undefined
   }
 
   private async readWithdrawals(signal?: AbortSignal): Promise<Withdrawal[]> {
@@ -453,13 +545,25 @@ export class ProjectMemoryStore {
     if (await this.exists(path, signal)) await this.readRegular(path, signal)
     signal?.throwIfAborted()
     try { await writeFileDurable(path, text, { beforePublish: () => signal?.throwIfAborted() }) }
-    finally { this.clearMetadata() }
+    finally {
+      const name = basename(path)
+      if (name === WITHDRAWALS) this.clearMetadata()
+      else if (name !== INDEX) this.forgetMetadata(path)
+    }
   }
 
 }
 
 function fileIdentity(info: BigIntStats): string { return `${info.dev}:${info.ino}:${info.birthtimeNs}` }
-function fileVersion(info: BigIntStats): string { return `${fileIdentity(info)}:${info.size}:${info.mtimeNs}:${info.ctimeNs}` }
+function fileVersion(info: BigIntStats): string { return `${fileIdentity(info)}:${info.size}:${info.mtimeNs}:${info.ctimeNs}:${info.mode}` }
+
+/** Deterministic recency ordering: updatedAt descending, tie-broken by id ascending. */
+export function compareMemoryRecency(left: Pick<MemoryIndexEntry, 'updatedAt' | 'id'>, right: Pick<MemoryIndexEntry, 'updatedAt' | 'id'>): number {
+  const leftMs = Date.parse(left.updatedAt), rightMs = Date.parse(right.updatedAt)
+  if (Number.isFinite(leftMs) && Number.isFinite(rightMs) && leftMs !== rightMs) return rightMs - leftMs
+  if (left.updatedAt !== right.updatedAt) return left.updatedAt > right.updatedAt ? -1 : 1
+  return left.id < right.id ? -1 : left.id > right.id ? 1 : 0
+}
 
 export function renderMemoryIndex(projectId: string, entries: readonly MemoryIndexEntry[]): string {
   const lines = ['# 项目共享记忆索引', '', `项目：${projectId}`, '', '索引用于选择正文；摘要不代表已读原文，也不授予操作权限。', '']

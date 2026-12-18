@@ -51,7 +51,7 @@ import type { ProjectMemoryNotice } from '../memory/memory-types.ts'
 import type {
   CreateProjectRequest, CreateProjectResult, CreateProjectSessionRequest,
   DeleteExecutionSessionRequest, DeleteProjectRequest, ExecutionLifecycleActionRequest, ExecutionLifecycleActionResult,
-  ProjectCommunicationFile, ProjectCommunicationNavigation, ProjectCommunicationRead, ProjectDeletionActionResult,
+  ProjectBackgroundBotStatus, ProjectCommunicationFile, ProjectCommunicationNavigation, ProjectCommunicationRead, ProjectDeletionActionResult,
   ProjectDetail, ProjectInvocationInput, ProjectLifecycleActionRequest, ProjectLifecycleActionResult,
   ProjectMemorySourceContentPage, ProjectNativeSourceRead, ProjectNavigationTarget, ProjectSummary,
   QueryProjectHistoryRequest, ReadMemorySourceContentRequest, ReadProjectCommunicationRequest, ReadProjectHistoryRequest,
@@ -138,6 +138,7 @@ export class ProjectsRuntime implements ProjectToolRuntime {
   private disposeProjectAgentCreated: (() => unknown) | undefined
   private disposeProjectSessionCreated: (() => unknown) | undefined
   private disposeProjectAgentDisposed: (() => unknown) | undefined
+  private disposeContinuityListeners: (() => void) | undefined
   private initializing: Promise<void> | undefined
   private disposed = false
   private disposing: Promise<void> | undefined
@@ -213,6 +214,7 @@ export class ProjectsRuntime implements ProjectToolRuntime {
     this.sessionManager = wired.sessionManager
     this.continuityNative = wired.continuityNative
     this.continuity = wired.continuity
+    this.disposeContinuityListeners = wired.disposeContinuityListeners
     this.communicationTranscript = wired.communicationTranscript
     this.communicationQuery = wired.communicationQuery
     this.communicationSavedRead = wired.communicationSavedRead
@@ -317,6 +319,7 @@ export class ProjectsRuntime implements ProjectToolRuntime {
     const disposeCreated = this.disposeProjectAgentCreated; this.disposeProjectAgentCreated = undefined
     await Promise.resolve(disposeCreated?.())
     await Promise.resolve(this.disposeProjectSessionCreated?.()); this.disposeProjectSessionCreated = undefined
+    this.disposeContinuityListeners?.(); this.disposeContinuityListeners = undefined
     this.disposeCatalogMembership?.(); this.disposeCatalogMembership = undefined
     this.scheduleRuntime.disposeFacts()
     this.backgroundBots.clearNoticeListeners()
@@ -331,8 +334,7 @@ export class ProjectsRuntime implements ProjectToolRuntime {
   /** Read one Project record and its bindings without waking any DSH Session. */
   async get(projectId: string): Promise<ProjectDetail | undefined> {
     this.assertReady()
-    const project = await this.store.getProject(projectId)
-    return project === undefined ? undefined : this.requireDetail(projectId)
+    return this.detail(projectId)
   }
 
   /** Stream committed records and confirmed lifecycle release details without waking a Session. */
@@ -751,9 +753,12 @@ export class ProjectsRuntime implements ProjectToolRuntime {
 
   private async initializeInner(): Promise<void> {
     await this.store.init(); this.assertInitializing()
-    const retained = await this.store.listRetainedSnapshots(); this.assertInitializing()
+    const { snapshots: retained, corrupted } = await this.store.listRetainedSnapshotsResilient(); this.assertInitializing()
+    for (const item of corrupted) {
+      this.ctx.logger.warn(`projects: skipping corrupt project record during startup (projectId=${item.projectId}, path=${item.path}): ${item.error}`)
+    }
     // Complete the exact retained identity index before native model/recovery operations can materialize a Project Agent.
-    for (const snapshot of retained) this.membershipIndex.replaceProjectMembership(snapshot)
+    this.membershipIndex.replaceAllProjectMemberships(retained)
     const incomingModel = this.ctx.agentDefaultModel.currentSelection()
     this.membershipIndex.modelInitializationErrors = await initializeExistingProjectModelSelections(this.ctx, retained.flatMap(snapshot =>
       snapshot.sessions.filter(session => session.sourceLifecycle.kind === 'available' && (session.role === 'main' || session.role === 'execution'))
@@ -776,8 +781,7 @@ export class ProjectsRuntime implements ProjectToolRuntime {
       }
     }
     await this.lifecycle.initializeSources([...this.membershipIndex.snapshotsByProjectId.values()]); this.assertInitializing()
-    const memberships = await this.store.listOperationalMemberships(); this.assertInitializing()
-    this.membershipIndex.replaceAllMemberships(memberships)
+    this.membershipIndex.publishCatalogSnapshot()
     // 旧空live来源不抢writer；同一失败事实也必须阻止原实例继续驱动。
     for (const id of this.membershipIndex.modelInitializationErrors.keys()) {
       const live = this.ctx.agents.get(id), membership = this.membershipIndex.membershipsByHostSessionId.get(id)
@@ -837,6 +841,18 @@ export class ProjectsRuntime implements ProjectToolRuntime {
   acceptProjectOperation<T>(projectId: string, run: () => Promise<T>): Promise<T> { return this.admission.acceptProjectOperation(projectId, run) }
   publishMemoryNotice(notice: ProjectMemoryNotice): void { this.backgroundBots.publishMemoryNotice(notice) }
   watchMemoryChanges(projectId: string, signal: AbortSignal): AsyncIterable<ProjectMemoryNotice> { return this.backgroundBots.watchMemoryChanges(projectId, signal) }
+  readBackgroundBotStatus(projectId: string, signal?: AbortSignal): Promise<ProjectBackgroundBotStatus> {
+    return this.acceptProjectOperation(projectId, () => this.backgroundBots.readBackgroundBotStatus(projectId, {
+      memoryBatches: this.memoryRuntime.batches,
+      continuity: this.continuity as { readonly readProjectStatus?: (projectId: string) => ProjectBackgroundBotStatus['sessionManager'] },
+    }, signal))
+  }
+  retryBackgroundMemoryBot(projectId: string, signal?: AbortSignal): Promise<ProjectBackgroundBotStatus> {
+    return this.acceptProjectOperation(projectId, () => this.backgroundBots.retryBackgroundMemoryBot(projectId, {
+      memoryBatches: this.memoryRuntime.batches,
+      continuity: this.continuity as { readonly readProjectStatus?: (projectId: string) => ProjectBackgroundBotStatus['sessionManager'] },
+    }, signal))
+  }
 
   private ensureMemoryBot(projectId: string): Promise<Agent> { return this.backgroundBots.ensureMemoryBot(projectId) }
   private prepareExecutionDeletionTarget(projectId: string, sessionId: string, hostSessionId: string, preparation?: MainCarrierPreparation): ProjectTargetDeletionCut {
@@ -856,8 +872,8 @@ export class ProjectsRuntime implements ProjectToolRuntime {
   }
 
   private async detail(projectId: string): Promise<ProjectDetail | undefined> {
-    const project = await this.store.getProject(projectId)
-    return project === undefined ? undefined : this.projectDetail(await this.store.getSnapshot(project.id))
+    const snapshot = await this.store.findSnapshot(projectId)
+    return snapshot === undefined ? undefined : this.projectDetail(snapshot)
   }
 
   private async requireDetail(projectId: string): Promise<ProjectDetail> {
@@ -876,9 +892,8 @@ export class ProjectsRuntime implements ProjectToolRuntime {
   private async snapshot(projectId: string): Promise<ProjectSnapshot> {
     const cached = this.membershipIndex.snapshotsByProjectId.get(projectId)
     if (cached !== undefined) return cached
-    const project = await this.store.getProject(projectId)
-    if (project === undefined) throw new ProjectNotFoundError(projectId)
-    const snapshot = await this.store.getSnapshot(project.id)
+    const snapshot = await this.store.findSnapshot(projectId)
+    if (snapshot === undefined) throw new ProjectNotFoundError(projectId)
     this.membershipIndex.replaceProjectMembership(snapshot)
     return snapshot
   }

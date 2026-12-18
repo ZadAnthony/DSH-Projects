@@ -34,7 +34,7 @@ export async function installProjectReadOnlyNativePresentations(ctx: Context, po
   if (ctx.get('resources') === undefined) applyResources(ctx)
   // Reader也要提供原生组件读取的真实菜单/快捷键目录；不挂载键盘监听。
   if (ctx.get('shortcuts') === undefined) ctx.provide('shortcuts', new ProjectScopedShortcuts(ctx))
-  if (ctx.get('contextMenus') === undefined) applyContextMenus(ctx)
+  if (ctx.get('contextMenus') === undefined) applyContextMenus(ctx, { resolutionTimeoutMs: { get: () => 1000, getSnapshot: () => 1000, subscribe: () => () => {} } })
   let ownedNavigation: ProjectPlanNavigation | undefined
   const navigation = ports.planNavigation ?? (ownedNavigation = new ProjectPlanNavigation(ctx, ports.openResourceFallback))
   if (ctx.get('sidebarRight') === undefined) ctx.provide('sidebarRight', navigation.sidebarRight)

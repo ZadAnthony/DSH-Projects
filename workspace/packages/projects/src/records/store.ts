@@ -83,9 +83,51 @@ export class ProjectStore {
     });
   }
 
+  /** Resilient project list: isolates corrupt project records while returning healthy projects. */
+  async listProjectsResilient(): Promise<{
+    readonly projects: Project[];
+    readonly corrupted: readonly { readonly projectId: string; readonly path: string; readonly error: string }[];
+  }> {
+    return this.#io.enqueue(async () => {
+      const { records, corrupted } = await this.#io.readAllRecordsResilient();
+      const projects = records
+        .filter((record) => record.project.sourceLifecycle?.kind !== "deleted")
+        .map((record) => copyProject(record.project))
+        .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
+      return { projects, corrupted };
+    });
+  }
+
+  /**
+   * Read healthy catalog records for cross-project uniqueness validation during a
+   * mutation on `projectId`, isolating unrelated corrupt sibling records while
+   * always failing closed if `projectId` itself is corrupt, duplicate, or missing.
+   */
+  async #readRecordsForProjectMutation(projectId: ProjectId): Promise<PersistedProjectRecord[]> {
+    const { records, corrupted } = await this.#io.readAllRecordsResilient();
+    const target = findRecord(records, projectId);
+    if (target === undefined) {
+      const targetCorrupted = corrupted.find(item => item.projectId === projectId);
+      await this.#io.requireProjectRecord(projectId);
+      if (targetCorrupted !== undefined) throw new Error(targetCorrupted.error);
+    }
+    return records;
+  }
+
   /** 失效来源加载独立于普通列表；terminal也必须在Host ready前发布。 */
   async listRetainedSnapshots(): Promise<ProjectSnapshot[]> {
     return this.#io.enqueue(async () => (await this.#io.readAllRecords()).map(recordSnapshot));
+  }
+
+  /** Resilient snapshot load: isolates corrupt project records so healthy projects still boot. */
+  async listRetainedSnapshotsResilient(): Promise<{
+    readonly snapshots: ProjectSnapshot[];
+    readonly corrupted: readonly { readonly projectId: string; readonly path: string; readonly error: string }[];
+  }> {
+    return this.#io.enqueue(async () => {
+      const { records, corrupted } = await this.#io.readAllRecordsResilient();
+      return { snapshots: records.map(recordSnapshot), corrupted };
+    });
   }
 
   async getProject(projectId: ProjectId): Promise<Project | undefined> {
@@ -169,7 +211,7 @@ export class ProjectStore {
   ): Promise<ProjectArchivedUpdateResult> {
     return this.#io.mutate(async () => {
       const records = ownedLifecycles === undefined
-        ? [await this.#io.requireProjectRecord(projectId)] : await this.#io.readAllRecords();
+        ? [await this.#io.requireProjectRecord(projectId)] : await this.#readRecordsForProjectMutation(projectId);
       const record = findRecord(records, projectId);
       if (record === undefined) throw new Error("Project not found: " + projectId);
       assertProjectAvailable(record.project);
@@ -225,7 +267,7 @@ export class ProjectStore {
    */
   async bindSession(projectId: ProjectId, input: BindSessionInput): Promise<ProjectSession> {
     return this.#io.mutate(async () => {
-      const records = await this.#io.readAllRecords();
+      const records = await this.#readRecordsForProjectMutation(projectId);
       const record = findRecord(records, projectId);
       if (record === undefined) throw new Error("Project not found: " + projectId);
       assertProjectAvailable(record.project);
@@ -323,7 +365,7 @@ export class ProjectStore {
   /** 追加与全库唯一性检查在同一 Store 串行更新中完成，不关闭旧段的未完调用。 */
   async bindSessionCarrier(input: BindSessionCarrierInput): Promise<ProjectSessionUpdateResult> {
     return this.#io.mutate(async () => {
-      const records = await this.#io.readAllRecords(), record = findRecord(records, input.projectId);
+      const records = await this.#readRecordsForProjectMutation(input.projectId), record = findRecord(records, input.projectId);
       if (record === undefined) throw new Error("Project not found: " + input.projectId);
       assertProjectAvailable(record.project);
       const current = requireSession(record, input.sessionId);
@@ -351,7 +393,7 @@ export class ProjectStore {
     return this.#io.enqueue(async () => {
       const scoped = owner === undefined ? undefined : (await this.#io.readProjectRecord(owner.projectId))?.record;
       if (owner?.logicalSessionId !== undefined && scoped === undefined) throw new Error("PROJECT_SOURCE_IDENTITY_MISMATCH");
-      const records = owner === undefined ? await this.#io.readAllRecords() : scoped === undefined ? [] : [scoped];
+      const records = owner === undefined ? (await this.#io.readAllRecordsResilient()).records : scoped === undefined ? [] : [scoped];
       for (const record of records) for (const session of record.sessions) {
         const carrier = sessionCarriers(session).find(row => row.hostSessionId === hostSessionId);
         if (carrier !== undefined) {
@@ -371,7 +413,7 @@ export class ProjectStore {
   /** Reserve the exact new root before native creation starts. */
   async reserveMainPreparation(input: ReserveMainPreparationInput): Promise<MainPreparationResult> {
     return this.#io.mutate(async () => {
-      const records = await this.#io.readAllRecords(), record = findRecord(records, input.projectId);
+      const records = await this.#readRecordsForProjectMutation(input.projectId), record = findRecord(records, input.projectId);
       if (record === undefined) throw new Error("Project not found: " + input.projectId);
       assertProjectAvailable(record.project);
       const current = requireSession(record, input.sessionId), from = currentCarrier(current);
@@ -437,7 +479,7 @@ export class ProjectStore {
       const preparation = change(previous), session = { ...current, revision: current.revision + 1, updatedAt: new Date().toISOString(),
         mainPreparations: current.mainPreparations!.map(row => row.attemptId === input.attemptId ? preparation : row) };
       const next = withSession(record, session);
-      validateOwnedRecordClaims(await this.#io.readAllRecords(), next); await this.#io.writeProjectRecord(next); this.#io.publishCommitted(next);
+      validateOwnedRecordClaims(await this.#readRecordsForProjectMutation(input.projectId), next); await this.#io.writeProjectRecord(next); this.#io.publishCommitted(next);
       return { kind: "updated", session: copySession(session), preparation: structuredClone(preparation) };
     });
   }
@@ -459,7 +501,7 @@ export class ProjectStore {
         carriers: [...carriers.map(row => row.isCurrent ? { ...row, isCurrent: false, closed: { confirmedAt: now, reason: "retired" as const } } : row),
           { sequence: carriers.length + 1, hostSessionId: previous.toHostSessionId, header: previous.toHeader, isCurrent: true, boundAt: now, sourceLifecycle: { kind: "available" } }] });
       const next = withSession(record, session);
-      validateOwnedRecordClaims(await this.#io.readAllRecords(), next); await this.#io.writeProjectRecord(next, input.assertValid); this.#io.publishCommitted(next);
+      validateOwnedRecordClaims(await this.#readRecordsForProjectMutation(input.projectId), next); await this.#io.writeProjectRecord(next, input.assertValid); this.#io.publishCommitted(next);
       return { kind: "updated", session: copySession(session), preparation: structuredClone(preparation) };
     });
   }
@@ -548,7 +590,7 @@ export class ProjectStore {
   /** 单 execution 的停止确认与唯一 archive 位在同一 revision CAS 内保存。 */
   async commitExecutionArchive(input: CommitExecutionArchiveInput): Promise<ProjectSessionUpdateResult> {
     return this.#io.mutate(async () => {
-      const records = await this.#io.readAllRecords();
+      const records = await this.#readRecordsForProjectMutation(input.projectId);
       const record = findRecord(records, input.projectId);
       if (record === undefined) throw new Error("Project not found: " + input.projectId);
       const current = record.sessions.find((session) => session.id === input.sessionId);
@@ -576,7 +618,7 @@ export class ProjectStore {
       const record = await this.#io.requireProjectRecord(input.projectId);
       assertProjectAvailable(record.project);
       const next = applyProjectBeginDeletion(record, input, new Date().toISOString());
-      validateOwnedRecordClaims(await this.#io.readAllRecords(), next);
+      validateOwnedRecordClaims(await this.#readRecordsForProjectMutation(input.projectId), next);
       await this.#io.writeProjectRecord(next);
       this.#io.publishCommitted(next, this.#io.lifecyclePublication(next, committed));
       return recordSnapshot(next);
@@ -637,7 +679,7 @@ export class ProjectStore {
         sourceLifecycle: buildExecutionBeginDeletionLifecycle(current, lifecycle, input, now),
       };
       const next = withDeletionSession(record, session);
-      validateOwnedRecordClaims(await this.#io.readAllRecords(), next);
+      validateOwnedRecordClaims(await this.#readRecordsForProjectMutation(input.projectId), next);
       await this.#io.writeProjectRecord(next);
       this.#io.publishCommitted(next, this.#io.lifecyclePublication(next, committed));
       return { kind: "started", session: copySession(session) };
@@ -728,7 +770,7 @@ export class ProjectStore {
       if (previous === undefined || previous.state === "committed" || previous.toHostSessionId !== input.hostSessionId || previous.toHeader === undefined) throw new Error("Exact preparation cleanup identity is unavailable");
       const preparation = change(previous), session = { ...current, revision: current.revision + 1, updatedAt: new Date().toISOString(), mainPreparations: current.mainPreparations!.map(row => row.attemptId === input.attemptId ? preparation : row) };
       const next = withSession(record, session);
-      validateOwnedRecordClaims(await this.#io.readAllRecords(), next); await this.#io.writeProjectRecord(next); this.#io.publishCommitted(next, committed === undefined ? undefined : this.#io.lifecyclePublication(next, committed));
+      validateOwnedRecordClaims(await this.#readRecordsForProjectMutation(input.projectId), next); await this.#io.writeProjectRecord(next); this.#io.publishCommitted(next, committed === undefined ? undefined : this.#io.lifecyclePublication(next, committed));
       return { kind: "updated", session: copySession(session), preparation: structuredClone(preparation) };
     });
   }
@@ -889,7 +931,7 @@ export class ProjectStore {
     return this.#io.enqueue(async () => {
       const scoped = owner === undefined ? undefined : (await this.#io.readProjectRecord(owner.projectId))?.record;
       if (owner?.logicalSessionId !== undefined && scoped === undefined) throw new Error("PROJECT_SOURCE_IDENTITY_MISMATCH");
-      const records = owner === undefined ? await this.#io.readAllRecords() : scoped === undefined ? [] : [scoped];
+      const records = owner === undefined ? (await this.#io.readAllRecordsResilient()).records : scoped === undefined ? [] : [scoped];
       for (const record of records) for (const session of record.sessions) {
         const carrier = sessionCarriers(session).find(row => row.hostSessionId === hostSessionId);
         if (carrier !== undefined) {

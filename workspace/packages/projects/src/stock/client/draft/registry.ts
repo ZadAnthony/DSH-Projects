@@ -19,6 +19,9 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap { projectDraftAttempt: unknown }
 }
 
+/** Maximum number of unmounted, empty/clean logical draft owners retained in LRU order. */
+export const MAX_IDLE_CLEAN_DRAFTS = 12
+
 /** One logical conversation owns this original Lexical runtime for its full browser lifetime. */
 export class ProjectDraftOwner {
   readonly shell: SessionInputShell
@@ -26,6 +29,7 @@ export class ProjectDraftOwner {
   private target: { readonly address: CarrierAddress; readonly binding: SessionBinding } | undefined
   private unsubscribeInbox: (() => void) | undefined
   private readonly leases = new Set<{ controller: AbortController; release(): void }>()
+  private readonly attachedBindings = new Set<SessionBinding>()
   private ended = false
 
   constructor(readonly key: string, private readonly registry: ProjectDraftRegistry, first: SessionBinding, address: CarrierAddress) {
@@ -62,6 +66,24 @@ export class ProjectDraftOwner {
 
   get address(): CarrierAddress { return this.current().address }
   get disposed(): boolean { return this.ended }
+  get hasActiveLeases(): boolean { return this.leases.size > 0 }
+
+  attachBinding(binding: SessionBinding): void {
+    if (!this.ended) this.attachedBindings.add(binding)
+  }
+
+  detachBinding(binding: SessionBinding): void {
+    this.attachedBindings.delete(binding)
+  }
+
+  isAttached(sessions: Pick<ISessions, 'binding'>): boolean {
+    if (this.ended) return false
+    if (this.shell.editor.getRootElement() !== null || this.shell.canPickFiles()) return true
+    for (const binding of this.attachedBindings) {
+      if (sessions.binding(binding.sessionId) === binding) return true
+    }
+    return false
+  }
 
   /** Carrier replacement only changes receiver/read bindings, never the editor or draft. */
   bind(binding: SessionBinding, address: CarrierAddress): void {
@@ -183,6 +205,7 @@ export class ProjectDraftOwner {
     for (const lease of [...this.leases]) { lease.controller.abort(); lease.release() }
     this.unsubscribeInbox?.()
     this.unsubscribeInbox = undefined
+    this.attachedBindings.clear()
     const attachments = this.shell.dispose()
     for (const id of attachments) this.registry.maybeConversation()?.releaseDraftAttachment(id)
     this.target = undefined
@@ -280,6 +303,8 @@ export class ProjectDraftRegistry implements SessionInputResolver {
       insertQuote: (text, summary) => available() && shell.insertQuote(text, summary),
       beginCommand: (claim, span) => available() && shell.beginCommand(claim, span),
       insertReference: (reference, span) => available() && shell.insertReference(reference, span),
+      addReferences: references => available() && shell.addReferences(references),
+      canInsertReferences: () => !owner.disposed && sameCarrier(owner.address, address) && this.ports.isCurrent(address) && shell.canInsertReferences(),
       setDraft: text => { if (available()) shell.setDraft(text) },
       addAttachments: ids => available() && shell.addAttachments(ids),
       removeAttachment: id => available() && shell.removeAttachment(id),
@@ -480,6 +505,37 @@ export class ProjectDraftRegistry implements SessionInputResolver {
     this.queuedUploads.clear()
   }
 
+  private touchOwner(key: string, owner: ProjectDraftOwner): void {
+    this.owners.delete(key)
+    this.owners.set(key, owner)
+  }
+
+  private isOwnerEvictable(owner: ProjectDraftOwner): boolean {
+    if (owner.disposed || owner.hasActiveLeases) return false
+    if (owner.isAttached(this.sessions)) return false
+    const state = owner.shell.snapshot
+    return state.draft === ''
+      && state.attachmentIds.length === 0
+      && state.occurrences.length === 0
+      && state.phase === 'plain'
+      && state.claim === undefined
+  }
+
+  private evictIdleCleanOwners(keepKey?: string): void {
+    if (this.ended || this.owners.size <= MAX_IDLE_CLEAN_DRAFTS) return
+    const evictable: Array<[string, ProjectDraftOwner]> = []
+    for (const [key, owner] of this.owners) {
+      if (key === keepKey) continue
+      if (this.isOwnerEvictable(owner)) evictable.push([key, owner])
+    }
+    const excess = evictable.length - MAX_IDLE_CLEAN_DRAFTS
+    for (let index = 0; index < excess; index++) {
+      const [key, owner] = evictable[index]!
+      this.owners.delete(key)
+      owner.dispose()
+    }
+  }
+
   private resolveOwner(binding: SessionBinding, explicit?: CarrierAddress): ProjectDraftOwner {
     if (this.ended) throw new Error('PROJECT_INPUT_DISPOSED: draft registry has ended')
     const address = freezeCarrier(explicit ?? this.boundAddresses.get(binding) ?? this.ports.resolveCarrier(binding))
@@ -490,22 +546,36 @@ export class ProjectDraftRegistry implements SessionInputResolver {
     if (owner === undefined) {
       owner = new ProjectDraftOwner(key, this, binding, address)
       this.owners.set(key, owner)
-    } else if (this.ports.isCurrent(address)) owner.bind(binding, address)
+    } else {
+      this.touchOwner(key, owner)
+      if (this.ports.isCurrent(address)) owner.bind(binding, address)
+    }
     this.boundAddresses.set(binding, address)
     if (!this.bindingOwners.has(binding)) {
       this.bindingOwners.set(binding, owner)
-      const shell = owner.shell
+      const owned = owner
+      owned.attachBinding(binding)
+      const shell = owned.shell
       binding.ctx.effect(() => {
-        const live = () => !owner!.disposed && sameCarrier(owner!.address, address) && this.ports.isCurrent(address)
+        const live = () => !owned.disposed && sameCarrier(owned.address, address) && this.ports.isCurrent(address)
         const offs = [
           binding.ctx.on('slash/input-begin-command', req => live() && shell.beginCommand(req.claim, req.span) ? true : undefined),
           binding.ctx.on('slash/input-insert-reference', req => live() && shell.insertReference(req.reference, req.span) ? true : undefined),
           binding.ctx.on('slash/input-consume-token', req => live() && shell.consumeToken(req.guard) ? true : undefined),
           binding.ctx.on('slash/input-insert-text', req => live() && shell.insertText(req.text, req.span, req.continue === true) ? true : undefined),
         ]
-        return () => { for (const off of offs) off(); this.bindingOwners.delete(binding); this.boundAddresses.delete(binding); this.inputFaces.delete(binding); this.actionFaces.delete(binding) }
+        return () => {
+          for (const off of offs) off()
+          owned.detachBinding(binding)
+          this.bindingOwners.delete(binding)
+          this.boundAddresses.delete(binding)
+          this.inputFaces.delete(binding)
+          this.actionFaces.delete(binding)
+          if (!this.ended) this.evictIdleCleanOwners()
+        }
       }, 'Projects input: physical receiver binding')
     }
+    this.evictIdleCleanOwners(key)
     return owner
   }
 }

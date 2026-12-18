@@ -1,6 +1,6 @@
 /** Resident conversation navigation and Session-specific header content. */
 import clsx from 'clsx'
-import type { PropsRuntime, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRuntime, PropsRenderSlots } from '@deepseek-ai/dsh-client-ui-slots/client'
 type ConversationHeaderProps = PropsRuntime<'conversation.header'> & PropsRenderSlots<'conversation.header.leading' | 'conversation.session.header'>
 import { conversationPhase } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import css from './ConversationRoot.module.css'

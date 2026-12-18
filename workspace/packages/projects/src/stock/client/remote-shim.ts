@@ -5,6 +5,8 @@ import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client
 import type { SessionRemote, SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionControlFrame, SessionSummary as NativeSessionSummary } from '@deepseek-ai/dsh-api-session-controller/types'
 import { RemoteError, type TypertClientEventListener } from '@deepseek-ai/dsh-typert-protocol'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { FileUploadService } from '@deepseek-ai/dsh-client-file-upload/client'
 import { bytesToBase64 } from '@deepseek-ai/dsh-util-crypto'
@@ -20,6 +22,7 @@ export type { ProjectInteractionSubmission } from './remote/interactions.ts'
 export interface SessionSubagentsRemote {
   prompt: ClientRemote['subagents']['prompt']
   interruptByUser: ClientRemote['subagents']['interruptByUser']
+  selectModelByUser: ClientRemote['subagents']['selectModelByUser']
 }
 export interface SessionRemotes {
   readonly $stream: ClientRemote['$stream']
@@ -45,10 +48,13 @@ export function unsupportedProjectClientOperation(operation: string): never {
 export class ProjectRemoteShim implements SessionRemotes, ProjectNativeRemoteCapabilities {
   readonly hostNotifications = new ProjectNativeHostNotifications()
   readonly session: SessionRemote
+  readonly models: ProjectNativeRemoteCapabilities['models']
   readonly commands: ProjectNativeRemoteCapabilities['commands']
   readonly subagents: SessionSubagentsRemote
   readonly fileReferences: ProjectNativeRemoteCapabilities['fileReferences']
   readonly sessionReferenceResolver: ProjectNativeRemoteCapabilities['sessionReferenceResolver']
+  readonly workspaceFiles: ProjectNativeRemoteCapabilities['workspaceFiles']
+  readonly sessionStatus: ClientRemote['sessionStatus']
   readonly userQuestions: ProjectNativeRemoteCapabilities['userQuestions']
   readonly fileUpload: FileUploadService
   readonly permissionPresets: Pick<ClientRemote['permissionPresets'], 'catalog'>
@@ -106,7 +112,6 @@ export class ProjectRemoteShim implements SessionRemotes, ProjectNativeRemoteCap
       prompt: (request, signal) => full.uiPrompt({ ...structuredClone(request), ...this.capture(request.sessionId, true) }, signal),
       cancel: request => full.uiCancel({ ...structuredClone(request), ...this.capture(request.sessionId, true) }),
       updateQueue: request => full.uiUpdateQueue({ ...structuredClone(request), ...this.capture(request.sessionId, true) }),
-      modelCatalog: () => projects.uiModelCatalog(),
       selectModel: request => full.uiSelectModel({ ...structuredClone(request), ...this.capture(request.sessionId, true) }),
       attachment: request => this.full().uiAttachment(request),
       rename: request => this.full().uiRename({ ...structuredClone(request), ...this.capture(request.sessionId, true) }),
@@ -121,17 +126,23 @@ export class ProjectRemoteShim implements SessionRemotes, ProjectNativeRemoteCap
       fork: async () => missing('fork: Projects has no branch target'),
       list: async () => missing('native list: use Projects catalog'),
       create: async () => missing('native create: use Projects create'),
-      initializeDefaultModel: async () => missing('initializeDefaultModel: owned by Projects create'),
-      canOpenWorkspacePath: async () => missing('canOpenWorkspacePath'),
-      openWorkspacePath: async () => missing('openWorkspacePath'),
-      workspacePathApplications: async () => missing('workspacePathApplications'),
     }
+    this.models = { catalog: () => projects.uiModelCatalog() }
     this.commands = {
       list: id => this.full().uiCommandCatalog(this.capture(id, false)),
       execute: (id, line, attachments, signal) => this.full().uiExecuteCommand({ ...this.capture(id, true), line, attachments: structuredClone(attachments) }, signal),
     }
     this.fileReferences = { list: (id, query, signal) => this.full().uiFileCandidates({ ...this.capture(id, false), query }, signal) }
     this.sessionReferenceResolver = { candidates: (id, query, signal) => this.full().uiSessionCandidates({ ...this.capture(id, false), query }, signal) }
+    this.workspaceFiles = {
+      stat: (id, path, signal) => options.statWorkspaceFile !== undefined
+        ? options.statWorkspaceFile(id, path, signal)
+        : Promise.resolve({ ok: false, error: new RemoteError('gateway/internal', 'Projects client capability is not connected: workspaceFiles.stat', {}) }),
+    }
+    this.sessionStatus = {
+      follow: () => unsupportedProjectClientOperation('sessionStatus.follow'),
+      mark: async () => ({ ok: false, error: new RemoteError('gateway/internal', 'Projects client capability is not connected: sessionStatus.mark', {}) }),
+    }
     this.userQuestions = {
       answer: (id, callId, answer) => this.full().uiAnswerQuestion({ ...this.capture(id, true), callId, answer: structuredClone(answer) }),
       attachWait: (id, callId, signal) => this.full().uiAttachQuestionWait({ ...this.capture(id, true), callId }, signal),
@@ -157,6 +168,26 @@ export class ProjectRemoteShim implements SessionRemotes, ProjectNativeRemoteCap
         const address = this.childAddress(childSessionId)
         const { sessionId: _sessionId, ...access } = this.capture(childSessionId, true)
         return this.full().uiSubagentInterrupt({ childSessionId, parentSessionId: address.parentSessionId, mode: 'continuable', ...access })
+      },
+      selectModelByUser: async request => {
+        this.childAddress(request.childSessionId)
+        const result = await full.uiSelectModel({
+          ...this.capture(request.childSessionId, true),
+          provider: request.provider,
+          model: request.model,
+          ...(request.reasoningEffort === undefined ? {} : { reasoningEffort: request.reasoningEffort }),
+        })
+        if (!result.ok) return result
+        const { reasoningEffort, ...rest } = result.value.selected
+        return {
+          ok: true,
+          value: {
+            selected: {
+              ...rest,
+              ...(reasoningEffort === undefined ? {} : { reasoningEffort: brandString<ReasoningEffortId>(reasoningEffort) }),
+            },
+          },
+        }
       },
     }
     this.stopHostNotifications = options.hostNotifications?.subscribePluginManagerChanged((...args) => {
@@ -261,6 +292,7 @@ export class ProjectRemoteShim implements SessionRemotes, ProjectNativeRemoteCap
       case 'commands/change': for (const listener of this.listeners[frame.event]) listener(...frame.args); break
       case 'agent-preset/selected': for (const listener of this.listeners[frame.event]) listener(...frame.args); break
       case 'llm/adapters-updated': for (const listener of this.listeners[frame.event]) listener(...frame.args); break
+      case 'llm/models-updated': for (const listener of this.listeners[frame.event]) listener(...frame.args); break
       case 'settings/document-updated': for (const listener of this.listeners[frame.event]) listener(...frame.args); break
       case 'credentials/record-updated': for (const listener of this.listeners[frame.event]) listener(...frame.args); break
       case 'credentials/reference-updated': for (const listener of this.listeners[frame.event]) listener(...frame.args); break

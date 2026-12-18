@@ -12,12 +12,17 @@ import type {
   ProjectUnavailableSource,
 } from "../../public-types.ts";
 import type { NativeProjectSource } from "../../shared/source-types.ts";
+import { projectDocumentCopy } from "../ui/copy.ts";
 import type {
   ProjectPanelBindingPort,
   ProjectPanelReference,
   ProjectPanelReferences,
   ProjectSessionId,
 } from "./types.ts";
+
+function controllerCopy() {
+  return projectDocumentCopy(typeof document === "undefined" ? undefined : document);
+}
 
 function mainSession(detail: ProjectDetail): ProjectSessionRecord {
   const session = detail.sessions.find(
@@ -49,8 +54,9 @@ export function projectCarrierIdentity(session: ProjectSessionRecord): string {
 }
 
 export function unavailableReason(source: ProjectUnavailableSource): string {
-  return source.kind === "deleted" ? "来源会话已删除。"
-    : source.kind === "deleting" ? "来源会话删除处理中。" : "来源会话删除部分完成，原聊天不可读取。";
+  const copy = controllerCopy();
+  return source.kind === "deleted" ? copy("project.sources.deleted")
+    : source.kind === "deleting" ? copy("project.sources.deleting") : copy("project.sources.partial");
 }
 
 /** Owns one exact reference through retirement and its committed Provider occurrences. */
@@ -122,9 +128,9 @@ export class ProjectReferenceManager {
     executionSessionId?: ProjectSessionId,
   ): ProjectPanelReferences {
     this.applySourceInvalidations(detail);
-    if (detail.project.sourceLifecycle !== undefined) throw new Error("项目正在删除或已删除，只能查看处理结果。");
+    if (detail.project.sourceLifecycle !== undefined) throw new Error(controllerCopy()("controller.projectDeletingOnlyResults"));
     const main = mainSession(detail);
-    if (this.unavailableSources.has(main.hostSessionId)) throw new Error("项目主会话来源已不可用。");
+    if (this.unavailableSources.has(main.hostSessionId)) throw new Error(controllerCopy()("controller.mainSessionUnavailable"));
     const candidate = executionSession(detail, executionSessionId);
     const execution = candidate !== undefined && !this.unavailableSources.has(candidate.hostSessionId) ? candidate : undefined;
     const projectReadOnly = detail.project.archived || detail.pendingRestores?.some(item => item.scope === "project") === true;

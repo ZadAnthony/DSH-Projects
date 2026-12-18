@@ -46,3 +46,9 @@ export interface MainAdmissionLease {
 export type MainCarrierSwitchResult =
   | { readonly kind: 'committed'; readonly hostSessionId: string; readonly activated: boolean }
   | { readonly kind: 'stale' | 'failed'; readonly reason: string }
+
+/** Auditable reason why continuity gating skipped invoking the Session Manager Bot. */
+export type ContinuityGatingSkipReason =
+  | 'newly_handed_off_first_turn'
+  | 'low_utilization_cadence'
+  | 'first_turn_single_carrier'

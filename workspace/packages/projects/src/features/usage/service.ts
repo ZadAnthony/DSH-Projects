@@ -84,18 +84,35 @@ export class ProjectUsageService {
     for (const gap of lineageGaps) if (gap.sessionId !== undefined && gap.code !== 'duplicate-binding') {
       sessionGaps.set(gap.sessionId, (sessionGaps.get(gap.sessionId) ?? 0) + 1)
     }
-    for (const binding of unique.values()) {
+    const uniqueBindings = [...unique.values()]
+    const scannedSources = new Array<NativeUsageRead>(uniqueBindings.length)
+    const USAGE_SCAN_CONCURRENCY = 8
+    let scanCursor = 0
+    const workerCount = Math.min(USAGE_SCAN_CONCURRENCY, uniqueBindings.length)
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        signal?.throwIfAborted()
+        const index = scanCursor++
+        if (index >= uniqueBindings.length) return
+        const binding = uniqueBindings[index]!
+        const observedAt = this.now()
+        let source: NativeUsageRead
+        try { source = await this.ports.readSession(binding.hostSessionId, binding.expectedHeader, signal) }
+        catch { signal?.throwIfAborted(); source = { kind: 'unavailable', hostSessionId: binding.hostSessionId, observedAt, reason: 'unreadable' } }
+        signal?.throwIfAborted()
+        if (source.hostSessionId !== binding.hostSessionId) {
+          source = { kind: 'unavailable', hostSessionId: binding.hostSessionId, observedAt, reason: 'invalid-log' }
+        }
+        scannedSources[index] = source
+      }
+    }))
+    signal?.throwIfAborted()
+    for (let index = 0; index < uniqueBindings.length; index++) {
       signal?.throwIfAborted()
+      const binding = uniqueBindings[index]!
+      const source = scannedSources[index]!
       const sessionUnknownSources = sessionGaps.get(binding.id) ?? 0
       sessionGaps.delete(binding.id)
-      const observedAt = this.now()
-      let source: NativeUsageRead
-      try { source = await this.ports.readSession(binding.hostSessionId, binding.expectedHeader, signal) }
-      catch { signal?.throwIfAborted(); source = { kind: 'unavailable', hostSessionId: binding.hostSessionId, observedAt, reason: 'unreadable' } }
-      signal?.throwIfAborted()
-      if (source.hostSessionId !== binding.hostSessionId) {
-        source = { kind: 'unavailable', hostSessionId: binding.hostSessionId, observedAt, reason: 'invalid-log' }
-      }
       if (source.kind === 'unavailable') {
         missingSources += 1
         gaps.push({ code: source.reason === 'invalid-log' ? 'invalid-log' : 'unreadable', sessionId: binding.id,

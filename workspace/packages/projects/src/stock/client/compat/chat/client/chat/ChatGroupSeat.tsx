@@ -5,7 +5,7 @@ import {
   IconChevronUpOutlineRegular, IconCodeOutlineRegular, IconEditOutlineRegular, IconGlobeOutlineRegular,
   IconPlanOutlineRegular, IconQuestionOutlineRegular, IconSearchOutlineRegular, IconSparkleRegular,
   IconThinkOutlineRegular, IconContextInjectionOutlineRegular, TextShimmer,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { GroupKey, NodeReference } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ProcessActivity } from '../contract/process-groups.ts'
 import type { ChatStoreState } from '../contract/store.ts'
@@ -171,9 +171,11 @@ export const ChatGroupSeat = memo(function ChatGroupSeat({ groupKey, useChatGrou
   if (members === undefined) return null
   const classes = [css.body, !grouped ? css.expandedBody : '',
     grouped && edges.canScrollUp ? css.fadeTop : '', grouped && edges.canScrollDown ? css.fadeBottom : '']
+  const groupFlowKey = props.anchorPrefix === undefined ? groupKey : `${props.anchorPrefix}${groupKey}`
+  const groupAnchorKey = props.anchorPrefix === undefined ? `group:${groupKey}` : `${props.anchorPrefix}group:${groupKey}`
   return (
     <div ref={rootRef} className={css.root} data-chat-group-key={groupKey}
-      data-chat-flow-key={groupKey} data-chat-anchor-key={`group:${groupKey}`} data-chat-turn={turn}
+      data-chat-flow-key={groupFlowKey} data-chat-anchor-key={groupAnchorKey} data-chat-turn={turn}
       data-chat-paging-anchor={grouped && !open || undefined}
       data-step-process data-group-expanded-mode={!grouped || undefined}>
       <div hidden={!grouped}>

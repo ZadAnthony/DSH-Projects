@@ -1,10 +1,12 @@
-import { ProjectNativeToolExecutor } from '../stock/tools/index.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-compaction/types'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import { defineTool, type ToolDefinition, type ToolExecution, type ToolExecutionResult, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { estimateMessage } from '@deepseek-ai/dsh-token-meter/estimate'
+import { defineTool, ToolArgsError, type ToolDefinition, type ToolExecution, type ToolExecutionResult, type ToolRegistry, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { ProjectsCoreAccess } from '../core/core-access.ts'
 import { ProjectMemoryBatchOwner, type MemoryBatchRetryPolicy } from '../memory-bot/index.ts'
@@ -21,6 +23,9 @@ import type { MetadataSettlementWriter, ProjectStore } from '../records/records.
 import type { ProjectMembership, ProjectCarrierMembership, ProjectSnapshot } from '../records/records-types.ts'
 import type { RootWriteScope } from '../shared/metadata-files.ts'
 import { emitProjectObservability, hasProjectObservabilitySink, installProjectRoleHarness } from '../stock/request/harness.ts'
+import { bindProjectCarrierBotJob, withProjectBotJobContext } from '../stock/observability.ts'
+import { clearSessionSourceHandles, resolveSourceHandleInput, sessionSourceHandles } from '../sources/source-handles.ts'
+import { communicationSourceParameter } from '../communication/source-schema.ts'
 import type { ProjectInvocationPort } from '../stock/project-ports.ts'
 import type {} from '../stock/read/index.ts'
 import { MemoryPendingProjector } from '../memory-bot/projection.ts'
@@ -33,20 +38,26 @@ export { PROJECT_MEMORY_BOT_PROMPT } from '../prompts/catalog.generated.ts'
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'project-memory-batch': { kind: 'project-memory-batch'; projectId: string; batchId: string }
+    'project-memory-batch-prune': { readonly kind: 'project-memory-batch-prune'; readonly projectId: string }
   }
 }
 
 const RESULT_TOOL = 'project_memory_batch_result'
 const DEFAULT_MAX_STEPS = 32
 const DEFAULT_BATCH_TIMEOUT_MS = 90_000
+const MAX_RESULT_VALIDATION_REJECTIONS = 2
+export const MEMORY_BOT_SURFACE_PRUNE_THRESHOLD = 200
 /** 同一个集合同时约束实际执行与最终模型schema；late own-layer注册不能扩权。 */
 const BOT_TOOLS = new Set(['project_memory_list', 'project_memory_read', 'project_memory_source', 'project_memory_save', 'project_memory_withdraw', RESULT_TOOL])
 
-/** rc.3把可调用声明交给executor；执行限制继续由同一限定集合约束。 */
-class MemoryBotToolExecutor extends ProjectNativeToolExecutor {
-  constructor(ctx: Context, private readonly allowed: ReadonlySet<string>) { super(ctx) }
-  override describe(tools: readonly ToolDefinition[]) {
-    return super.describe(tools.filter(tool => this.allowed.has(tool.name)))
+/** 0.3.0-rc.3 把可调用声明交给根注册表；执行限制继续由同一限定集合约束。 */
+function createMemoryBotToolRegistry(allowed: ReadonlySet<string>): ToolRegistry {
+  const root = new NativeToolRegistry('projects-memory-bot')
+  return {
+    register: root.register.bind(root),
+    include: root.include.bind(root),
+    get: (name, scope) => allowed.has(name) ? root.get(name, scope) : undefined,
+    getAll: scope => root.getAll(scope).filter(tool => allowed.has(tool.name)),
   }
 }
 
@@ -74,9 +85,11 @@ interface ActiveBatch {
   writes: WriteFact[]
   declarations: BatchDeclaration[]
   invalid: boolean
+  resultRejections: number
+  lastRejectedResultKey?: string
   abortedByLimit?: 'max-steps' | 'timeout'
 }
-interface BotSlot { agent: Agent; membership: ProjectMembership; active?: ActiveBatch }
+interface BotSlot { agent: Agent; membership: ProjectMembership; active?: ActiveBatch; disposed?: boolean }
 
 export interface ProjectMemoryRuntimePorts {
   ensureBot(projectId: string): Promise<Agent>
@@ -89,6 +102,7 @@ export interface ProjectMemoryRuntimePorts {
   }
   readonly maxSteps?: number
   readonly batchTimeoutMs?: number
+  readonly surfacePruneThreshold?: number
   readonly retryPolicy?: MemoryBatchRetryPolicy
 }
 
@@ -103,12 +117,14 @@ export class ProjectMemoryRuntime {
   private readonly batchMeta = new Map<string, { readonly kind: 'explicit' | 'ordinary'; readonly startedAtMs: number; carrierId?: string }>()
   private readonly maxSteps: number
   private readonly batchTimeoutMs: number
+  private readonly surfacePruneThreshold: number
 
   constructor(private readonly ctx: Context, private readonly store: ProjectStore,
     private readonly core: ProjectsCoreAccess, private readonly memory: ProjectMemoryService,
     private readonly ports: ProjectMemoryRuntimePorts) {
     this.maxSteps = ports.maxSteps ?? DEFAULT_MAX_STEPS
     this.batchTimeoutMs = ports.batchTimeoutMs ?? DEFAULT_BATCH_TIMEOUT_MS
+    this.surfacePruneThreshold = ports.surfacePruneThreshold ?? MEMORY_BOT_SURFACE_PRUNE_THRESHOLD
     const port: MemoryBotCorePort = {
       resolveProject: async projectId => {
         const view = await core.forProject(projectId)
@@ -231,7 +247,8 @@ export class ProjectMemoryRuntime {
     this.bots.set(String(agent.id), slot)
     try {
       disposers.push(() => memorySurface.dispose())
-      disposers.push(agent.ctx.effect(() => () => { if (this.bots.get(String(agent.id)) === slot) this.bots.delete(String(agent.id)) }))
+      disposers.push(agent.ctx.effect(() => () => { slot.disposed = true; if (this.bots.get(String(agent.id)) === slot) this.bots.delete(String(agent.id)) }))
+      disposers.push(agent.ctx.tools.setRoot(createMemoryBotToolRegistry(tools)))
       disposers.push(installProjectRoleHarness(agent, {
         guard: exec => {
           if (!tools.has(exec.name)) return 'Memory Bot只可使用本批限定记忆及来源读取工具。'
@@ -254,7 +271,6 @@ export class ProjectMemoryRuntime {
           active.calls.set(exec.token, exec)
           return undefined
         },
-        executor: new MemoryBotToolExecutor(agent.ctx, tools),
         systemPromptSection: {
           name: `projects:memory-bot:${membership.session.id}`,
           order: agent.ctx.systemPrompt.getSectionOrder('TEAM_POLICY'),
@@ -288,11 +304,33 @@ export class ProjectMemoryRuntime {
           return { projectId: scope.project.id, actor: { kind: 'session', hostSessionId: scope.hostSessionId } }
         },
       }))
-      if (this.ports.sourceTools !== undefined) disposers.push(this.ports.sourceTools.install(agent, async exec => {
-        const scope = await this.core.forTool(exec, 'project_memory')
-        if (scope.project.id !== membership.project.id || scope.role !== 'memory' || scope.hostSessionId !== String(agent.id) || slot.active === undefined) throw new Error('当前Bot来源读取归属不可用。')
-        return { projectId: scope.project.id, actor: { kind: 'session', hostSessionId: scope.hostSessionId }, signal: exec.signal }
-      }))
+      if (this.ports.sourceTools !== undefined) {
+        disposers.push(this.ports.sourceTools.install(agent, async exec => {
+          const scope = await this.core.forTool(exec, 'project_memory')
+          if (scope.project.id !== membership.project.id || scope.role !== 'memory' || scope.hostSessionId !== String(agent.id) || slot.active === undefined) throw new Error('当前Bot来源读取归属不可用。')
+          return { projectId: scope.project.id, actor: { kind: 'session', hostSessionId: scope.hostSessionId }, signal: exec.signal }
+        }))
+        const historyTool = agent.ctx.tools.get('project_history', agent)
+        if (historyTool !== undefined) {
+          const sourceHandles = sessionSourceHandles(agent)
+          const params = historyTool.parameters as { properties?: Record<string, unknown> }
+          if (params.properties !== undefined && 'source' in params.properties) {
+            params.properties = { ...params.properties, source: communicationSourceParameter(true, true) }
+          }
+          const originalExecute = historyTool.execute
+          historyTool.execute = async (args, exec) => {
+            let nextArgs = args
+            if (args !== null && typeof args === 'object' && !Array.isArray(args) && 'source' in args && args.source !== undefined) {
+              const resolved = resolveSourceHandleInput((args as Record<string, unknown>).source, sourceHandles, 'source')
+              if (resolved !== (args as Record<string, unknown>).source) {
+                nextArgs = { ...(args as Record<string, unknown>), source: resolved }
+              }
+            }
+            const result = await originalExecute(nextArgs, exec)
+            return sourceHandles.annotateResult(result) as JsonValue
+          }
+        }
+      }
       disposers.push(agent.ctx.tools.register(defineTool({
         name: RESULT_TOOL, description: 'Report this frozen batch once per effective `request_id` (`applied` requires a matching save/withdraw in this run; `no-change` is valid after rereading prior saves). Report overall status even when `requests` is empty.',
         parameters: {
@@ -301,15 +339,39 @@ export class ProjectMemoryRuntime {
             request_id: { type: 'string', required: true }, status: { type: 'string', required: true, enum: ['applied', 'no-change', 'unresolved'] },
           } } },
         }, output: jsonOutputSpec(),
-        execute: async (args, exec) => { exec.concludeTurn(); return jsonValue(args) },
+        execute: async (args, exec) => {
+          const active = slot.active
+          if (active === undefined) throw new ToolArgsError(['No active Memory Bot batch to settle.'])
+          const declaration = readDeclaration(args as JsonValue)
+          if (declaration === undefined) {
+            active.callIds.delete(String(exec.callId))
+            throw new ToolArgsError(['Invalid project_memory_batch_result payload; provide status ("complete"|"no-change"|"unresolved") and requests array.'])
+          }
+          const issues = this.validateBatchResult(membership.project.id, active, declaration)
+          if (issues.length > 0) {
+            const payloadKey = JSON.stringify(declaration)
+            if (active.resultRejections < MAX_RESULT_VALIDATION_REJECTIONS && active.lastRejectedResultKey !== payloadKey) {
+              active.resultRejections += 1
+              active.lastRejectedResultKey = payloadKey
+              active.callIds.delete(String(exec.callId))
+              throw new ToolArgsError([
+                ...issues,
+                'Fix these issues (save/withdraw missing requests with matching request_ids or adjust request/overall status) and call project_memory_batch_result again.',
+              ])
+            }
+          }
+          exec.concludeTurn()
+          return jsonValue(args)
+        },
       })))
       disposers.push(agent.ctx.on('tools/result', (exec, result) => this.toolResult(slot, exec, result)))
     } catch (error) {
       for (const dispose of disposers.toReversed()) dispose()
+      clearSessionSourceHandles(agent)
       this.bots.delete(String(agent.id))
       throw error
     }
-    return () => { for (const dispose of disposers.toReversed()) dispose(); if (this.bots.get(String(agent.id)) === slot) this.bots.delete(String(agent.id)) }
+    return () => { slot.disposed = true; for (const dispose of disposers.toReversed()) dispose(); clearSessionSourceHandles(agent); if (this.bots.get(String(agent.id)) === slot) this.bots.delete(String(agent.id)) }
   }
 
   private async bot(projectId: string): Promise<Agent> {
@@ -461,9 +523,11 @@ export class ProjectMemoryRuntime {
     signal.throwIfAborted()
     if (slot.active !== undefined || agent.status !== 'idle') throw new Error('Memory Bot并未停稳，不能启动另一批。')
     pruneStaleBatchMessages(agent)
+    this.pruneSurfaceIfNeeded(slot)
     const message = createUserMessage({ source: { kind: 'project-memory-batch', projectId: project.projectId, batchId: input.frozen.batchId }, content: [{ type: 'text', text: JSON.stringify(memoryBatchForModel(input)) }] })
-    const active: ActiveBatch = { input, startSeq: Number(agent.session.seq), messageId: String(message.id), calls: new Map(), callIds: new Set(), writes: [], declarations: [], invalid: false }
+    const active: ActiveBatch = { input, startSeq: Number(agent.session.seq), messageId: String(message.id), calls: new Map(), callIds: new Set(), writes: [], declarations: [], invalid: false, resultRejections: 0 }
     slot.active = active
+    let durable = false
     const abort = () => agent.cancel({ kind: 'user' }, { keepInbox: false })
     signal.addEventListener('abort', abort, { once: true })
     const timeoutHandle = this.batchTimeoutMs > 0 && Number.isFinite(this.batchTimeoutMs)
@@ -473,28 +537,71 @@ export class ProjectMemoryRuntime {
       }, this.batchTimeoutMs)
       : undefined
     timeoutHandle?.unref?.()
+    const botJob = { kind: 'memory-bot' as const, batchId: input.frozen.batchId }
+    const unbindBotJob = bindProjectCarrierBotJob(String(agent.id), botJob)
     try {
-      agent.send(message, 'next-turn', true)
-      if (signal.aborted) abort()
-      await agent.whenIdle()
-      let durable = false
-      try {
-        durable = await this.ctx.sessions.flush(agent.session)
-        if (!durable) this.report(new Error('Memory Bot原生日志flush未确认。'))
-      } catch (error) { this.report(error) }
-      const events = agent.session.snapshotEvents(SessionLogOffset(active.startSeq))
-      const consumed = events.find(event => event.type === 'user/message' && String(event.data.id) === active.messageId)
-      const started = consumed === undefined ? undefined : events.findLast(event => event.type === 'turn/start' && event.seq < consumed.seq)
-      const ended = started?.type === 'turn/start' ? events.findLast(event => event.type === 'turn/end' && event.data.turn === started.data.turn) : undefined
-      const nativeReason = ended?.type === 'turn/end' ? ended.data.reason.kind : signal.aborted ? 'aborted' : 'interrupted'
-      const reason = active.abortedByLimit !== undefined && !signal.aborted ? 'error' : nativeReason
-      const outcome = this.outcome(project.projectId, active, reason)
-      return durable ? outcome : { ...outcome, processing: active.writes.length > 0 ? 'partial' : 'failed', completedRequestIds: [] }
+      return await withProjectBotJobContext(botJob, async () => {
+        agent.send(message, 'next-turn', true)
+        if (signal.aborted) abort()
+        await agent.whenIdle()
+        try {
+          durable = await this.ctx.sessions.flush(agent.session)
+          if (!durable) this.report(new Error('Memory Bot原生日志flush未确认。'))
+        } catch (error) { this.report(error) }
+        const events = agent.session.snapshotEvents(SessionLogOffset(active.startSeq))
+        const consumed = events.find(event => event.type === 'user/message' && String(event.data.id) === active.messageId)
+        const started = consumed === undefined ? undefined : events.findLast(event => event.type === 'turn/start' && event.seq < consumed.seq)
+        const ended = started?.type === 'turn/start' ? events.findLast(event => event.type === 'turn/end' && event.data.turn === started.data.turn) : undefined
+        const nativeReason = ended?.type === 'turn/end' ? ended.data.reason.kind : signal.aborted ? 'aborted' : 'interrupted'
+        const reason = active.abortedByLimit !== undefined && !signal.aborted ? 'error' : nativeReason
+        const outcome = this.outcome(project.projectId, active, reason)
+        return durable ? outcome : { ...outcome, processing: active.writes.length > 0 ? 'partial' : 'failed', completedRequestIds: [] }
+      })
     } finally {
+      unbindBotJob()
       if (timeoutHandle !== undefined) clearTimeout(timeoutHandle)
       signal.removeEventListener('abort', abort)
       pruneStaleBatchMessages(agent)
       if (slot.active === active) delete slot.active
+      if (this.pruneSurfaceIfNeeded(slot) && durable && !signal.aborted) {
+        try { await this.ctx.sessions.flush(agent.session) }
+        catch (error) { this.report(error) }
+      }
+    }
+  }
+
+  private pruneSurfaceIfNeeded(slot: BotSlot): boolean {
+    if (slot.disposed || slot.active !== undefined || slot.agent.status !== 'idle') return false
+    const session = slot.agent.session, nodes = session.surface.nodes
+    if (nodes.length <= this.surfacePruneThreshold) return false
+    const startIdx = session.eventAt(nodes[0]!)?.type === 'system/message' ? 1 : 0
+    if (nodes.length - startIdx < 2) return false
+    const shadowed = [...nodes.slice(startIdx)]
+    const startSeq = shadowed[0]!, endSeq = shadowed[shadowed.length - 1]!
+    let shadowedTokenCount = 0
+    for (const seq of shadowed) {
+      const event = session.eventAt(seq)
+      if (event === undefined) continue
+      const derived = session.deriveEventMessage(event)
+      if (derived !== null) shadowedTokenCount += estimateMessage(derived)
+    }
+    try {
+      session.append('compaction/prune', {
+        shadowedRange: { start: startSeq, end: endSeq },
+        shadowedSeqs: shadowed,
+        shadowedTokenCount,
+      })
+      session.append('user/message', createUserMessage({
+        source: { kind: 'project-memory-batch-prune', projectId: slot.membership.project.id },
+        content: [],
+      }), {
+        surfaceOp: { op: 'replace', startSeq, endSeq },
+        sourceEventSeqs: shadowed,
+      })
+      return true
+    } catch (error) {
+      this.ctx.logger.warn(`Memory Bot表面节点收敛跳过：${error instanceof Error ? error.message : String(error)}`)
+      return false
     }
   }
 
@@ -532,6 +639,73 @@ export class ProjectMemoryRuntime {
     return undefined
   }
 
+  private isRequestApplied(projectId: string, active: ActiveBatch, request: MemoryBatchInput['requests'][number]['request']): boolean {
+    const action = request.operation === 'withdraw' ? 'withdraw' : 'save'
+    // 关联来自本轮真实成功写动作；先前失败不否决后来合法成功的纠正。
+    return active.writes.some(write => {
+      const id = write.result.kind === 'saved' ? write.result.memory.id : write.result.kind === 'withdrawn' ? write.result.id : undefined
+      return write.toolSucceeded && write.requestIds.includes(request.requestId) && write.projectId === projectId && write.action === action && id !== undefined
+        && (write.result.kind !== 'saved' || write.result.memory.projectId === projectId)
+        && (write.memoryId === undefined || write.memoryId === id)
+        && (request.memoryId === undefined || request.memoryId === id && request.memoryId === write.memoryId)
+    })
+  }
+
+  private validateBatchResult(projectId: string, active: ActiveBatch, declaration: BatchDeclaration): string[] {
+    const issues: string[] = []
+    const expectedById = new Map(active.input.requests.map(item => [item.request.requestId, item.request]))
+    const counts = new Map<string, number>()
+    for (const item of declaration.requests) counts.set(item.request_id, (counts.get(item.request_id) ?? 0) + 1)
+
+    const duplicates = [...counts.entries()].filter(([, count]) => count > 1).map(([id]) => id)
+    if (duplicates.length > 0) {
+      issues.push(`Duplicate request_id entries in requests: ${duplicates.join(', ')} (report each active request_id exactly once).`)
+    }
+
+    const unknown = [...counts.keys()].filter(id => !expectedById.has(id))
+    if (unknown.length > 0) {
+      issues.push(`Unknown request_id values not in this active batch: ${unknown.join(', ')}.`)
+    }
+
+    const missing = [...expectedById.keys()].filter(id => !counts.has(id))
+    if (missing.length > 0) {
+      issues.push(`Missing active batch request_id entries: ${missing.join(', ')}.`)
+    }
+
+    const seen = new Set<string>()
+    const unresolvedIds: string[] = []
+    for (const item of declaration.requests) {
+      if (seen.has(item.request_id)) continue
+      seen.add(item.request_id)
+      const request = expectedById.get(item.request_id)
+      if (request === undefined) continue
+      const applied = this.isRequestApplied(projectId, active, request)
+      if (item.status === 'applied') {
+        if (!applied) {
+          const expectedAction = request.operation === 'withdraw' ? 'project_memory_withdraw' : 'project_memory_save'
+          const targetHint = request.memoryId === undefined ? '' : ` targeting memory_id "${request.memoryId}"`
+          issues.push(`request_id "${item.request_id}" is marked "applied" but has no matching succeeded ${expectedAction} write in this run carrying request_ids: ["${item.request_id}"]${targetHint}.`)
+        }
+      } else if (item.status === 'no-change') {
+        if (applied) {
+          issues.push(`request_id "${item.request_id}" is marked "no-change" but already has a matching succeeded write in this run; report it as "applied".`)
+        } else if (active.writes.some(write => write.retainedEffectAfterError && write.requestIds.includes(item.request_id))) {
+          issues.push(`request_id "${item.request_id}" has a retained write effect after an error and cannot be reported as "no-change"; report it as "unresolved".`)
+        }
+      } else if (item.status === 'unresolved') {
+        unresolvedIds.push(item.request_id)
+      }
+    }
+
+    if (declaration.status === 'no-change' && active.writes.some(write => write.result.kind === 'saved' || write.result.kind === 'withdrawn')) {
+      issues.push('Overall status "no-change" contradicts actual saved/withdrawn writes performed in this run; report status "complete" or "unresolved".')
+    }
+    if (declaration.status === 'complete' && unresolvedIds.length > 0) {
+      issues.push(`Overall status "complete" contradicts unresolved request_id(s): ${unresolvedIds.join(', ')}; report overall status "unresolved" or complete them first.`)
+    }
+    return issues
+  }
+
   private outcome(projectId: string, active: ActiveBatch, nativeReason: MemoryBatchRunResult['nativeReason']): MemoryBatchRunResult {
     const completedRequestIds: string[] = []
     const declaration = active.declarations.length === 1 ? active.declarations[0] : undefined
@@ -543,15 +717,7 @@ export class ProjectMemoryRuntime {
       const request = active.input.requests.find(value => value.request.requestId === item.request_id)?.request
       if (seen.has(item.request_id) || counts.get(item.request_id) !== 1 || request === undefined) { complete = false; continue }
       seen.add(item.request_id)
-      const action = request.operation === 'withdraw' ? 'withdraw' : 'save'
-      // 关联来自本轮真实成功写动作；先前失败不否决后来合法成功的纠正。
-      const applied = active.writes.some(write => {
-        const id = write.result.kind === 'saved' ? write.result.memory.id : write.result.kind === 'withdrawn' ? write.result.id : undefined
-        return write.toolSucceeded && write.requestIds.includes(item.request_id) && write.projectId === projectId && write.action === action && id !== undefined
-          && (write.result.kind !== 'saved' || write.result.memory.projectId === projectId)
-          && (write.memoryId === undefined || write.memoryId === id)
-          && (request.memoryId === undefined || request.memoryId === id && request.memoryId === write.memoryId)
-      })
+      const applied = this.isRequestApplied(projectId, active, request)
       if (item.status === 'no-change') {
         // 保留的错误调用效果不能单独变成完成凭据；不改变普通失败／未执行的无变化声明。
         if (!applied && active.writes.some(write => write.retainedEffectAfterError && write.requestIds.includes(item.request_id))) complete = false

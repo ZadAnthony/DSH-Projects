@@ -1,7 +1,8 @@
 /** Own adapter instances over one immutable host configuration generation. */
 import type { Context } from '@deepseek-ai/cordis'
 import { join } from 'node:path'
-import { assertUsableApiKey, LlmError, resolveImageAttachmentAccess, type LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { INVALID_CREDENTIAL_CODE, LlmError, resolveImageAttachmentAccess, type LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { normalizeApiKey, type ApiKeyRejection } from '@deepseek-ai/dsh-credentials'
 import { getOrCreateAnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import type { ProjectsProviderSnapshot } from '../host-ports.ts'
@@ -13,6 +14,16 @@ import { PiAiAdapter } from './pi/adapter.ts'
 import { resolveProfiles, type PiAiProviderProfile } from './pi/config.ts'
 import { credentialStoreFrom, authContextFrom } from './pi/auth.ts'
 import type { Api, Model } from './provider-sdk/index.js'
+
+export function assertUsableApiKey(raw: string, owner: string, ref: string): string {
+  const checked = normalizeApiKey(raw)
+  if (checked.ok) return checked.value
+  const defect: Record<ApiKeyRejection, string> = {
+    empty: `is blank; set ${ref} to the raw key (the web Models page writes it) or export it in the launching environment`,
+    illegalCharacters: `contains characters no HTTP header can carry; set ${ref} to the raw key alone (the web Models page writes it)`,
+  }
+  throw new LlmError(`${owner}: the API key resolved from ${ref} ${defect[checked.reason]}`, INVALID_CREDENTIAL_CODE)
+}
 
 export interface ProjectsBoundAdapter { readonly adapter: LlmAdapter; readonly routes: readonly string[] }
 export function createProjectsBoundAdapter(ctx: Context, snapshot: ProjectsProviderSnapshot, isCurrent: () => boolean): ProjectsBoundAdapter {
@@ -47,6 +58,7 @@ export function createProjectsBoundAdapter(ctx: Context, snapshot: ProjectsProvi
     resolveUserId: () => getOrCreateAnonymousUserId(), resolveFiles: () => files,
     resolveAttachments: () => ctx.get('attachments'), resolveImageAccess: imageAccess,
     prepareExtensions: request => ctx.get('deepseekLlmApiExtensions')?.prepare(request) ?? Promise.resolve({ fields: {}, accept: () => Promise.resolve() }),
+    resolveHeaders: request => ctx.get('deepseekLlmApiExtensions')?.headers(request) ?? {},
     onReplayDegrade: detail => ctx.logger.warn(`projects model replay unavailable for ${detail.provider}/${detail.model}: ${detail.reason}`),
     onExtensionsOmitted: detail => ctx.logger.warn(`projects model request extensions omitted for ${detail.provider}/${detail.model}: ${detail.fields.join(', ')}`),
     onExtensionsUnaccepted: detail => ctx.logger.warn(`projects model request extension acceptance failed for ${detail.provider}/${detail.model}: ${String(detail.error)}`),

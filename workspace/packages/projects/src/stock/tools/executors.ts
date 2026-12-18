@@ -21,124 +21,262 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Adapted from DeepSeek DSH 38a6a5c965aa99ab525161efb7cc5cf1fe62fced
-packages/core/tool-executor-ptc/src/index.ts
+Adapted from DeepSeek DSH 181d6850adc0aee018af2e4d66def7f42f23e3be
+packages/core/tool-registry-ptc/src/index.ts
 */
-/** Scoped rc.3 executors with Projects' streaming durability boundary. */
+/** Scoped 0.3.0-rc.3 tool registries with Projects' streaming durability boundary. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { NativeToolExecutor } from '@deepseek-ai/dsh-tool-executor-native'
-import { renderToolsSdk, renderToolsSdkPy, CodeResetFailedError, Config as PtcConfig } from '@deepseek-ai/dsh-tool-executor-ptc'
-import { createRunCodeTool, requirePtcRuntime } from '@deepseek-ai/dsh-tool-executor-ptc/src/ptc.ts'
-import { PtcCalls } from '@deepseek-ai/dsh-tool-executor-ptc/src/ptc-calls.ts'
-import { RUN_CODE_NAME, ToolNotFoundError, projectToolSchema, type ToolBatchInput, type ToolBatchResult, type ToolExecutor, type ToolDefinition, type ToolPromptSection } from '@deepseek-ai/dsh-tools'
-import { ToolExecutionPipeline, executeToolBatch, toolErrorMessage, type ScheduledToolPreparation } from '@deepseek-ai/dsh-tools/pipeline'
-import type { ToolExecutionInput } from '@deepseek-ai/dsh-tools'
-import { bindProjectToolToken, ProjectToolRuntime } from './runtime.ts'
-import { executeProjectToolBatch } from './batch.ts'
-import { PROJECT_STREAM_TOOL_BATCH, isProjectStreamingToolBatch, type ProjectStreamingToolBatchInput, type ProjectStreamingToolBatchResult } from './protocol.ts'
+import { errorMessage } from '@deepseek-ai/dsh-error'
+import type { PtcRuntime } from '@deepseek-ai/dsh-ptc-runtime'
+import type { ScopeKey } from '@deepseek-ai/dsh-scope'
+import type { ToolProviderResult } from '@deepseek-ai/dsh-system-prompt'
+import { Config as NativeConfig, NativeToolRegistry } from '@deepseek-ai/dsh-tool-registry-native'
+import {
+  CodeResetFailedError,
+  Config as PtcConfig,
+  renderToolsSdk,
+  type PtcToolRegistryOptions,
+} from '@deepseek-ai/dsh-tool-registry-ptc'
+import { createRunCodeTransport, requirePtcRuntime, requireRuntimeLanguage } from '@deepseek-ai/dsh-tool-registry-ptc/src/ptc.ts'
+import { PtcCalls } from '@deepseek-ai/dsh-tool-registry-ptc/src/ptc-calls.ts'
+import {
+  RUN_CODE_NAME,
+  projectToolSchema,
+  type ToolDefinition,
+  type ToolRegistry,
+  type ToolStep,
+} from '@deepseek-ai/dsh-tools'
+import { ToolEntries } from '@deepseek-ai/dsh-tools/pipeline'
+import { ProjectExecutionPipeline } from './runtime.ts'
 
-class ProjectExecutionPipeline extends ToolExecutionPipeline {
-  override async prepare(input: ToolExecutionInput): Promise<ScheduledToolPreparation> {
-    const prepared = await super.prepare(input)
-    // A cancelled/invalid call may bypass pre-execute; it still has a real
-    // just-appended root/start fact and receives an authoritative final record.
-    bindProjectToolToken(prepared.exec)
-    return prepared
-  }
+const PTC_ONLY_INSTRUCTION = `\`${RUN_CODE_NAME}\` is the only tool you can call directly — a tool call naming any other tool fails. Reach every tool the SDK declares below from inside the program.`
+
+const offersBinding = Symbol('PTC SDK binding lookup')
+interface ProgramTool extends ToolDefinition {
+  [offersBinding]?: (definition: ToolDefinition, agent: Agent) => boolean
 }
 
-export class ProjectNativeToolExecutor extends NativeToolExecutor {
-  private readonly projectPipeline: ProjectExecutionPipeline
-  constructor(ctx: Context, private readonly projectMaxParallel: () => number = () => 10) {
-    super(ctx, projectMaxParallel)
-    this.projectPipeline = new ProjectExecutionPipeline(ctx)
+/** Whether an entry is `definition` or was derived from it through `origin`. */
+function derivesFrom(entry: ToolDefinition | undefined, definition: ToolDefinition): boolean {
+  for (let current = entry; current !== undefined; current = current.origin) {
+    if (current === definition) return true
   }
-  override execute(input: ProjectStreamingToolBatchInput): Promise<ProjectStreamingToolBatchResult>
-  override execute(input: ToolBatchInput): Promise<ToolBatchResult>
-  override async execute(input: ToolBatchInput): Promise<ToolBatchResult | ProjectStreamingToolBatchResult> {
-    if (isProjectStreamingToolBatch(input)) {
-      const { persistence, acceptContext } = input[PROJECT_STREAM_TOOL_BATCH]
-      const result = await executeProjectToolBatch(input, this.projectPipeline, persistence, acceptContext, this.projectMaxParallel)
-      return { kind: 'projects-streamed', ...result }
+  return false
+}
+
+/**
+ * Native root registry for Projects. Preserves compatibility with role
+ * subclasses that filter or annotate tool definitions via `describe()` while
+ * returning stable `ToolDefinition` references so `ToolStep.declares()` holds.
+ */
+export class ProjectNativeToolExecutor extends NativeToolRegistry {
+  private readonly describedVariants = new WeakMap<ToolDefinition, Map<string, ToolDefinition>>()
+  private capturingDescribed: readonly ToolDefinition[] | undefined
+
+  constructor(_ctx?: Context, _projectMaxParallel?: () => number) {
+    super('projects-native-tool-registry')
+  }
+
+  describe(tools: readonly ToolDefinition[]): ToolProviderResult {
+    this.capturingDescribed = tools
+    return {
+      schemas: tools.map(definition => projectToolSchema(definition, false)),
+      knownNames: tools.map(definition => definition.name),
     }
-    return executeToolBatch(input, this.projectPipeline, this.projectMaxParallel)
+  }
+
+  override get(name: string, scope?: ScopeKey): ToolDefinition | undefined {
+    if (this.describe === ProjectNativeToolExecutor.prototype.describe) {
+      return super.get(name, scope)
+    }
+    return this.resolveDescribed(scope).find(tool => tool.name === name)
+  }
+
+  override getAll(scope?: ScopeKey): readonly ToolDefinition[] {
+    if (this.describe === ProjectNativeToolExecutor.prototype.describe) {
+      return super.getAll(scope)
+    }
+    return this.resolveDescribed(scope)
+  }
+
+  private resolveDescribed(scope?: ScopeKey): readonly ToolDefinition[] {
+    const base = super.getAll(scope)
+    const baseByName = new Map(base.map(tool => [tool.name, tool]))
+    this.capturingDescribed = undefined
+    this.describe(base)
+    const captured = this.capturingDescribed as readonly ToolDefinition[] | undefined
+    this.capturingDescribed = undefined
+    if (captured === undefined) return base
+    return captured.map((candidate) => {
+      const original = baseByName.get(candidate.name)
+      if (original === undefined || candidate === original || candidate.execute !== original.execute) {
+        return candidate
+      }
+      let variants = this.describedVariants.get(original)
+      if (variants === undefined) {
+        variants = new Map()
+        this.describedVariants.set(original, variants)
+      }
+      const key = candidate.description
+      const existing = variants.get(key)
+      if (existing !== undefined) return existing
+      const stable: ToolDefinition = { ...candidate, origin: original }
+      variants.set(key, stable)
+      return stable
+    })
   }
 }
 
 /**
- * Derived from the rc.3 PTC provider composition. The exported official
- * transport factory and PtcCalls own program execution and nested dispatch.
- * Only root batch settlement is replaced by the existing Projects writer.
+ * Derived from the 0.3.0-rc.3 `PtcToolRegistry`. The official transport
+ * factory and `PtcCalls` own program execution and nested dispatch, using
+ * `ProjectExecutionPipeline` so every nested call retains Projects' token
+ * binding and durability barrier.
  */
-export class ProjectPtcExecutor implements ToolExecutor {
-  readonly sections: readonly ToolPromptSection[]
+export class ProjectPtcExecutor implements ToolRegistry {
+  static readonly Config = PtcConfig
+
+  private readonly bindingEntries: ToolEntries
+  private readonly stepBindings = new WeakMap<ToolStep, ReadonlyMap<string, ToolDefinition>>()
   private readonly pipeline: ProjectExecutionPipeline
   private readonly calls: PtcCalls
-  private readonly config: PtcConfig
-  private transport: ToolDefinition | undefined
-  constructor(private readonly ctx: Context, config: Partial<PtcConfig> = {}, private readonly maxParallel: () => number = () => 10) {
-    this.config = PtcConfig(config)
-    this.sections = [
-      { name: 'tools:ptc-only', order: ctx.systemPrompt.getSectionOrder('PTC_ONLY'), interpolate: false,
-        text: `\`${RUN_CODE_NAME}\` is the only tool you can call directly — a tool call naming any other tool fails. Reach every tool the SDK declares below from inside the program.` },
-      { name: 'tools:sdk', order: ctx.systemPrompt.getSectionOrder('TOOLS_SDK'), interpolate: false,
-        text: tools => {
-          const runtime = requirePtcRuntime(ctx)
-          const schemas = tools.map(definition => ({ ...projectToolSchema(definition, false), output: definition.output.schema }))
-          return runtime.language === 'typescript' ? renderToolsSdk(schemas, runtime.programFormat) : renderToolsSdkPy(schemas)
-        } },
-    ]
+  private readonly entry: ProgramTool
+  private readonly options: PtcToolRegistryOptions
+
+  constructor(
+    private readonly ctx: Context,
+    optionsOrConfig: Partial<PtcToolRegistryOptions> | Partial<PtcConfig> = {},
+  ) {
+    const options: PtcToolRegistryOptions = 'name' in optionsOrConfig && typeof optionsOrConfig.name === 'string'
+      ? optionsOrConfig as PtcToolRegistryOptions
+      : { name: RUN_CODE_NAME, config: optionsOrConfig as Partial<PtcConfig>, host: 'bound' }
+    this.options = options
+    const runtime: PtcRuntime | undefined = options.runtime === undefined ? undefined : requireRuntimeLanguage(options.runtime)
+    const config = PtcConfig(options.config ?? {})
+    const name = options.name
+    this.bindingEntries = new ToolEntries(`PTC registry "${name}"`)
     this.calls = new PtcCalls(ctx)
-    const tools = ctx.tools
     this.pipeline = new ProjectExecutionPipeline(ctx, {
-      get: (name, scope, toolSet) => name === RUN_CODE_NAME ? this.requireTransport() : tools.executable(name, scope, toolSet),
-      reject: (name, nested) => !nested && name !== RUN_CODE_NAME
-        ? new ToolNotFoundError(name, `only \`${RUN_CODE_NAME}\` is callable directly — call \`${name}\` from inside a \`${RUN_CODE_NAME}\` program instead`)
-        : undefined,
+      get: (called, scope, toolStep) => this.binding(called, scope, toolStep),
     })
+    this.entry = createRunCodeTransport(ctx, this.pipeline, config, this.calls, {
+      name,
+      ...options.description === undefined ? {} : { description: options.description },
+      ...options.host === undefined ? {} : { host: options.host },
+      runtime: runtime === undefined ? () => requirePtcRuntime(ctx) : () => runtime,
+      sandboxMode: () => (runtime ?? ctx.get('ptcRuntime'))?.sandboxMode,
+      bindings: exec => this.bindings(exec.agent, exec.toolStep),
+      visible: agent => ctx.tools.getAll(agent).some((root: ProgramTool) =>
+        derivesFrom(root, this.entry) || root[offersBinding]?.(this.entry, agent) === true),
+    })
+    this.entry[offersBinding] = (definition, agent) => this.bindingEntries.get(definition.name, agent) === definition
   }
-  describe(_tools: readonly ToolDefinition[]) {
-    requirePtcRuntime(this.ctx)
-    return { schemas: [projectToolSchema(this.requireTransport(), false)], knownNames: [RUN_CODE_NAME] }
+
+  register(tool: ToolDefinition): () => void {
+    return this.bindingEntries.register(tool)
   }
-  execute(input: ProjectStreamingToolBatchInput): Promise<ProjectStreamingToolBatchResult>
-  execute(input: ToolBatchInput): Promise<ToolBatchResult>
-  async execute(input: ToolBatchInput): Promise<ToolBatchResult | ProjectStreamingToolBatchResult> {
-    if (isProjectStreamingToolBatch(input)) {
-      const { persistence, acceptContext } = input[PROJECT_STREAM_TOOL_BATCH]
-      const result = await executeProjectToolBatch(input, this.pipeline, persistence, acceptContext, this.maxParallel)
-      return { kind: 'projects-streamed', ...result }
-    }
-    return executeToolBatch(input, this.pipeline, this.maxParallel)
+
+  include(registry: Pick<ToolRegistry, 'get' | 'getAll'>): () => void {
+    return this.bindingEntries.include(registry)
   }
+
+  get(name: string): ToolDefinition | undefined {
+    return name === this.entry.name ? this.entry : undefined
+  }
+
+  getAll(): readonly ToolDefinition[] {
+    return [this.entry]
+  }
+
+  bindings(scope?: ScopeKey, toolStep?: ToolStep): readonly ToolDefinition[] {
+    return toolStep === undefined ? this.bindingEntries.resolveAll(scope) : [...this.declaredBindings(toolStep).values()]
+  }
+
+  declaredBy(toolStep: ToolStep | undefined): boolean {
+    return toolStep?.declarations.some(declared => derivesFrom(declared, this.entry)) === true
+  }
+
+  renderSdk(toolStep: ToolStep): string {
+    const runtime = this.options.runtime ?? requirePtcRuntime(this.ctx)
+    return renderToolsSdk(this.bindings(toolStep.agent, toolStep).map(definition => ({
+      ...projectToolSchema(definition, false),
+      output: definition.output.schema,
+    })), runtime.programFormat)
+  }
+
   async reset(agent: Agent): Promise<void> {
-    const runtime = requirePtcRuntime(this.ctx)
+    const runtime = this.options.runtime ?? requirePtcRuntime(this.ctx)
     if (!runtime.retainsState) throw new CodeResetFailedError('The PTC runtime does not retain an environment')
     try {
-      await this.calls.reset(agent.session.id, () => runtime.release(agent), () => {
-        agent.inject(createUserMessage({ content: [{ type: 'text', text: 'Program environment reset; retained variables cleared. Completed tool effects remain.' }], source: { kind: 'ptc-mode' } }))
-      })
+      await this.calls.reset(agent.session.id, () => runtime.release(agent))
     } catch (error) {
-      throw new CodeResetFailedError(`Program environment reset failed: ${toolErrorMessage(error)}. State may not be cleared; retry the host reset before running more code.`)
+      throw new CodeResetFailedError(`Program environment reset failed: ${errorMessage(error)}. State may not be cleared; retry the host reset before running more code.`)
     }
   }
-  private requireTransport(): ToolDefinition {
-    const tools = this.ctx.tools
-    if (!(tools instanceof ProjectToolRuntime)) throw new Error('Projects PTC executor requires the Projects tool registry')
-    this.transport ??= createRunCodeTool(this.ctx, this.pipeline, this.config, this.calls)
-    // The official definition resolves language/control getters against the
-    // current runtime. Decorate each lookup without freezing those getters.
-    return tools.decorate(this.transport)
+
+  mountRoot(): () => void {
+    const { ctx } = this
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const registry = this
+    return ctx.effect(function* () {
+      yield ctx.tools.setRoot(registry)
+      yield ctx.systemPrompt.section({
+        name: 'tools:ptc-only',
+        order: ctx.systemPrompt.getSectionOrder('PTC_ONLY'),
+        interpolate: false,
+        text: ({ toolStep }) => registry.declaredBy(toolStep) ? PTC_ONLY_INSTRUCTION : '',
+      })
+      yield ctx.systemPrompt.section({
+        name: 'tools:sdk',
+        order: ctx.systemPrompt.getSectionOrder('TOOLS_SDK'),
+        interpolate: false,
+        text: ({ toolStep }) => toolStep !== undefined && registry.declaredBy(toolStep) ? registry.renderSdk(toolStep) : '',
+      })
+    }, 'ptc-tool-registry.root')
+  }
+
+  private binding(name: string, scope: ScopeKey | undefined, toolStep: ToolStep | undefined): ToolDefinition | undefined {
+    const current = this.bindingEntries.get(name, scope)
+    if (current === undefined || toolStep === undefined) return current
+    return this.declaredBindings(toolStep).get(name) === current ? current : undefined
+  }
+
+  private declaredBindings(toolStep: ToolStep): ReadonlyMap<string, ToolDefinition> {
+    let declared = this.stepBindings.get(toolStep)
+    if (declared === undefined) {
+      declared = new Map(this.bindingEntries.resolveAll(toolStep.agent).map(definition => [definition.name, definition]))
+      this.stepBindings.set(toolStep, declared)
+    }
+    return declared
   }
 }
 
 export const ProjectsNativeToolExecutorPlugin = {
-  name: 'projects-native-tool-executor', inject: ['tools'],
-  apply(ctx: Context) { ctx.tools.setExecutor(new ProjectNativeToolExecutor(ctx)) },
+  name: 'native-tool-registry',
+  inject: ['tools'],
+  Config: NativeConfig,
+  apply(ctx: Context, config?: NativeConfig) {
+    const root = new ProjectNativeToolExecutor(ctx)
+    if (config?.allow === undefined) {
+      ctx.tools.setRoot(root)
+      return
+    }
+    const allowed = new Set(config.allow)
+    ctx.tools.setRoot({
+      register: root.register.bind(root),
+      include: root.include.bind(root),
+      get: (name, scope) => allowed.has(name) ? root.get(name, scope) : undefined,
+      getAll: scope => root.getAll(scope).filter(tool => allowed.has(tool.name)),
+    })
+  },
 }
+
 export const ProjectsPtcExecutorPlugin = {
-  name: 'projects-ptc-tool-executor', inject: ['tools', 'systemPrompt', 'ptcRuntime'], Config: PtcConfig,
-  apply(ctx: Context, config: PtcConfig) { ctx.tools.setExecutor(new ProjectPtcExecutor(ctx, config)) },
+  name: 'ptc-tool-registry',
+  inject: ['tools', 'systemPrompt', 'ptcRuntime'],
+  Config: PtcConfig,
+  apply(ctx: Context, config: PtcConfig) {
+    new ProjectPtcExecutor(ctx, { name: RUN_CODE_NAME, config, host: 'bound' }).mountRoot()
+  },
 }

@@ -23,6 +23,11 @@ export interface InstallProjectChatOptions {
   /** Resolve the actual work-role owner of the presented physical Session; absent for children and Bots. */
   readonly replySessionLinkSource?: ((hostSessionId: string) => ProjectReplyLinkSource | undefined) | undefined
   readonly renderCommunicationMessage?: (presentation: ProjectCommunicationMessagePresentation) => ReactNode
+  /** Flow-only mode for embedded read-only prior carriers inside the active Main ChatView. */
+  readonly flowOnly?: boolean
+  readonly onBeforeLoadOlder?: () => void
+  readonly onHasMoreChange?: (hasMore: boolean) => void
+  readonly onContentCommit?: () => void
 }
 export interface ProjectChatFocusRegistration {
   attach(root: HTMLElement, actions: { setTurnProcessOpen(turn: number, answerStep: number, open: boolean): void }): () => void
@@ -52,7 +57,11 @@ export function createProjectChatFocusRegistration(ctx: Context, binding: Sessio
       await frame(signal); await frame(signal)
       if (!root.isConnected || ctx.sessions.binding(binding.sessionId) !== binding) throw new Error('PROJECT_SOURCE_STALE: original Chat was replaced')
       const key = CSS.escape(target.nodeKey)
-      const row = root.querySelector<HTMLElement>(`[data-chat-node-key="${key}"]:not([data-chat-group-part="reasoning"])`)
+      const candidates = root.querySelectorAll<HTMLElement>(`[data-chat-node-key="${key}"]:not([data-chat-group-part="reasoning"])`)
+      const row = [...candidates].find(candidate => {
+        const prefix = candidate.closest('[data-project-continuity-prefix]')
+        return prefix === null || !root.contains(prefix)
+      }) ?? null
       if (row === null) throw new Error('PROJECT_SOURCE_FOCUS_FAILED: exact native row is not rendered')
       // Native Chat's Turn and step-group disclosures implement browser find through
       // beforematch. Reveal only the exact target's ancestors, through that same path.

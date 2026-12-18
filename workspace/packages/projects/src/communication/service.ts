@@ -127,6 +127,9 @@ export class CommunicationService {
           if (replyTo === undefined)
             throw communicationError('COMMUNICATION_REPLY_NOT_RECEIVED', 'The reply id is not an actual received communication in this work session');
         }
+        const targetSessionId = replyTo?.sender.sessionId ?? args.target_session_id!;
+        if (targetSessionId === access.sender.sessionId)
+          throw communicationError('COMMUNICATION_SELF_TARGET', 'Cannot send communication to its sender session');
       } catch (error) {
         return this.preparationFailure(access, source, operation, error, exec.signal);
       }

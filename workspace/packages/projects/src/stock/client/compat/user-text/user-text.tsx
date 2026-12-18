@@ -16,7 +16,7 @@
  */
 import type { ReactNode } from 'react'
 import clsx from 'clsx'
-import { ReferenceIconRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { ReferenceIconRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import css from './user-text.module.css'
 
 /** The wire form a session chip serializes to; label is the display text. */

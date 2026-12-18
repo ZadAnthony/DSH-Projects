@@ -1,4 +1,4 @@
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import { isDeepStrictEqual } from 'node:util'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -118,8 +118,9 @@ export function summarizeRetainedMemoryReads(projectId: string, events: readonly
       // A result closes this particular root even if a later call reuses its id.
       roots.delete(String(message.toolCallId))
       if (message.isError || invocation?.canonical === undefined) continue
-      const canonical = textOnly(invocation.canonical.content)
-      if (canonical === undefined || textOnly(message.content) === undefined) continue
+      const canonical = primaryText(invocation.canonical.content)
+      const displayed = primaryText(message.content)
+      if (canonical === undefined || displayed === undefined) continue
       const name = invocation.start.data.name
       let spans: ReadSpan[] = []
       if (name === 'project_memory_read') {
@@ -139,7 +140,7 @@ export function summarizeRetainedMemoryReads(projectId: string, events: readonly
         if (receipts.length > 0) spans = programSpans(invocation.canonical.value, canonical, receipts)
       }
       if (spans.length > 0) {
-        const segments = retainedSegments(canonical, textOnly(message.content)!)
+        const segments = retainedContentSegments(invocation.canonical.content, message.content, canonical, displayed)
         if (segments === undefined) continue
         const edits: DisplayEdit[] = [], complete: RetainedMemoryRead[] = [], occurrences: RetainedMemoryOccurrence[] = []
         for (const span of spans) {
@@ -178,10 +179,14 @@ export function retainedMemoryEvidenceFromFacts(results: readonly RetainedMemory
     project(id, seq, content, replace) {
       const result = selected(id, seq)
       if (result === undefined || nativeSourceDigest(content) !== result.contentDigest) return
-      const text = textOnly(content)
+      const text = primaryText(content)
       if (text === undefined) return
       const edits: Edit[] = []
+      let previousEnd = 0
       for (const edit of result.edits) {
+        if (!Number.isSafeInteger(edit.start) || !Number.isSafeInteger(edit.end)
+          || edit.start < previousEnd || edit.end < edit.start || edit.end > text.length) return
+        previousEnd = edit.end
         const replacement = replace(edit.read)
         if (replacement === undefined) continue
         let value = JSON.stringify(replacement)
@@ -190,7 +195,7 @@ export function retainedMemoryEvidenceFromFacts(results: readonly RetainedMemory
       }
       if (!edits.length) return
       const projected = applyEdits(text, edits)
-      return projected === text ? undefined : [{ type: 'text', text: projected }]
+      return projected === text ? undefined : [{ type: 'text', text: projected }, ...content.slice(1)]
     },
   }
 }
@@ -199,13 +204,17 @@ export function retainedMemoryEvidenceFromFacts(results: readonly RetainedMemory
 function programSpans(value: unknown, canonical: string, receipts: readonly Receipt[]): ReadSpan[] {
   const result: ReadSpan[] = [], output = record(value)
   if (!Array.isArray(output?.logs) || !output.logs.every(log => typeof log === 'string')) return result
-  const logs = output.logs as string[], joined = logs.join('\n')
+  const logs = output.logs as string[]
+  const joinedDirect = logs.join('')
+  const joinedNewline = logs.join('\n')
+  const useDirect = canonical.startsWith(joinedDirect) && !Object.hasOwn(output!, 'result')
+  const joined = useDirect ? joinedDirect : joinedNewline
   if (!canonical.startsWith(joined)) return result
   const append = (text: string, offset: number) => {
     result.push(...memorySpans(text, receipts).map(span => ({ ...span, start: span.start + offset, end: span.end + offset })))
   }
   let offset = 0
-  for (const log of logs) { append(log, offset); offset += log.length + 1 }
+  for (const log of logs) { append(log, offset); offset += log.length + (useDirect ? 0 : 1) }
   if (!Object.hasOwn(output!, 'result')) return result
   offset = joined.length + (joined.length > 0 ? 1 : 0)
   let rendered = canonical.slice(offset)
@@ -328,8 +337,22 @@ function retainedSegments(canonical: string, displayed: string): Segment[] | und
   return candidates.length === 1 ? candidates[0] : undefined
 }
 
-function textOnly(content: readonly ContentBlock[]): string | undefined {
-  return content.length === 1 && content[0]?.type === 'text' ? content[0].text : undefined
+function retainedContentSegments(
+  canonicalContent: readonly ContentBlock[],
+  displayedContent: readonly ContentBlock[],
+  canonical: string,
+  displayed: string,
+): Segment[] | undefined {
+  if (displayedContent.length === 1 && canonicalContent.length > 1
+    && canonicalContent.every((block): block is Extract<ContentBlock, { type: 'text' }> => block.type === 'text')) {
+    const merged = retainedSegments(canonicalContent.map(block => block.text).join(''), displayed)
+    if (merged !== undefined) return merged
+  }
+  return retainedSegments(canonical, displayed)
+}
+
+function primaryText(content: readonly ContentBlock[]): string | undefined {
+  return content.length > 0 && content[0]?.type === 'text' ? content[0].text : undefined
 }
 function record(value: unknown): RecordValue | undefined { return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as RecordValue : undefined }
 function equalJson(text: string, value: unknown): boolean { try { return isDeepStrictEqual(JSON.parse(text), value) } catch { return false } }

@@ -276,3 +276,25 @@ export interface ResolveProjectCommunicationFileRequest {
 export type ProjectCommunicationFile =
   | { readonly kind: 'available'; readonly path: string }
   | { readonly kind: 'unavailable'; readonly reason: string }
+
+export interface ProjectBackgroundBotStatus {
+  readonly projectId: string
+  readonly memoryBot: {
+    readonly lastStatus?: 'completed' | 'partial' | 'failed' | 'interrupted'
+    readonly lastError?: string
+    readonly pendingBatchCount: number
+    readonly quarantinedBatches: readonly {
+      readonly batchId: string
+      readonly kind: 'ordinary' | 'explicit'
+      readonly quarantinedAt: string
+      readonly failures: number
+      readonly error?: string
+    }[]
+  }
+  readonly sessionManager: {
+    readonly lastOutcome?: 'decided' | 'failed' | 'cancelled'
+    readonly lastAction?: string
+    readonly lastError?: string
+    readonly updatedAt?: number
+  }
+}

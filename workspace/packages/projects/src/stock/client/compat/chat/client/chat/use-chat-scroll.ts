@@ -20,11 +20,13 @@ export interface ChatScrollInput extends ChatNavigationInput {
 }
 
 interface ChatScrollState extends ChatReadingState {
-  readonly listRef: RefObject<HTMLDivElement>
-  readonly columnRef: RefObject<HTMLDivElement>
+  readonly listRef: RefObject<HTMLDivElement | null>
+  readonly columnRef: RefObject<HTMLDivElement | null>
   readonly busyTurn: number | null
   readonly navigateToTurn: ChatNavigation['navigateToTurn']
   readonly loadEarlier: ChatNavigation['loadEarlier']
+  readonly preparePrepend: ChatNavigation['preparePrepend']
+  readonly reconcilePrefix: () => void
   readonly returnToBottom: () => void
 }
 
@@ -129,10 +131,21 @@ export function useChatScroll(input: ChatScrollInput): ChatScrollState {
     reading.followTail()
   }, [navigation, reading])
 
+  const reconcilePrefix = useCallback(() => {
+    viewport.invalidate()
+    if (!navigation.contentCommitted()) {
+      if (reading.followingTail) reading.followTail()
+      else reading.refreshActiveTurn()
+    }
+    navigation.reconcile()
+  }, [viewport, navigation, reading])
+
   return {
     listRef, columnRef, ...state, busyTurn,
     navigateToTurn: navigation.navigateToTurn,
     loadEarlier: navigation.loadEarlier,
+    preparePrepend: navigation.preparePrepend,
+    reconcilePrefix,
     returnToBottom,
   }
 }

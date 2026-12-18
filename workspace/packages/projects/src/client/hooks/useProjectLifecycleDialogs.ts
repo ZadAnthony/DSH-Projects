@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -7,14 +8,14 @@ import {
   type MutableRefObject,
   type SetStateAction,
 } from "react";
-import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots";
+import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots/client";
 import type {
   ProjectDetail,
   ProjectLifecycleActionResult,
   ProjectSessionDeletionResult,
   ProjectSessionRecord,
 } from "../../public-types.ts";
-import type { ProjectsPanelActions } from "../controller.ts";
+import type { ProjectWatchInterruption, ProjectsPanelActions } from "../controller.ts";
 import type { DeletionTarget } from "../SessionDeletionResults.tsx";
 import type { ProjectListReadState } from "../list/ProjectListScreen.tsx";
 import type { Screen, SideView } from "./useWorkspaceLayout.ts";
@@ -46,8 +47,10 @@ export function useProjectLifecycleDialogs({
   screen,
   setScreen,
   projectDetail,
+  projectWatchInterruption,
   viewEpoch,
   listProjects,
+  getProject,
   setListRead,
   activate,
   watchProject,
@@ -71,8 +74,15 @@ export function useProjectLifecycleDialogs({
   readonly screen: Screen;
   readonly setScreen: Dispatch<SetStateAction<Screen>>;
   readonly projectDetail: ProjectDetail | undefined;
+  readonly projectWatchInterruption?: ProjectWatchInterruption | undefined;
   readonly viewEpoch: MutableRefObject<number>;
   readonly listProjects: ProjectsPanelActions["listProjects"];
+  readonly getProject?:
+    | ((
+        projectId: ProjectDetail["project"]["id"],
+        signal?: AbortSignal,
+      ) => Promise<ProjectDetail>)
+    | undefined;
   readonly setListRead: Dispatch<SetStateAction<ProjectListReadState>>;
   readonly activate: ProjectsPanelActions["activate"];
   readonly watchProject: ProjectsPanelActions["watchProject"];
@@ -97,11 +107,23 @@ export function useProjectLifecycleDialogs({
   readonly deleteProject: ProjectsPanelActions["deleteProject"];
   readonly t: Translate;
 }) {
-  const [renameDraft, setRenameDraft] = useState<RenameDraft>();
+  const [renameDraft, setRenameDraftState] = useState<RenameDraft>();
+  const renameDraftRef = useRef<RenameDraft | undefined>(undefined);
+  renameDraftRef.current = renameDraft;
+  // Resolve functional updaters synchronously so controlled inputs reading event.target.value
+  // inside an updater capture the live DOM value before React's restoreStateIfNeeded runs.
+  const setRenameDraft: Dispatch<SetStateAction<RenameDraft | undefined>> =
+    useCallback((next) => {
+      const resolved =
+        typeof next === "function" ? next(renameDraftRef.current) : next;
+      renameDraftRef.current = resolved;
+      setRenameDraftState(resolved);
+    }, []);
   const [renameBusy, setRenameBusy] = useState(false);
+  const renameOperation = useRef<symbol | undefined>(undefined);
   const [renameNotice, setRenameNotice] = useState("");
   const [lifecycleBusy, setLifecycleBusy] = useState(false);
-  const lifecycleOperation = useRef<symbol>();
+  const lifecycleOperation = useRef<symbol | undefined>(undefined);
   const [deletionConfirmation, setDeletionConfirmation] =
     useState<DeletionTarget>();
   const [archiveConfirmation, setArchiveConfirmation] =
@@ -115,15 +137,53 @@ export function useProjectLifecycleDialogs({
   useEffect(
     () => () => {
       lifecycleOperation.current = undefined;
+      renameOperation.current = undefined;
     },
     [],
   );
+
+  const finishRename = (operation: symbol | undefined): void => {
+    if (operation === undefined || renameOperation.current !== operation)
+      return;
+    renameOperation.current = undefined;
+    setRenameBusy(false);
+  };
 
   const finishLifecycle = (operation: symbol | undefined): void => {
     if (operation === undefined || lifecycleOperation.current !== operation)
       return;
     lifecycleOperation.current = undefined;
     setLifecycleBusy(false);
+  };
+
+  const removeDeletedFromListRead = (projectId: string): void => {
+    setListRead((current) =>
+      current.owner !== listProjects || current.projects === undefined
+        ? current
+        : {
+            ...current,
+            projects: current.projects.filter(
+              (project) => project.id !== projectId,
+            ),
+          },
+    );
+  };
+
+  const completeDeletedProjectReturn = async (
+    projectId: string,
+    notice?: string,
+  ): Promise<void> => {
+    removeDeletedFromListRead(projectId);
+    release();
+    resetLifecycleDialogs();
+    clearLifecycleFeedback();
+    resetSide();
+    setSettingsWindow(undefined);
+    const expectedEpoch = viewEpoch.current + 1;
+    await refreshList();
+    if (notice !== undefined && viewEpoch.current === expectedEpoch) {
+      setLifecycleNotice(notice);
+    }
   };
 
   // 先提交无聊天的结果视图，卸载旧 Provider 后才调用可能使来源失效的删除动作。
@@ -146,23 +206,13 @@ export function useProjectLifecycleDialogs({
                 sessionId: target.sessionId,
                 expectedRevision: target.expectedRevision,
               });
-        if (viewEpoch.current !== epoch) return;
         if (result.detail.project.sourceLifecycle?.kind === "deleted") {
-          setListRead((current) =>
-            current.owner !== listProjects || current.projects === undefined
-              ? current
-              : {
-                  ...current,
-                  projects: current.projects.filter(
-                    (project) => project.id !== target.projectId,
-                  ),
-                },
-          );
-          release();
-          await refreshList();
-          setLifecycleNotice(result.message);
+          removeDeletedFromListRead(target.projectId);
+          if (viewEpoch.current !== epoch) return;
+          await completeDeletedProjectReturn(target.projectId, result.message);
           return;
         }
+        if (viewEpoch.current !== epoch) return;
         watchProject(result.detail);
         if (result.detail.project.sourceLifecycle === undefined) {
           setScreen({
@@ -187,16 +237,100 @@ export function useProjectLifecycleDialogs({
   useEffect(() => {
     if (
       projectDetail?.project.sourceLifecycle?.kind !== "deleted" ||
-      lifecycleBusy ||
       (screen.kind !== "project" && screen.kind !== "deletion") ||
       screen.projectId !== projectDetail.project.id
     )
       return;
-    release();
-    resetSide();
-    setSettingsWindow(undefined);
-    void refreshList();
+    const deletedProjectId = projectDetail.project.id;
+    if (!lifecycleBusy) {
+      void completeDeletedProjectReturn(deletedProjectId);
+      return;
+    }
+    // Watch already confirmed durable deletion on disk; if the RPC response lags or drops,
+    // fall back to returning to the refreshed list instead of trapping the user on the result screen.
+    const timer = setTimeout(() => {
+      lifecycleOperation.current = undefined;
+      setLifecycleBusy(false);
+      void completeDeletedProjectReturn(
+        deletedProjectId,
+        t("project.deletion.deleted"),
+      );
+    }, 1000);
+    return () => {
+      clearTimeout(timer);
+    };
   }, [projectDetail, lifecycleBusy, screen]);
+
+  useEffect(() => {
+    if (
+      screen.kind !== "deletion" ||
+      projectDetail !== undefined ||
+      lifecycleBusy
+    )
+      return;
+    void refreshList();
+  }, [screen.kind, projectDetail, lifecycleBusy]);
+
+  // Read-only reconciliation when a project is already confirmed mid-deletion ("deleting")
+  // and either the watch stream dropped or the RPC failed/settled before terminal confirmation.
+  // Never retries deleteProject; only reads current store status via getProject.
+  useEffect(() => {
+    if (
+      getProject === undefined ||
+      screen.kind !== "deletion" ||
+      projectDetail?.project.id !== screen.projectId ||
+      projectDetail.project.sourceLifecycle?.kind !== "deleting"
+    )
+      return;
+    const watchDropped =
+      projectWatchInterruption?.projectId === screen.projectId;
+    if (lifecycleBusy && !watchDropped) return;
+    const projectId = screen.projectId;
+    const epoch = viewEpoch.current;
+    const abort = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async (): Promise<void> => {
+      try {
+        const fresh = await getProject(projectId, abort.signal);
+        if (abort.signal.aborted || viewEpoch.current !== epoch) return;
+        if (fresh.project.sourceLifecycle?.kind === "deleted") {
+          lifecycleOperation.current = undefined;
+          setLifecycleBusy(false);
+          await completeDeletedProjectReturn(
+            projectId,
+            t("project.deletion.deleted"),
+          );
+          return;
+        }
+        watchProject(fresh);
+        if (fresh.project.sourceLifecycle?.kind === "deleting") {
+          timer = setTimeout(() => {
+            void poll();
+          }, 2000);
+        }
+      } catch {
+        if (!abort.signal.aborted && viewEpoch.current === epoch) {
+          timer = setTimeout(() => {
+            void poll();
+          }, 2000);
+        }
+      }
+    };
+    timer = setTimeout(() => {
+      void poll();
+    }, 2000);
+    return () => {
+      abort.abort();
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [
+    getProject,
+    screen,
+    projectDetail?.project.id,
+    projectDetail?.project.sourceLifecycle?.kind,
+    projectWatchInterruption?.projectId,
+    lifecycleBusy,
+  ]);
 
   const beginDeletion = (target: DeletionTarget): void => {
     if (lifecycleOperation.current !== undefined) return;
@@ -206,6 +340,7 @@ export function useProjectLifecycleDialogs({
     setLifecycleNotice(undefined);
     setProjectLifecycleResult(undefined);
     setSettingsWindow(undefined);
+    resetLifecycleDialogs();
     resetSide();
     setReferenceRefresh(undefined);
     setScreen({ kind: "deletion", projectId: target.projectId });
@@ -226,18 +361,26 @@ export function useProjectLifecycleDialogs({
 
   const saveExecutionName = async (event: FormEvent): Promise<void> => {
     event.preventDefault();
-    if (renameDraft === undefined || renameBusy) return;
+    if (
+      renameDraft === undefined ||
+      renameBusy ||
+      renameOperation.current !== undefined
+    )
+      return;
     const title = renameDraft.title.trim();
     if (title === "") {
       setRenameNotice(t("p5.panel.executionNameRequired"));
       return;
     }
     const epoch = viewEpoch.current;
+    const operation = Symbol();
+    renameOperation.current = operation;
     setRenameBusy(true);
     setRenameNotice("");
     try {
       const result = await renameExecutionSession({ ...renameDraft, title });
-      if (epoch !== viewEpoch.current) return;
+      if (epoch !== viewEpoch.current || renameOperation.current !== operation)
+        return;
       watchProject(result.detail);
       setRenameNotice(result.message);
       if (result.kind === "renamed") {
@@ -257,10 +400,10 @@ export function useProjectLifecycleDialogs({
       }
     } catch (error) {
       console.error("[dsh-projects] session rename failed", error);
-      if (epoch === viewEpoch.current)
+      if (epoch === viewEpoch.current && renameOperation.current === operation)
         setRenameNotice(t("p5.panel.nameSaveUnconfirmed"));
     } finally {
-      if (epoch === viewEpoch.current) setRenameBusy(false);
+      finishRename(operation);
     }
   };
 
@@ -364,6 +507,7 @@ export function useProjectLifecycleDialogs({
   };
 
   const resetLifecycleDialogs = (): void => {
+    renameOperation.current = undefined;
     setRenameDraft(undefined);
     setRenameNotice("");
     setRenameBusy(false);

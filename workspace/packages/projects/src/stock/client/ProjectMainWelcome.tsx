@@ -1,6 +1,6 @@
 /** Projects-owned introduction above the resident native main-conversation input. */
 import { createContext, useContext, useId } from 'react'
-import { IconProjectAddOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconProjectAddOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import hero from './compat/input/client/skeleton/HeroShell.module.css'
 
 export const ProjectMainWelcomeContext = createContext<{ readonly projectName: string; readonly description: string } | undefined>(undefined)

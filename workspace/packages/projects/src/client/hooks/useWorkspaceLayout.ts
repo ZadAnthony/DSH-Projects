@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useLayoutEffect,
@@ -58,6 +59,37 @@ export interface ConversationCommitsState {
   readonly execution: ProjectPanelReferences | undefined;
 }
 
+const SELF_FOCUSING_SIDE_VIEWS: ReadonlySet<SideView> = new Set<SideView>([
+  "libraryFile",
+  "conversationFile",
+  "sources",
+  "history",
+  "historyRead",
+]);
+
+const READING_SIDE_VIEWS: ReadonlySet<SideView> = new Set<SideView>([
+  "libraryFile",
+  "conversationFile",
+  "historyRead",
+  "sources",
+  "boardSource",
+]);
+
+function isHiddenOrInert(element: HTMLElement): boolean {
+  return element.closest("[hidden], [inert], [aria-hidden='true']") !== null;
+}
+
+function isFocusableTarget(target: HTMLElement | undefined): target is HTMLElement {
+  return (
+    target !== undefined &&
+    target.isConnected &&
+    target !== document.body &&
+    target !== document.documentElement &&
+    !target.matches(":disabled") &&
+    !isHiddenOrInert(target)
+  );
+}
+
 /** A pending focus may use the native port only after the real editable DOM is present and visible. */
 function observeConversationInput(
   region: HTMLElement,
@@ -67,20 +99,11 @@ function observeConversationInput(
   let active = true;
   let observer: MutationObserver | undefined;
   const attempt = (): void => {
-    if (
-      !active ||
-      !current() ||
-      !region.isConnected ||
-      region.closest("[hidden], [inert], [aria-hidden='true']") !== null
-    )
+    if (!active || !current() || !region.isConnected || isHiddenOrInert(region))
       return;
     const input = [
       ...region.querySelectorAll<HTMLElement>("[contenteditable='true']"),
-    ].find(
-      (element) =>
-        element.isConnected &&
-        element.closest("[hidden], [inert], [aria-hidden='true']") === null,
-    );
+    ].find((element) => element.isConnected && !isHiddenOrInert(element));
     if (input === undefined) return;
     active = false;
     observer?.disconnect();
@@ -157,7 +180,7 @@ export function useWorkspaceLayout({
   const sideTabsId = useId();
   const conversationTabsId = useId();
 
-  const restoreFocus = useRef<RestoreFocusState>();
+  const restoreFocus = useRef<RestoreFocusState | undefined>(undefined);
   const mainRegion = useRef<HTMLElement>(null);
   const executionRegion = useRef<HTMLElement>(null);
   const executionListRegion = useRef<HTMLElement>(null);
@@ -168,13 +191,16 @@ export function useWorkspaceLayout({
   const sideRegion = useRef<HTMLDivElement>(null);
   const sideBack = useRef<HTMLButtonElement>(null);
   const libraryRegion = useRef<HTMLDivElement>(null);
-  const libraryOpener = useRef<HTMLElement>();
-  const libraryFocusSource = useRef<NativeProjectSource>();
+  const libraryOpener = useRef<HTMLElement | undefined>(undefined);
+  const libraryFocusSource = useRef<NativeProjectSource | undefined>(undefined);
   const sideOpeners = useRef<Partial<Record<SideView, HTMLElement>>>({});
-  const sideFocusRequest = useRef<{
-    readonly view: SideView;
-    readonly target?: HTMLElement;
-  }>();
+  const sideFocusRequest = useRef<
+    | {
+        readonly view: SideView;
+        readonly target?: HTMLElement;
+      }
+    | undefined
+  >(undefined);
 
   const [conversationCommits, setConversationCommits] =
     useState<ConversationCommitsState>({
@@ -216,16 +242,7 @@ export function useWorkspaceLayout({
   };
 
   useEffect(() => {
-    if (
-      overviewOpen &&
-      ![
-        "libraryFile",
-        "conversationFile",
-        "sources",
-        "history",
-        "historyRead",
-      ].includes(sideView)
-    )
+    if (overviewOpen && !SELF_FOCUSING_SIDE_VIEWS.has(sideView))
       overviewClose.current?.focus({ preventScroll: true });
   }, [overviewOpen, screen.kind]);
 
@@ -254,14 +271,9 @@ export function useWorkspaceLayout({
       sideView === "library"
         ? libraryRegion.current
         : sideBack.current ?? sideRegion.current;
-    (target?.isConnected &&
-    target !== document.body &&
-    target !== document.documentElement &&
-    !target.matches(":disabled") &&
-    target.closest("[hidden], [inert], [aria-hidden='true']") === null
-      ? target
-      : fallback
-    )?.focus({ preventScroll: true });
+    (isFocusableTarget(target) ? target : fallback)?.focus({
+      preventScroll: true,
+    });
   }, [overviewOpen, screen.kind, sideView]);
 
   useEffect(() => {
@@ -413,13 +425,7 @@ export function useWorkspaceLayout({
     focusConversationInput,
   ]);
 
-  const overviewReading = [
-    "libraryFile",
-    "conversationFile",
-    "historyRead",
-    "sources",
-    "boardSource",
-  ].includes(sideView);
+  const overviewReading = READING_SIDE_VIEWS.has(sideView);
   const overviewLayout = resolveOverviewLayout(
     workspaceSize.width,
     overviewReading ? readingPreferredWidth : overviewPreferredWidth,
@@ -429,12 +435,12 @@ export function useWorkspaceLayout({
     ? overviewLayout.conversationWidth
     : workspaceSize.width;
 
-  const closeOverview = (): void => {
+  const closeOverview = useCallback((): void => {
     setOverviewOpen(false);
     overviewTrigger.current?.focus({ preventScroll: true });
-  };
+  }, []);
 
-  const showAllExecutions = (): void => {
+  const showAllExecutions = useCallback((): void => {
     replyNavigation.current?.abort();
     setFeedbackFocus(undefined);
     restoreFocus.current = undefined;
@@ -442,15 +448,15 @@ export function useWorkspaceLayout({
     setShowExecutionList(true);
     setVisibleConversation("execution");
     setOverviewOpen(false);
-  };
+  }, [replyNavigation]);
 
-  const resetLayoutSide = (): void => {
+  const resetLayoutSide = useCallback((): void => {
     setSideView("sessions");
     setVisibleConversation("main");
     setShowExecutionList(false);
     executionListFocus.current = false;
     setFeedbackFocus(undefined);
-  };
+  }, []);
 
   return {
     sideTabsId,

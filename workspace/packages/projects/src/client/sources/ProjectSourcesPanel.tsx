@@ -1,22 +1,19 @@
-import { useMemo, type ReactNode } from "react";
-import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots";
+import type { ReactNode } from "react";
+import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots/client";
 import {
   Button,
   EmptyState,
   ErrorState,
   LoadingState,
-  MarkdownDelegateProvider,
-  MarkdownText,
   Tag,
 } from "../ui/index.ts";
-import { formatUiDate } from "../ui/date-format.ts";
+import { formatIsoDateTime, formatUiDate } from "../ui/date-format.ts";
 import type {
   ProjectDetail,
   ProjectNativeSourceRead,
   ProjectUnavailableSource,
 } from "../../public-types.ts";
 import type { NativeProjectSource } from "../../shared/source-types.ts";
-import { historyRecordReadingProjection } from "../../shared/history-display-summary.ts";
 
 type Translate = PropsLocale<"projects">["t"];
 
@@ -95,59 +92,14 @@ export function sourceInvalidation(
   );
 }
 
-function HistoryRecordText({
-  item,
-  t,
-}: {
-  readonly item: ProjectNativeSourceRead["items"][number];
-  readonly t: Translate;
-}): ReactNode {
-  const projection = useMemo(
-    () =>
-      historyRecordReadingProjection(
-        item.text,
-        {
-          sessionLink: t("project.history.sessionLink"),
-          incompleteReference: t("project.history.incompleteReference"),
-          image: t("project.history.imageAlternative"),
-        },
-        item.partial === true,
-      ),
-    [item.text, item.partial, t],
-  );
-  const labels = useMemo(
-    () => ({
-      code: {
-        copyLabel: t("p3.library.markdownCopy"),
-        copiedLabel: t("p3.library.markdownCopied"),
-      },
-      footnotes: t("p3.library.markdownFootnotes"),
-    }),
-    [t],
-  );
-  return (
-    <div className="dsh-projects__source-text" data-project-history-reading="">
-      {projection.textOnly ? (
-        projection.text
-      ) : (
-        <MarkdownDelegateProvider>
-          <MarkdownText text={projection.text} labels={labels} />
-        </MarkdownDelegateProvider>
-      )}
-    </div>
-  );
-}
-
 function SourceMetadata({
   item,
   detail,
   t,
-  recorded = false,
 }: {
   readonly item: ProjectNativeSourceRead["items"][number];
   readonly detail: ProjectDetail;
   readonly t: Translate;
-  readonly recorded?: boolean;
 }): ReactNode {
   const hostSessionId =
     item.nativeSource?.hostSessionId ?? item.bodySource?.hostSessionId;
@@ -157,21 +109,6 @@ function SourceMetadata({
       value.carriers?.some((carrier) => carrier.hostSessionId === hostSessionId),
   );
   const sender = sourceSender(item, detail);
-  if (recorded)
-    return (
-      <header className="dsh-projects__history-record-meta">
-        <strong>{session?.title ?? t("p3.history.originalConversation")}</strong>
-        <div className="dsh-projects__history-record-byline">
-          <span>{sourceRoleText(item, t)}</span>
-          <time dateTime={new Date(item.time).toISOString()}>
-            {formatUiDate(item.time, t)}
-          </time>
-          {sender !== undefined && (
-            <span>{t("project.history.sender", { value: sender })}</span>
-          )}
-        </div>
-      </header>
-    );
   return (
     <div className="dsh-projects__source-meta">
       {session !== undefined && (
@@ -183,7 +120,7 @@ function SourceMetadata({
       <span>
         {t(item.isTarget ? "project.sources.target" : "project.sources.context")}
       </span>
-      <time dateTime={new Date(item.time).toISOString()}>
+      <time dateTime={formatIsoDateTime(item.time)}>
         {formatUiDate(item.time, t)}
       </time>
       {sender !== undefined && (
@@ -197,62 +134,42 @@ function VisibleItems({
   items,
   detail,
   t,
-  recorded = false,
 }: {
   readonly items: readonly ProjectNativeSourceRead["items"][number][];
   readonly detail: ProjectDetail;
   readonly t: Translate;
-  readonly recorded?: boolean;
 }): ReactNode {
   return items.map((item) => {
+    const bodyRange = item.bodyRange;
     const bounded =
-      item.bodyRange !== undefined &&
-      (item.bodyRange.start > 0 || item.bodyRange.end < item.bodyRange.total);
+      bodyRange !== undefined &&
+      (bodyRange.start > 0 || bodyRange.end < bodyRange.total);
     return (
       <article
         key={`${item.seq}:${item.isTarget}:${item.kind}`}
         className="dsh-projects__source-item"
       >
-        <SourceMetadata
-          item={item}
-          detail={detail}
-          t={t}
-          recorded={recorded}
-        />
-        {item.partial &&
-          (recorded ? (
-            <p className="dsh-projects__history-record-notice" role="status">
-              {t(
-                item.recordPhase === "saved-prefix"
-                  ? "project.history.savedReplyFragment"
-                  : "project.history.partial",
-              )}
-            </p>
-          ) : (
-            <p className="dsh-projects__history-meta" role="status">
-              <Tag tone="warning">{t("project.history.partial")}</Tag>
-            </p>
-          ))}
-        {recorded ? (
-          <HistoryRecordText item={item} t={t} />
-        ) : (
-          <div className="dsh-projects__source-text">{item.text}</div>
+        <SourceMetadata item={item} detail={detail} t={t} />
+        {item.partial && (
+          <p className="dsh-projects__history-meta" role="status">
+            <Tag tone="warning">{t("project.history.partial")}</Tag>
+          </p>
         )}
-        {bounded && (
+        <div className="dsh-projects__source-text">{item.text}</div>
+        {bounded && bodyRange !== undefined && (
           <p className="dsh-projects__history-meta" role="status">
             {t("p3.history.bodyRange", {
-              start: String(item.bodyRange!.start + 1),
-              end: String(item.bodyRange!.end),
-              total: String(item.bodyRange!.total),
+              start: String(bodyRange.start + 1),
+              end: String(bodyRange.end),
+              total: String(bodyRange.total),
             })}
           </p>
         )}
-        {!recorded &&
-          (item.limitations ?? []).map((limitation) => (
-            <p key={limitation} className="dsh-projects__history-meta">
-              {limitation}
-            </p>
-          ))}
+        {(item.limitations ?? []).map((limitation) => (
+          <p key={limitation} className="dsh-projects__history-meta">
+            {limitation}
+          </p>
+        ))}
       </article>
     );
   });
@@ -287,58 +204,57 @@ export function ProjectSourcesPanel({
         />
       )}
       <div className="dsh-projects__record-list">
-        {state.reads.map(({ source, value }) => (
-          <article key={sourceKey(source)} className="dsh-projects__record">
-            {sourceInvalidation(detail, source.hostSessionId) !== undefined ? (
-              <ErrorState
-                inline
-                title={unavailableSourceText(
-                  sourceInvalidation(detail, source.hostSessionId)!.kind,
-                  t,
-                )}
-              />
-            ) : !value.resolved ? (
-              <ErrorState
-                inline
-                title={value.reason ?? t("project.sources.unresolved")}
-              />
-            ) : value.items.length === 0 ? (
-              <p className="dsh-projects__overview-value">
-                {t("project.sources.emptyNative")}
-              </p>
-            ) : (
-              <>
-                {value.partial && (
-                  <p className="dsh-projects__history-meta" role="status">
-                    <Tag tone="warning">{t("project.history.partial")}</Tag>
-                  </p>
-                )}
-                <VisibleItems items={value.items} detail={detail} t={t} />
-              </>
-            )}
-            {(value.limitations ?? []).map((limitation) => (
-              <p key={limitation} className="dsh-projects__history-meta">
-                {limitation}
-              </p>
-            ))}
-            {value.resolved &&
-              value.items.some((item) => item.isTarget) &&
-              onLocate !== undefined &&
-              sourceInvalidation(detail, source.hostSessionId) ===
-                undefined && (
-                <div className="dsh-projects__source-location">
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    type="button"
-                    onClick={() => onLocate(source, value)}
-                  >
-                    {t("p3.history.openOriginal")}
-                  </Button>
-                </div>
+        {state.reads.map(({ source, value }) => {
+          const invalidation = sourceInvalidation(detail, source.hostSessionId);
+          return (
+            <article key={sourceKey(source)} className="dsh-projects__record">
+              {invalidation !== undefined ? (
+                <ErrorState
+                  inline
+                  title={unavailableSourceText(invalidation.kind, t)}
+                />
+              ) : !value.resolved ? (
+                <ErrorState
+                  inline
+                  title={value.reason ?? t("project.sources.unresolved")}
+                />
+              ) : value.items.length === 0 ? (
+                <p className="dsh-projects__overview-value">
+                  {t("project.sources.emptyNative")}
+                </p>
+              ) : (
+                <>
+                  {value.partial && (
+                    <p className="dsh-projects__history-meta" role="status">
+                      <Tag tone="warning">{t("project.history.partial")}</Tag>
+                    </p>
+                  )}
+                  <VisibleItems items={value.items} detail={detail} t={t} />
+                </>
               )}
-          </article>
-        ))}
+              {(value.limitations ?? []).map((limitation) => (
+                <p key={limitation} className="dsh-projects__history-meta">
+                  {limitation}
+                </p>
+              ))}
+              {value.resolved &&
+                value.items.some((item) => item.isTarget) &&
+                onLocate !== undefined &&
+                invalidation === undefined && (
+                  <div className="dsh-projects__source-location">
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      type="button"
+                      onClick={() => onLocate(source, value)}
+                    >
+                      {t("p3.history.openOriginal")}
+                    </Button>
+                  </div>
+                )}
+            </article>
+          );
+        })}
       </div>
       {!state.loading && !state.failed && state.reads.length === 0 && (
         <EmptyState title={t("project.sources.empty")} />

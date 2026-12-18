@@ -42,8 +42,10 @@ export function SettingsShell<Id extends string>({ open, title, projectName, nav
       visibleNavigation?.querySelector<HTMLElement>('[aria-selected="true"], [aria-current="page"]')?.focus();
     }
   }, [narrow]);
+  const desktopNavId = (id: Id) => `${navigationId}-${id}-nav`;
   const tabId = (id: Id) => `${navigationId}-${id}-tab`;
   const panelId = (id: Id) => `${navigationId}-${id}-panel`;
+  const labelledById = (id: Id) => (narrow ? tabId(id) : desktopNavId(id));
   const tabItem = (item: SettingsNavigation<Id>) => ({ value: item.id, label: item.label,
     id: tabId(item.id), panelId: panelId(item.id) });
   return <Modal open={open} headless title={title} onClose={onClose} className="projects-ui__settings">
@@ -52,7 +54,7 @@ export function SettingsShell<Id extends string>({ open, title, projectName, nav
         <div className="projects-ui__settings-nav-title">{title}</div>
         {projectName !== undefined && <div className="projects-ui__settings-project-name">{projectName}</div>}
       </div>
-      <div className="projects-ui__settings-nav-list">{navigation.map(item => <button key={item.id} type="button"
+      <div className="projects-ui__settings-nav-list">{navigation.map(item => <button key={item.id} id={desktopNavId(item.id)} type="button"
         className="projects-ui__settings-nav-item" aria-current={item.id === activeId ? "page" : undefined}
         data-modal-autofocus={!narrow && item.id === activeId ? "" : undefined}
         data-active={item.id === activeId || undefined} onClick={() => { onNavigate(item.id); }}>
@@ -69,9 +71,9 @@ export function SettingsShell<Id extends string>({ open, title, projectName, nav
           items={[tabItem(navigation[0]), ...navigation.slice(1).map(tabItem)]} onChange={onNavigate} />
       </nav>
       {navigation.filter(item => item.id !== activeId).map(item => <div key={item.id} hidden
-        role="tabpanel" id={panelId(item.id)} aria-labelledby={tabId(item.id)} />)}
+        role="tabpanel" id={panelId(item.id)} aria-labelledby={labelledById(item.id)} />)}
       {/* Responsive navigation only changes presentation; keep one mounted draft/guard owner. */}
-      <div ref={body} className="projects-ui__settings-body" role="tabpanel" id={panelId(activeId)} aria-labelledby={tabId(activeId)}>{children}</div>
+      <div ref={body} className="projects-ui__settings-body" role="tabpanel" id={panelId(activeId)} aria-labelledby={labelledById(activeId)}>{children}</div>
       {footer !== undefined && <footer className="projects-ui__settings-footer">{footer}</footer>}
     </div>
   </Modal>;

@@ -27,6 +27,7 @@ interface Generation {
   readonly binding: SessionBinding
   readonly ready: Promise<void>
   readonly sources: Map<SessionRetainOptions['source'], number>
+  readonly facets: Map<string, number>
   readonly stopProjections: () => void
   releaseInteractions?: () => void
   references: number
@@ -91,11 +92,14 @@ export class ProjectSubagentSessions implements ISessions {
         this.list.set({ ...current, byId: { ...current.byId, [id]: { ...row, projectionValues: values } },
           projectionsBySession: { ...current.projectionsBySession, [id]: { values, state: 'ready', error: null } } })
       })
-      this.record = { native, scope, binding, ready: native.open(), sources: new Map(), stopProjections, references: 0, ended: false }
+      this.record = { native, scope, binding, ready: native.open(), sources: new Map(), facets: new Map(), stopProjections, references: 0, ended: false }
       if (!this.capture.readOnly) this.record.releaseInteractions = this.remote.retainInteractions(id)
     }
     const owned = this.record
-    owned.references++; owned.sources.set(options.source, (owned.sources.get(options.source) ?? 0) + 1); this.publish(owned)
+    const heldFacets = options.facets === undefined ? [] : Object.entries(options.facets).filter(([, value]) => value === true).map(([key]) => key)
+    owned.references++; owned.sources.set(options.source, (owned.sources.get(options.source) ?? 0) + 1)
+    for (const facet of heldFacets) owned.facets.set(facet, (owned.facets.get(facet) ?? 0) + 1)
+    this.publish(owned)
     let released = false, rejectReady: ((error: unknown) => void) | undefined
     const ready = new Promise<SessionBinding>((resolve, reject) => {
       rejectReady = reject
@@ -110,6 +114,10 @@ export class ProjectSubagentSessions implements ISessions {
       rejectReady?.(new DOMException('Child reference released', 'AbortError'))
       owned.references--; const count = (owned.sources.get(options.source) ?? 0) - 1
       if (count <= 0) owned.sources.delete(options.source); else owned.sources.set(options.source, count)
+      for (const facet of heldFacets) {
+        const next = (owned.facets.get(facet) ?? 0) - 1
+        if (next <= 0) owned.facets.delete(facet); else owned.facets.set(facet, next)
+      }
       this.publish(owned)
       if (owned.references !== 0 || owned.ended) return
       owned.ended = true; if (this.record === owned) this.record = undefined
@@ -125,7 +133,8 @@ export class ProjectSubagentSessions implements ISessions {
   }
   private publish(record: Generation): void {
     const retainedBy = Object.fromEntries(record.sources)
-    this.retainStore.set({ referenceCount: record.references, retainedBy })
+    const retainedFacets = record.facets.size === 0 ? undefined : Object.freeze(Object.assign(Object.create(null) as object, Object.fromEntries(record.facets))) as NonNullable<SessionRetainInfo['retainedFacets']>
+    this.retainStore.set({ referenceCount: record.references, retainedBy, ...(retainedFacets === undefined ? {} : { retainedFacets }) })
     const current = this.list.getSnapshot(), id = record.binding.sessionId
     this.list.set({ ...current, byId: { ...current.byId, [id]: { ...current.byId[id]!, retainedBy } } })
   }
@@ -141,7 +150,7 @@ export class ProjectSubagentSessions implements ISessions {
   scopeOf: ISessions['scopeOf'] = context => {
     const id = scopeOf(context), binding = this.record?.binding
     const filter = (context as Context & { readonly [Context.filter]?: unknown })[Context.filter]
-    return binding !== undefined && id === binding.sessionId && context.root === this.ctx.root && typeof filter === 'function'
+    return binding !== undefined && id === binding.sessionId && context[Context.root] === this.ctx[Context.root] && typeof filter === 'function'
       && filter === (binding.ctx as Context & { readonly [Context.filter]?: unknown })[Context.filter] ? id : undefined
   }
   sessionOf: ISessions['sessionOf'] = context => this.scopeOf(context) === this.record?.binding.sessionId ? this.record?.native : undefined

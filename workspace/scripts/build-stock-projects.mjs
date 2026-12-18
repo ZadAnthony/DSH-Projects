@@ -3,13 +3,259 @@
  */
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { existsSync, realpathSync } from 'node:fs'
+import { copyFile, cp, link, mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from 'node:fs/promises'
 import { createRequire, isBuiltin } from 'node:module'
 import { dirname, extname, isAbsolute, relative, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { getPluginDependenciesRoot, getStockRoot, linkStockModules, prepareStock, stockModule } from '../../scripts/stock-tools.mjs'
+import * as stockToolsModule from '../../scripts/stock-tools.mjs'
 import { linkProjectDependencies, projectDependencyInputs } from '../../scripts/project-dependencies.mjs'
 
+/**
+ * Strip unused raw `jsonSchema` literals from the browser-bundled copy of
+ * `lib/typert.remote-client.js` while preserving Zod `codec`/`strictCodec`
+ * factories and leaving the on-disk Node/SDK artifact untouched.
+ * `createTypertRemoteInfo` and the DSH client Gateway only require `mode`,
+ * `typeSymbol`, `create`, and optional `decode`/`encode`; both `NamedInput`
+ * and `ResultValue` handle absent `jsonSchema` gracefully.
+ */
+export function stripTypertClientJsonSchemas(code, tsLib) {
+  const sourceFile = tsLib.createSourceFile('typert.remote-client.js', code, tsLib.ScriptTarget.Latest, true)
+  const propertyName = property => {
+    if (!tsLib.isPropertyAssignment(property)) return undefined
+    if (tsLib.isIdentifier(property.name) || tsLib.isStringLiteral(property.name)) return property.name.text
+    return undefined
+  }
+  const removals = []
+  const visit = node => {
+    if (tsLib.isPropertyAssignment(node) && propertyName(node) === 'jsonSchema' && tsLib.isObjectLiteralExpression(node.parent)) {
+      const siblings = new Set(node.parent.properties.map(propertyName))
+      if (siblings.has('mode') && siblings.has('typeSymbol') && siblings.has('create')) {
+        let start = node.getStart(sourceFile)
+        let end = node.getEnd()
+        let after = end
+        while (after < code.length && /\s/.test(code[after])) after++
+        if (code[after] === ',') {
+          end = after + 1
+        } else {
+          let before = start - 1
+          while (before >= 0 && /\s/.test(code[before])) before--
+          if (code[before] === ',') start = before
+        }
+        removals.push({ start, end })
+        return
+      }
+    }
+    tsLib.forEachChild(node, visit)
+  }
+  visit(sourceFile)
+  if (removals.length === 0) return { code, strippedCount: 0, bytesRemoved: 0 }
+  removals.sort((a, b) => b.start - a.start)
+  let output = code
+  let bytesRemoved = 0
+  for (const { start, end } of removals) {
+    bytesRemoved += end - start
+    output = output.slice(0, start) + output.slice(end)
+  }
+  return { code: output, strippedCount: removals.length, bytesRemoved }
+}
+
+/**
+ * Normalize a host peer range so `@deepseek-ai/dsh*` matches `engines.dsh`
+ * and non-`dsh-*` peers preserve `>=` floor ranges instead of exact pins.
+ */
+export function nativePeerRange(name, versionOrRange, supportedDshRange) {
+  if (name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')) {
+    return supportedDshRange
+  }
+  const trimmed = String(versionOrRange).trim()
+  if (trimmed === '') throw new Error(`Empty peer version range for ${name}`)
+  if (/^[><=~^]/.test(trimmed)) return trimmed
+  return `>=${trimmed}`
+}
+
+/** Extract the npm package name (`@scope/pkg` or `pkg`) from a bare specifier. */
+export function normalizePackageName(specifier) {
+  if (specifier.startsWith('@')) {
+    const parts = specifier.split('/')
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : specifier
+  }
+  return specifier.split('/', 1)[0]
+}
+
+/**
+ * Collect static `import`/`export ... from` and string-literal `import(...)`/`require(...)`
+ * module specifiers from JavaScript source via the TypeScript AST parser.
+ */
+export function collectAstImportSpecifiers(code, fileName, tsLib) {
+  const sourceFile = tsLib.createSourceFile(fileName, code, tsLib.ScriptTarget.Latest, true)
+  const specifiers = []
+  const visit = node => {
+    if ((tsLib.isImportDeclaration(node) || tsLib.isExportDeclaration(node))
+      && node.moduleSpecifier && tsLib.isStringLiteralLike(node.moduleSpecifier)) {
+      specifiers.push(node.moduleSpecifier.text)
+    } else if (tsLib.isCallExpression(node)) {
+      if (node.expression.kind === tsLib.SyntaxKind.ImportKeyword) {
+        const arg = node.arguments[0]
+        if (arg && tsLib.isStringLiteralLike(arg)) specifiers.push(arg.text)
+      } else if (tsLib.isIdentifier(node.expression) && node.expression.text === 'require') {
+        const arg = node.arguments[0]
+        if (arg && tsLib.isStringLiteralLike(arg)) specifiers.push(arg.text)
+      }
+    }
+    tsLib.forEachChild(node, visit)
+  }
+  visit(sourceFile)
+  return specifiers
+}
+
+/**
+ * Fail-closed post-build AST import gate across all packed Node/Typert JS files
+ * and `lib/client.js`. Ensures `peerDependencies`, `dependencies`, and
+ * `dsh.client.external` match the exact runtime imports of the emitted package.
+ */
+export async function verifyEmittedPackageImports({
+  packageDir,
+  manifest,
+  platformModules = [],
+  tsLib,
+  supportedDshRange = manifest?.engines?.dsh,
+}) {
+  const libDir = resolve(packageDir, 'lib')
+  const filesList = Array.isArray(manifest?.files) ? manifest.files : []
+  const excludesTypeJs = filesList.includes('!lib/types/**/*.js')
+  const explicitTypeJs = new Set(
+    filesList.filter(item => typeof item === 'string' && !item.startsWith('!') && item.startsWith('lib/types/') && /\.[cm]?js$/.test(item)),
+  )
+
+  const packedNodeFiles = []
+  const walkJs = async directory => {
+    for (const item of await readdir(directory, { withFileTypes: true })) {
+      const full = resolve(directory, item.name)
+      if (item.isDirectory()) {
+        await walkJs(full)
+      } else if (item.isFile() && /\.[cm]?js$/.test(item.name)) {
+        const rel = relative(packageDir, full).replaceAll('\\', '/')
+        if (rel === 'lib/client.js') continue
+        if (excludesTypeJs && rel.startsWith('lib/types/') && !explicitTypeJs.has(rel)) continue
+        packedNodeFiles.push({ full, rel })
+      }
+    }
+  }
+  await walkJs(libDir)
+  packedNodeFiles.sort((left, right) => left.rel.localeCompare(right.rel))
+
+  const errors = []
+  if (packedNodeFiles.length === 0) {
+    errors.push(`No packed Node/Typert JS files found under ${libDir}`)
+  }
+
+  const importedPeers = new Set()
+  const importedDependencies = new Set()
+  for (const { full, rel } of packedNodeFiles) {
+    const code = await readFile(full, 'utf8')
+    for (const specifier of collectAstImportSpecifiers(code, rel, tsLib)) {
+      if (specifier.startsWith('.') || specifier.startsWith('/') || isBuiltin(specifier)) continue
+      const pkg = normalizePackageName(specifier)
+      if (pkg.startsWith('@deepseek-ai/')) importedPeers.add(pkg)
+      else importedDependencies.add(pkg)
+    }
+  }
+
+  const declaredPeers = manifest?.peerDependencies ?? {}
+  const missingPeers = [...importedPeers].filter(name => !(name in declaredPeers)).sort()
+  if (missingPeers.length > 0) {
+    errors.push(`Missing peerDependencies imported by emitted Node/Typert bundle: ${missingPeers.join(', ')}`)
+  }
+  const stalePeers = Object.keys(declaredPeers).filter(name => !importedPeers.has(name)).sort()
+  if (stalePeers.length > 0) {
+    errors.push(`Stale/unused peerDependencies not imported by emitted Node/Typert bundle: ${stalePeers.join(', ')}`)
+  }
+  const invalidPeerRanges = []
+  for (const [name, range] of Object.entries(declaredPeers).sort(([a], [b]) => a.localeCompare(b))) {
+    const trimmed = typeof range === 'string' ? range.trim() : ''
+    if (!trimmed.startsWith('>=')) {
+      invalidPeerRanges.push(`${name}@${JSON.stringify(range)} (must use >= floor range)`)
+    } else if (supportedDshRange && (name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')) && trimmed !== supportedDshRange) {
+      invalidPeerRanges.push(`${name}@${trimmed} (expected ${supportedDshRange})`)
+    }
+  }
+  if (invalidPeerRanges.length > 0) {
+    errors.push(`Invalid peerDependencies ranges: ${invalidPeerRanges.join(', ')}`)
+  }
+
+  const declaredDependencies = manifest?.dependencies ?? {}
+  const missingDependencies = [...importedDependencies].filter(name => !(name in declaredDependencies)).sort()
+  if (missingDependencies.length > 0) {
+    errors.push(`Missing runtime dependencies imported by emitted Node/Typert bundle: ${missingDependencies.join(', ')}`)
+  }
+  const staleDependencies = Object.keys(declaredDependencies).filter(name => !importedDependencies.has(name)).sort()
+  if (staleDependencies.length > 0) {
+    errors.push(`Stale/non-Node dependencies not imported by emitted Node/Typert bundle: ${staleDependencies.join(', ')}`)
+  }
+
+  const clientPath = resolve(libDir, 'client.js')
+  const requestedExternals = Array.isArray(manifest?.dsh?.client?.external) ? manifest.dsh.client.external : []
+  const platformSet = new Set(platformModules)
+  const allowedClientExternals = new Set([...platformModules, ...requestedExternals])
+  const clientImportsSet = new Set()
+
+  if (existsSync(clientPath)) {
+    const clientCode = await readFile(clientPath, 'utf8')
+    for (const specifier of collectAstImportSpecifiers(clientCode, 'lib/client.js', tsLib)) {
+      if (specifier.startsWith('.') || specifier.startsWith('/') || isBuiltin(specifier)) continue
+      clientImportsSet.add(specifier)
+    }
+    const seenRequested = new Set()
+    const duplicateExternals = []
+    for (const entry of requestedExternals) {
+      if (seenRequested.has(entry)) duplicateExternals.push(entry)
+      else seenRequested.add(entry)
+    }
+    if (duplicateExternals.length > 0) {
+      errors.push(`Duplicate dsh.client.external entries: ${[...new Set(duplicateExternals)].sort().join(', ')}`)
+    }
+    const undeclaredClientImports = [...clientImportsSet].filter(spec => !allowedClientExternals.has(spec)).sort()
+    if (undeclaredClientImports.length > 0) {
+      errors.push(`Undeclared browser modules in lib/client.js: ${undeclaredClientImports.join(', ')}`)
+    }
+    const unusedClientExternals = requestedExternals
+      .filter(spec => !clientImportsSet.has(spec))
+      .map(spec => platformSet.has(spec) ? `${spec} (unused; also covered by PLATFORM_MODULES)` : spec)
+      .sort()
+    if (unusedClientExternals.length > 0) {
+      errors.push(`Unused dsh.client.external entries not imported by lib/client.js: ${unusedClientExternals.join(', ')}`)
+    }
+  } else if (requestedExternals.length > 0) {
+    errors.push(`dsh.client.external declared but lib/client.js is missing at ${clientPath}`)
+  }
+
+  if (errors.length > 0) {
+    throw new Error(`Post-build AST import gate failed:\n- ${errors.join('\n- ')}`)
+  }
+
+  const verifiedPeerDependencies = Object.fromEntries(
+    [...importedPeers].sort().map(name => [
+      name,
+      nativePeerRange(name, declaredPeers[name], supportedDshRange ?? declaredPeers[name]),
+    ]),
+  )
+
+  return {
+    packedNodeFiles: packedNodeFiles.map(file => file.rel),
+    importedPeers: [...importedPeers].sort(),
+    importedDependencies: [...importedDependencies].sort(),
+    clientImports: [...clientImportsSet].sort(),
+    verifiedPeerDependencies,
+  }
+}
+
+const isDirectExecution = process.argv[1] !== undefined
+  && realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url))
+
+if (isDirectExecution) {
+
+const { getPluginDependenciesRoot, getStockRoot, linkStockModules, prepareStock, stockModule } = stockToolsModule
 const workspace = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const repository = dirname(workspace)
 // Package prompts are canonical; reject an unsynchronized runtime projection.
@@ -19,11 +265,15 @@ const supportedDshRange = original.engines.dsh
 // The manifest owns the installable package identity. Keep Cordis, Typert and
 // the browser factory aligned for both local archives and public npm packages.
 const packageName = original.name
+const isPublic = original.private === false
 const stock = getStockRoot()
 const stockInputs = prepareStock(stock)
 const { build } = await import(pathToFileURL(stockModule('tsdown', stock)).href)
-const outputRoot = resolve(process.env.DSH_PROJECTS_BUILD_ROOT
-  ?? resolve(repository, '.build'))
+const outputRoot = process.env.DSH_PROJECTS_BUILD_ROOT
+  ? resolve(process.env.DSH_PROJECTS_BUILD_ROOT)
+  : typeof stockToolsModule.getBuildRoot === 'function'
+    ? stockToolsModule.getBuildRoot()
+    : resolve(repository, '.build')
 const checkOnly = process.argv.includes('--typecheck-only')
 // A type check emits declarations and the generated Remote contract. Keep that
 // scratch package separate from the last usable build, including with an
@@ -42,83 +292,80 @@ const { transform: transformCss } = createRequire(resolve(stock, 'package.json')
 
 const requested = original.dsh.client.external
 const external = [...new Set([...PLATFORM_MODULES, ...requested])]
-const inlineNativeWire = /^(?:@deepseek-ai\/dsh-(?:file-reference|session|llm|tools|brand|deque|output-retention|typert-protocol|util-crypto|util-values|util-workspace-path)(?:\/|$)|@deepseek-ai\/dsh-token-meter\/client$|@deepseek-ai\/dsh-native-command\/types$|@deepseek-ai\/dsh-host-open-in-app\/shared$|@deepseek-ai\/dsh-plugin-manager\/registry$|@deepseek-ai\/dsh-agent-preset-registry\/display$|@deepseek-ai\/dsh-api-workspace-controller\/default-workspace$|@deepseek-ai\/dsh-spill-policy\/notice$)/
+const inlineNativeWire = /^(?:@deepseek-ai\/dsh-(?:file-reference|session|llm|tools|brand|deque|error|output-retention|typert-protocol|util-crypto|util-values|util-workspace-path)(?:\/|$)|@deepseek-ai\/dsh-token-meter\/client$|@deepseek-ai\/dsh-native-command\/types$|@deepseek-ai\/dsh-host-open-in-app\/shared$|@deepseek-ai\/dsh-plugin-manager\/registry$|@deepseek-ai\/dsh-agent-preset-registry\/(?:display|types)$|@deepseek-ai\/dsh-api-settings-controller\/types$|@deepseek-ai\/dsh-api-workspace-controller\/default-workspace$|@deepseek-ai\/dsh-spill-policy\/notice$)/
 // Published keyboard binding/configuration folds have no cross-plugin service
 // identity. The private registry imports these functions, not a root registry.
 const inlineNativeProtocol = ['@deepseek-ai/dsh-client-shortcuts/protocol']
 const inlineNativeHost = [
-  '@deepseek-ai/dsh-tool-executor-ptc/src/ptc.ts',
-  '@deepseek-ai/dsh-tool-executor-ptc/src/ptc-calls.ts',
+  '@deepseek-ai/dsh-tool-registry-ptc/src/ptc.ts',
+  '@deepseek-ai/dsh-tool-registry-ptc/src/ptc-calls.ts',
 ]
 
 await mkdir(project, { recursive: true })
 await rm(resolve(project, 'src'), { recursive: true, force: true })
 await rm(generated, { recursive: true, force: true })
 await cp(resolve(workspace, 'packages/projects/src'), resolve(project, 'src'), { recursive: true })
-const nativePackages = await linkStockModules(project, stock)
+await linkStockModules(project, stock)
 // pnpm keeps this normal dependency at its consuming package, not root.
 const stockRequire = createRequire(resolve(stock, 'packages/core/agent-loop/package.json'))
 await rm(resolve(project, 'node_modules/zod'), { recursive: true, force: true })
 await symlink(dirname(stockRequire.resolve('zod/package.json')), resolve(project, 'node_modules/zod'), 'dir')
 const { dependencies, dependencyInputs } = projectDependencyInputs(original, stock, getPluginDependenciesRoot())
 await linkProjectDependencies(project, stock, dependencyInputs)
-const peers = { ...original.peerDependencies }
-const nativePeerRange = (name, version) => name === '@deepseek-ai/dsh' || name.startsWith('@deepseek-ai/dsh-')
-  ? supportedDshRange : version
-for (const [name, range] of Object.entries(peers)) peers[name] = nativePeerRange(name, range)
-const required = [
-  '@deepseek-ai/dsh-typert-registry', '@deepseek-ai/dsh-agent-preset-registry',
-  '@deepseek-ai/cordis-plugin-loader', '@deepseek-ai/cordis-plugin-include',
-  '@deepseek-ai/node-addon-system', '@deepseek-ai/dsh-fs-local',
-  '@deepseek-ai/dsh-fs-sandbox', '@deepseek-ai/dsh-session-query-sqlite',
-  '@deepseek-ai/dsh-client-connection', '@deepseek-ai/dsh-storage',
-  '@deepseek-ai/dsh-storage-json', '@deepseek-ai/dsh-commands',
-  '@deepseek-ai/dsh-api-gateway',
-  '@deepseek-ai/dsh-credentials', '@deepseek-ai/dsh-deepseek-account',
-  '@deepseek-ai/dsh-client-shortcuts',
+const peers = Object.fromEntries(
+  Object.entries(original.peerDependencies ?? {})
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([name, range]) => [name, nativePeerRange(name, range, supportedDshRange)]),
+)
+const packFiles = [
+  ...original.files.filter(item => !item.startsWith('!') && item !== 'lib/types/public-types.js' && item !== 'lib/types/stock/types.js'),
+  ...new Set([
+    ...original.files.filter(item => item.startsWith('!')),
+    '!lib/**/*.tsbuildinfo',
+    '!lib/types/**/*.d.ts.map',
+    '!lib/types/**/*.js',
+    '!lib/types/**/*.json',
+    '!lib/types/stock/model/provider-sdk/LICENSE',
+    '!lib/types/stock/model/provider-sdk/UPSTREAM-NOTICE.md',
+  ]),
+  'lib/types/public-types.js',
+  'lib/types/stock/types.js',
 ]
-for (const name of required) {
-  const manifest = nativePackages.get(name)?.metadata
-    ?? JSON.parse(await readFile(resolve(stock, 'node_modules', name, 'package.json'), 'utf8'))
-  peers[name] = nativePeerRange(name, manifest.version)
-}
+const publicMetadata = Object.fromEntries(
+  ['description', 'author', 'license', 'repository', 'homepage', 'bugs', 'keywords', 'publishConfig']
+    .filter(key => original[key] !== undefined)
+    .map(key => [key, original[key]]),
+)
 const manifest = {
-  name: packageName, version, private: original.private, type: 'module',
-  description: original.description, author: original.author, license: original.license,
-  repository: original.repository, homepage: original.homepage, bugs: original.bugs,
-  keywords: original.keywords, publishConfig: original.publishConfig,
+  name: packageName, version, private: original.private ?? true, type: 'module',
+  ...publicMetadata,
   engines: { dsh: supportedDshRange },
-  main: './lib/index.js', types: './lib/types/stock/index.d.ts',
-  exports: {
-    '.': { types: './lib/types/stock/index.d.ts', default: './lib/index.js' },
-    './types': { types: './lib/types/public-types.d.ts', default: './lib/types/public-types.js' },
-    './stock/types': { types: './lib/types/stock/types.d.ts', default: './lib/types/stock/types.js' },
-    './client': './lib/client.js',
-    './typert': { types: './lib/typert.host.d.ts', default: './lib/typert.host.js' },
-    './remote': { types: './lib/typert.remote-client.d.ts', default: './lib/typert.remote-client.js' },
-    './package.json': './package.json',
-  },
-  files: ['lib', 'cordis.patch.yml', 'README.md', 'NOTICE.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md'],
-  dsh: original.dsh,
+  main: original.main, types: original.types, exports: original.exports,
+  files: packFiles, dsh: original.dsh,
   peerDependencies: peers, dependencies,
 }
 await writeFile(resolve(project, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
-await writeFile(resolve(project, 'cordis.patch.yml'), `- insert:\n    - id: dsh-projects\n      name: ${JSON.stringify(packageName)}\n      config:\n        dataRoot: !!js dshHomePath('projects-022')\n`)
-await cp(resolve(repository, 'README.md'), resolve(project, 'README.md'))
-await cp(resolve(repository, 'LICENSE'), resolve(project, 'LICENSE'))
-await cp(resolve(repository, 'THIRD_PARTY_NOTICES.md'), resolve(project, 'THIRD_PARTY_NOTICES.md'))
-const originalNotice = await readFile(resolve(workspace, 'packages/projects/NOTICE.md'), 'utf8')
-await writeFile(resolve(project, 'NOTICE.md'), originalNotice
-  + `\nPublic build ${version} uses DeepSeek Harness ${stockInputs.version} (${stockCommit}). The declared DSH host range is ${supportedDshRange}. Original upstream grants and source records remain under lib/notices.\n`)
+const defaultDataRoot = isPublic ? 'projects-022' : 'projects-stock'
+await writeFile(resolve(project, 'cordis.patch.yml'), `- insert:\n    - id: dsh-projects\n      name: ${JSON.stringify(packageName)}\n      config:\n        dataRoot: !!js dshHomePath(${JSON.stringify(defaultDataRoot)})\n`)
+if (isPublic) {
+  for (const doc of ['README.md', 'LICENSE', 'THIRD_PARTY_NOTICES.md']) {
+    const sourceDoc = resolve(repository, doc)
+    if (existsSync(sourceDoc)) await cp(sourceDoc, resolve(project, doc))
+  }
+}
+const noticeHeader = isPublic && existsSync(resolve(workspace, 'packages/projects/NOTICE.md'))
+  ? await readFile(resolve(workspace, 'packages/projects/NOTICE.md'), 'utf8') + '\n'
+  : ''
+await writeFile(resolve(project, 'NOTICE.md'), noticeHeader + `# Native component reuse\n\nTargets DeepSeek Harness ${supportedDshRange}; built with ${stockInputs.version} (${stockCommit}), MIT. Limited Agent driver, inbox, model adapters and private UI algorithms retain their actual source commits and license records under lib/notices. The relative provider-sdk directory is an ordinary SDK copy with its own source record, not a replacement package for DSH or a same-name SDK override. The host and its native components are ordinary peers; this package contains no replacement DSH distribution. Finite upstream PTC transport sources are bundled with their source commit and hashes under lib/notices/native-host-sources.\n`)
 const hostConfig = {
   compilerOptions: {
     target: 'ES2024', module: 'NodeNext', moduleResolution: 'NodeNext', strict: true,
     skipLibCheck: true, composite: true, declaration: true, declarationMap: true,
     rootDir: 'src', outDir: 'lib/types', rewriteRelativeImportExtensions: true,
-    paths: Object.fromEntries(inlineNativeHost.map(specifier => [specifier, [
-      resolve(stock, 'packages/core/tool-executor-ptc/lib/types', specifier.split('/').at(-1).replace(/\.ts$/, '.d.ts')),
-    ]])),
     types: ['node'], lib: ['ES2024'],
+    paths: Object.fromEntries(inlineNativeHost.map(specifier => [specifier, [
+      resolve(stock, 'packages/core/tool-registry-ptc/lib/types', specifier.split('/').at(-1).replace(/\.ts$/, '.d.ts')),
+    ]])),
   }, files: ['src/stock/index.ts', 'src/stock/types.ts'],
 }
 // A composite project must explicitly list its transitive local sources. Derive
@@ -126,26 +373,11 @@ const hostConfig = {
 // the retired custom-host entry as part of the new stock plugin.
 const parsedHost = ts.parseJsonConfigFileContent(hostConfig, ts.sys, project)
 const hostProgram = ts.createProgram(parsedHost.fileNames, parsedHost.options)
-// Every actual native import, including published type subpaths, is a declared
-// peer of the plugin. No same-name native implementation is bundled.
-for (const source of hostProgram.getSourceFiles().filter(file => file.fileName.startsWith(resolve(project, 'src') + '/'))) {
-  const visit = node => {
-    if (ts.isStringLiteral(node) && node.text.startsWith('@deepseek-ai/')) {
-      const name = node.text.split('/').slice(0, 2).join('/')
-      if (!(name in peers)) {
-        const metadata = ts.sys.readFile(resolve(project, 'node_modules', name, 'package.json'))
-        if (metadata) peers[name] = nativePeerRange(name, JSON.parse(metadata).version)
-      }
-    }
-    ts.forEachChild(node, visit)
-  }
-  visit(source)
-}
-await writeFile(resolve(project, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
 hostConfig.files = hostProgram.getSourceFiles().filter(file => file.fileName.startsWith(resolve(project, 'src') + '/'))
   .map(file => relative(project, file.fileName))
 await writeFile(resolve(project, 'tsconfig.host.json'), JSON.stringify(hostConfig, null, 2))
 const tsc = resolve(stock, 'node_modules/typescript/bin/tsc')
+// 与所选 SDK 的 Host 编译保持相同堆预算，避免新声明图在默认堆上提前终止。
 const tscNodeArgs = ['--max-old-space-size=8192', tsc]
 execFileSync(process.execPath, [...tscNodeArgs, '-p', resolve(project, 'tsconfig.host.json')], { cwd: project, stdio: 'inherit' })
 const sdkSource = resolve(project, 'src/stock/model/provider-sdk')
@@ -175,11 +407,35 @@ if (ts.sys.directoryExists(sdkSource)) {
   await emitSdk(sdkOutput)
 }
 
+// Hardlink project/src into projected/src to avoid a second full byte-copy while
+// preserving distinct realpathSync paths inside projected (required by Typert's
+// WorkspaceAnalyzer registrationForFile ownership check).
+async function linkOrCopyDir(source, target) {
+  await mkdir(target, { recursive: true })
+  const entries = await readdir(source, { withFileTypes: true })
+  await Promise.all(entries.map(async item => {
+    const from = resolve(source, item.name)
+    const to = resolve(target, item.name)
+    if (item.isDirectory()) {
+      await linkOrCopyDir(from, to)
+    } else if (item.isFile()) {
+      try {
+        await link(from, to)
+      } catch (error) {
+        if (error?.code !== 'EXDEV' && error?.code !== 'EPERM' && error?.code !== 'EMLINK') throw error
+        await copyFile(from, to)
+      }
+    } else {
+      await cp(from, to, { recursive: true })
+    }
+  }))
+}
+
 // Use the unmodified official generator and its normal package/project model.
 // The temporary package is solely a build input and is removed after generation.
 const projected = await mkdtemp(resolve(stock, 'packages/.projects-stock-build-'))
 try {
-  await cp(resolve(project, 'src'), resolve(projected, 'src'), { recursive: true })
+  await linkOrCopyDir(resolve(project, 'src'), resolve(projected, 'src'))
   await cp(resolve(project, 'package.json'), resolve(projected, 'package.json'))
   await cp(resolve(project, 'tsconfig.host.json'), resolve(projected, 'tsconfig.host.json'))
   await symlink(resolve(project, 'node_modules'), resolve(projected, 'node_modules'), 'dir')
@@ -205,18 +461,30 @@ try {
   })) await writeFile(resolve(generated, file), value)
 } finally { await rm(projected, { recursive: true, force: true }) }
 
+const clientBase = JSON.parse(await readFile(resolve(workspace, 'packages/projects/tsconfig.client-base.json'), 'utf8'))
 const clientConfig = {
   compilerOptions: {
-    target: 'ES2024', module: 'ESNext', moduleResolution: 'Bundler', strict: true,
-    skipLibCheck: true, jsx: 'react-jsx', allowImportingTsExtensions: true, noEmit: true,
-    types: ['react', 'react-dom'], lib: ['ES2024', 'DOM', 'DOM.Iterable', 'ESNext.Disposable'],
+    ...clientBase.compilerOptions, noEmit: true,
   },
   include: ['src/stock/client/**/*.ts', 'src/stock/client/**/*.tsx'],
 }
 await writeFile(resolve(project, 'tsconfig.client.json'), JSON.stringify(clientConfig, null, 2))
-execFileSync(process.execPath, [...tscNodeArgs, '-p', resolve(project, 'tsconfig.client.json')], { cwd: project, stdio: 'inherit' })
+execFileSync(process.execPath, [...tscNodeArgs, '-p', resolve(project, 'tsconfig.client.json'), '--noEmit'], { cwd: project, stdio: 'inherit' })
 if (checkOnly) {
-  console.log('Stock Host declarations, official Remote and complete Client types passed.')
+  // Node 测试与浏览器 Client 的全局增强不同；共享参数和本轮源码，分别检查。
+  const testFiles = ['memory-notice-ui.test.tsx', 'lifecycle-ui.test.tsx', 'native-controls.fixture.ts', 'sdk-environment.d.mts']
+  await mkdir(resolve(project, 'tests'), { recursive: true })
+  for (const file of testFiles) await cp(resolve(workspace, 'packages/projects/tests', file), resolve(project, 'tests', file))
+  const testConfig = {
+    compilerOptions: { ...clientConfig.compilerOptions,
+      types: ['node', ...clientBase.compilerOptions.types, '@deepseek-ai/dsh-tool-registry-ptc/types'] },
+    files: ['src/client/project-slots.ts', 'src/stock/client/compat/chat/assets.d.ts',
+      'tests/memory-notice-ui.test.tsx', 'tests/lifecycle-ui.test.tsx'],
+    include: [],
+  }
+  await writeFile(resolve(project, 'tsconfig.client-tests.json'), JSON.stringify(testConfig, null, 2))
+  execFileSync(process.execPath, [...tscNodeArgs, '-p', resolve(project, 'tsconfig.client-tests.json'), '--noEmit'], { cwd: project, stdio: 'inherit' })
+  console.log('Stock Host declarations, official Remote, complete Client and retained UI test types passed.')
 } else {
 
 // All emitted entry points (including the copied lazy provider SDK) share this
@@ -277,7 +545,8 @@ const googleNodeEntry = googleMetadata.exports?.['.']?.node?.import
 if (typeof googleNodeEntry !== 'string') throw new Error('Google GenAI has no declared Node ESM entry')
 await build({ config: false, cwd: project, entry: { 'google-genai': resolve(googleDirectory, googleNodeEntry) },
   outDir: dirname(googleRuntime), format: 'esm', platform: 'node', target: 'es2024',
-  dts: false, clean: false, fixedExtension: false,
+  dts: false, clean: false, fixedExtension: false, minify: true,
+  outputOptions: { keepNames: true },
   deps: { alwaysBundle: () => true }, plugins: [collectGoogleInputs],
 })
 // Preserve the exact upstream declarations reachable from the plugin's Google
@@ -298,95 +567,70 @@ const googleDeclarations = await readFile(googleRuntime.replace(/\.js$/, '.d.ts'
 for (const { fileName } of ts.preProcessFile(googleDeclarations).importedFiles) {
   if (!isBuiltin(fileName)) throw new Error(`Unbundled Google declaration dependency: ${fileName}`)
 }
-// Record rendered package inputs, including rescope vendor libraries whose
-// real paths are outside node_modules. External or tree-shaken modules do not
-// contribute code and do not cause unrelated package trees to be copied.
-function collectBundledInputs(name, modules) {
-  return {
-    name,
-    generateBundle(_options, bundle) {
-      for (const value of Object.values(bundle)) {
-        if (value.type !== 'chunk') continue
-        for (const [id, rendered] of Object.entries(value.modules)) {
-          if (rendered.renderedLength === 0 || !isAbsolute(id)) continue
-          if (id.includes('/node_modules/') || id.startsWith(resolve(stock, 'vendor') + '/')) modules.add(id)
-        }
-      }
-    },
+const googlePackages = new Map()
+for (const id of googleModules) {
+  let directory = dirname(id)
+  while (directory !== dirname(directory)) {
+    try {
+      const metadata = JSON.parse(await readFile(resolve(directory, 'package.json'), 'utf8'))
+      if (metadata.name) { googlePackages.set(directory, metadata); break }
+    } catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error }
+    directory = dirname(directory)
   }
 }
-async function writeBundledNotices(modules, noticeDirectory, details = {}) {
-  const packages = new Map()
-  for (const id of modules) {
-    let directory = dirname(id)
-    while (directory !== dirname(directory)) {
-      try {
-        const metadata = JSON.parse(await readFile(resolve(directory, 'package.json'), 'utf8'))
-        if (metadata.name) { packages.set(directory, metadata); break }
-      } catch (error) { if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error }
-      directory = dirname(directory)
+const bundledThirdParty = []
+for (const [directory, metadata] of [...googlePackages].sort((left, right) => left[1].name.localeCompare(right[1].name))) {
+  const noticeRoot = resolve(generated, 'notices/bundled', `${metadata.name.replaceAll('/', '+')}@${metadata.version}`)
+  await mkdir(noticeRoot, { recursive: true })
+  const packageFiles = await readdir(directory, { withFileTypes: true })
+  const notices = packageFiles
+    .filter(item => item.isFile() && /^(?:licen[cs]e|copying|notice|copyright)(?:[.-].*)?$/i.test(item.name))
+    .map(item => item.name)
+  // data-uri-to-buffer 4.x ships its complete MIT grant and copyright in
+  // README.md rather than a LICENSE file. Preserve that original text too.
+  if (!notices.length && metadata.license === 'MIT') {
+    for (const item of packageFiles.filter(item => item.isFile() && /^readme(?:[.-].*)?$/i.test(item.name))) {
+      const text = await readFile(resolve(directory, item.name), 'utf8')
+      if (/Copyright/i.test(text) && text.includes('Permission is hereby granted')) notices.push(item.name)
     }
   }
-  const bundled = []
-  for (const [directory, metadata] of [...packages].sort((left, right) => left[1].name.localeCompare(right[1].name))) {
-    const noticeRoot = resolve(generated, noticeDirectory, `${metadata.name.replaceAll('/', '+')}@${metadata.version}`)
-    await mkdir(noticeRoot, { recursive: true })
-    const packageFiles = await readdir(directory, { withFileTypes: true })
-    const notices = packageFiles
-      .filter(item => item.isFile() && /^(?:licen[cs]e|copying|notice|copyright)(?:[.-].*)?$/i.test(item.name))
-      .map(item => item.name)
-    // data-uri-to-buffer 4.x ships its complete MIT grant and copyright in
-    // README.md rather than a LICENSE file. Preserve that original text too.
-    if (!notices.length && metadata.license === 'MIT') {
-      for (const item of packageFiles.filter(item => item.isFile() && /^readme(?:[.-].*)?$/i.test(item.name))) {
-        const text = await readFile(resolve(directory, item.name), 'utf8')
-        if (/Copyright/i.test(text) && text.includes('Permission is hereby granted')) notices.push(item.name)
-      }
-    }
-    if (!notices.length) throw new Error(`Bundled dependency has no license file: ${metadata.name}@${metadata.version}`)
-    for (const file of notices) await cp(resolve(directory, file), resolve(noticeRoot, file))
-    await writeFile(resolve(noticeRoot, 'UPSTREAM-PACKAGE.json'), JSON.stringify(metadata, null, 2) + '\n')
-    bundled.push({ name: metadata.name, version: metadata.version, license: metadata.license,
-      notices: notices.map(file => relative(project, resolve(noticeRoot, file))) })
-  }
-  await mkdir(resolve(generated, noticeDirectory), { recursive: true })
-  await writeFile(resolve(generated, noticeDirectory, 'SOURCES.json'), JSON.stringify({
-    ...details, packages: bundled,
-    inputs: Object.fromEntries(await Promise.all([...modules].sort().map(async file => [
-      [...packages.keys()].filter(directory => file.startsWith(directory + '/')).sort((a, b) => b.length - a.length)
-        .map(directory => `${packages.get(directory).name}@${packages.get(directory).version}/${relative(directory, file)}`)[0],
-      createHash('sha256').update(await readFile(file)).digest('hex'),
-    ]))),
-  }, null, 2) + '\n')
-  return bundled
+  if (!notices.length) throw new Error(`Bundled dependency has no license file: ${metadata.name}@${metadata.version}`)
+  for (const file of notices) await cp(resolve(directory, file), resolve(noticeRoot, file))
+  await writeFile(resolve(noticeRoot, 'UPSTREAM-PACKAGE.json'), JSON.stringify(metadata, null, 2) + '\n')
+  bundledThirdParty.push({ name: metadata.name, version: metadata.version, license: metadata.license,
+    notices: notices.map(file => relative(project, resolve(noticeRoot, file))) })
 }
-const bundledThirdParty = await writeBundledNotices(googleModules, 'notices/bundled', {
+await writeFile(resolve(generated, 'notices/bundled/SOURCES.json'), JSON.stringify({
   runtime: relative(project, googleRuntime), googleVersion: googleMetadata.version,
   declarationExports: [...googleTypeExports].sort(),
-})
+  packages: bundledThirdParty,
+  inputs: Object.fromEntries(await Promise.all([...googleModules].sort().map(async file => [
+    [...googlePackages.keys()].filter(directory => file.startsWith(directory + '/')).sort((a, b) => b.length - a.length)
+      .map(directory => `${googlePackages.get(directory).name}@${googlePackages.get(directory).version}/${relative(directory, file)}`)[0],
+    createHash('sha256').update(await readFile(file)).digest('hex'),
+  ]))),
+}, null, 2) + '\n')
 await writeFile(resolve(project, 'NOTICE.md'), (await readFile(resolve(project, 'NOTICE.md'), 'utf8'))
   + '\nGoogle GenAI Node runtime and its required transitive libraries are bundled under lib/vendor; the Google/Vertex providers remain available. Original package metadata, licenses, notices and input hashes are preserved under lib/notices/bundled. Only Node built-ins and the upstream libraries\' optional acceleration/color probes remain external to that runtime.\n')
 
-const hostModules = new Set()
 const nativeHostInputs = new Set()
-const nativeHostSourceRoot = resolve(stock, 'packages/core/tool-executor-ptc/src')
+const nativeHostSourceRoot = resolve(stock, 'packages/core/tool-registry-ptc/src')
 await build({ config: false, cwd: project, entry: { index: 'lib/types/stock/index.js' },
   outDir: generated, format: 'esm', platform: 'node', target: 'es2024',
-  dts: false, clean: false, fixedExtension: false,
+  dts: false, clean: false, fixedExtension: false, minify: true,
+  outputOptions: { keepNames: true },
   deps: {
     neverBundle: specifier => specifier.startsWith('@deepseek-ai/') && !inlineNativeHost.includes(specifier),
     alwaysBundle: specifier => inlineNativeHost.includes(specifier),
   },
-  plugins: [collectBundledInputs('projects-host-bundle-inputs', hostModules), {
-    name: 'projects-native-host-source-inputs', generateBundle(_options, bundle) {
-      for (const value of Object.values(bundle)) {
-        if (value.type !== 'chunk') continue
-        for (const [id, rendered] of Object.entries(value.modules)) {
-          if (rendered.renderedLength > 0 && id.startsWith(nativeHostSourceRoot + '/')) nativeHostInputs.add(id)
-        }
+  plugins: [{ name: 'projects-native-host-source-inputs', generateBundle(_options, bundle) {
+    for (const value of Object.values(bundle)) {
+      if (value.type !== 'chunk') continue
+      for (const [id, rendered] of Object.entries(value.modules)) {
+        if (rendered.renderedLength > 0 && id.startsWith(nativeHostSourceRoot + '/')) nativeHostInputs.add(id)
       }
-    },
-  }, { name: 'projects-shared-google-runtime', resolveId(source, importer) {
+    }
+  } }, { name: 'projects-shared-google-runtime', resolveId(source, importer) {
     if (importer && source.startsWith('.') && resolve(dirname(importer), source) === googleRuntime) {
       return { id: './vendor/google-genai.js', external: true }
     }
@@ -400,7 +644,6 @@ const nativeHostSources = {
 }
 await mkdir(resolve(generated, 'notices/native-host-sources'), { recursive: true })
 await writeFile(resolve(generated, 'notices/native-host-sources/SOURCES.json'), JSON.stringify(nativeHostSources, null, 2) + '\n')
-const hostBundledThirdParty = await writeBundledNotices(hostModules, 'notices/host-bundled', { runtime: 'lib/index.js' })
 if (process.platform === 'darwin') {
   const nativeArgs = [resolve(project, 'src/features/schedule/power-darwin/build.mjs'),
     '--out', resolve(generated, 'power-darwin/power-darwin.node')]
@@ -426,6 +669,7 @@ const assetMime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/j
   '.woff2': 'font/woff2', '.ttf': 'font/ttf' }
 const cssPrefix = '\0projects-inline-css:'
 const assetPrefix = '\0projects-inline-asset:'
+const styleRuntimeId = '\0projects-style-runtime.mjs'
 const cssInputs = []
 const assetInputs = []
 async function assetData(file) {
@@ -451,7 +695,7 @@ async function inlineCssUrls(source, file) {
 }
 function injectStyle(file, css, classes) {
   const key = packageName + '/' + relative(project, file)
-  return `const key=${JSON.stringify(key)};if(typeof document!=='undefined'&&!document.querySelector('style[data-plugin-css='+JSON.stringify(key)+']')){const style=document.createElement('style');style.dataset.plugin=${JSON.stringify(packageName)};style.dataset.pluginCss=key;style.textContent=${JSON.stringify(css)};document.head.appendChild(style)}\n`
+  return `import { injectPluginCss } from ${JSON.stringify(styleRuntimeId)};\ninjectPluginCss(${JSON.stringify(key)}, ${JSON.stringify(css)});\n`
     + (classes === undefined ? 'export {};' : `export default ${JSON.stringify(classes)};`)
 }
 // Match the native ModuleLoader format: all stylesheet and small image assets
@@ -460,6 +704,7 @@ function injectStyle(file, css, classes) {
 const browserAssets = {
   name: 'projects-private-client-assets',
   resolveId(source, importer) {
+    if (source === styleRuntimeId) return styleRuntimeId
     const css = source.endsWith('.css') || source.endsWith('.css?inline')
     const asset = extname(source) in assetMime
     if (!css && !asset) return null
@@ -468,6 +713,27 @@ const browserAssets = {
     return (css ? cssPrefix + (source.endsWith('?inline') ? 'text:' : 'style:') : assetPrefix) + file + '.mjs'
   },
   async load(id) {
+    if (id === styleRuntimeId) {
+      return `const keysSymbol = Symbol.for(${JSON.stringify(packageName + '/css-keys')});
+let sheet;
+export function injectPluginCss(key, css) {
+  if (typeof document === 'undefined') return;
+  if (!sheet || !sheet.isConnected) {
+    sheet = document.querySelector(${JSON.stringify(`style[data-plugin="${packageName}"][data-plugin-css-bundle="1"]`)});
+    if (!sheet) {
+      sheet = document.createElement('style');
+      sheet.dataset.plugin = ${JSON.stringify(packageName)};
+      sheet.dataset.pluginCssBundle = '1';
+      (document.head ?? document.documentElement).appendChild(sheet);
+    }
+  }
+  const keys = sheet[keysSymbol] ?? (sheet[keysSymbol] = new Set());
+  if (keys.has(key)) return;
+  keys.add(key);
+  sheet.appendChild(document.createTextNode(css));
+}
+`
+    }
     if (id.startsWith(assetPrefix)) {
       const file = id.slice(assetPrefix.length, -4)
       this.addWatchFile(file)
@@ -486,8 +752,16 @@ const browserAssets = {
     const classes = modules ? Object.fromEntries(Object.entries(exports ?? {}).map(([local, value]) => [local, value.name])) : undefined
     return injectStyle(file, code.toString(), classes)
   },
+  transform(code, id) {
+    const normalized = id.split('?', 1)[0].replaceAll('\\', '/')
+    if (!/\/src\/client\/ui\/styles\/[^/]+\.css\.ts$/.test(normalized)) return null
+    const match = code.match(/export const (\w+Styles) = `([\s\S]*?)`;/)
+    if (!match) throw new Error(`Expected *Styles template literal in ${id}`)
+    if (match[2].includes('${')) throw new Error(`Unsupported template interpolation in ${id}`)
+    const minified = transformCss({ filename: id, code: Buffer.from(match[2], 'utf8'), minify: true }).code.toString()
+    return code.replace(match[0], `export const ${match[1]} = ${JSON.stringify(minified)};`)
+  },
 }
-const clientModules = new Set()
 await build({ config: false, cwd: project, entry: { client: 'src/stock/client/index.tsx' },
   outDir: resolve(buildRoot, 'client'), format: 'cjs', platform: 'browser', target: 'es2024',
   dts: false, clean: true, fixedExtension: true, minify: true,
@@ -506,19 +780,38 @@ await build({ config: false, cwd: project, entry: { client: 'src/stock/client/in
         || /^@deepseek-ai\/dsh-[a-z0-9]+(?:-[a-z0-9]+)*\/remote$/.test(source)) return null
       throw new Error(`Native client value import requires its real ModuleLoader export: ${source}`)
     },
-  }, browserAssets, collectBundledInputs('projects-client-bundle-inputs', clientModules)],
+  }, {
+    name: 'projects-strip-typert-json-schema',
+    transform(code, id) {
+      const normalized = id.split('?', 1)[0].replaceAll('\\', '/')
+      if (!normalized.endsWith('/lib/typert.remote-client.js') || normalized.includes('/node_modules/')) return null
+      const result = stripTypertClientJsonSchemas(code, ts)
+      if (result.strippedCount === 0) return null
+      return { code: result.code, map: null }
+    },
+  }, browserAssets],
 })
 const client = await readFile(resolve(buildRoot, 'client/client.cjs'), 'utf8')
-const imports = [...client.matchAll(/require\(["']([^"']+)["']\)/g)].map(value => value[1])
-const undeclared = [...new Set(imports.filter(value => !external.includes(value)))]
-if (undeclared.length) throw new Error(`Undeclared browser modules: ${undeclared.join(', ')}`)
 await writeFile(resolve(generated, 'client.js'), `window.__ModuleLoader__.load({id:${JSON.stringify(packageName)},factory(require){const module={exports:{}};const exports=module.exports;\n${client}\nreturn module.exports;}});\n`)
-const clientBundledThirdParty = await writeBundledNotices(clientModules, 'notices/client-bundled', { runtime: 'lib/client.js' })
-await writeFile(resolve(project, 'NOTICE.md'), (await readFile(resolve(project, 'NOTICE.md'), 'utf8'))
-  + '\nClient and Host bundles preserve original licenses, notices, package metadata and hashes for their actually inlined npm and SDK vendor inputs under lib/notices/client-bundled and lib/notices/host-bundled. Refer to each SOURCES.json for the exact package/version list.\n')
-const packed = JSON.parse(execFileSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', buildRoot], { cwd: project, encoding: 'utf8' }))[0]
-const tgz = resolve(buildRoot, `dsh-projects-${version}.tgz`)
-await rename(resolve(buildRoot, packed.filename), tgz)
+for (const typeSubpathJs of ['lib/types/public-types.js', 'lib/types/stock/types.js']) {
+  const source = await readFile(resolve(project, typeSubpathJs), 'utf8')
+  const imported = ts.preProcessFile(source).importedFiles
+  if (imported.length > 0) {
+    throw new Error(`Type-only subpath ${typeSubpathJs} has unexpected runtime imports: ${imported.map(item => item.fileName).join(', ')}`)
+  }
+}
+const gateResult = await verifyEmittedPackageImports({
+  packageDir: project,
+  manifest,
+  platformModules: PLATFORM_MODULES,
+  tsLib: ts,
+  supportedDshRange,
+})
+manifest.peerDependencies = gateResult.verifiedPeerDependencies
+await writeFile(resolve(project, 'package.json'), JSON.stringify(manifest, null, 2) + '\n')
+const packOutput = JSON.parse(execFileSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', buildRoot], { cwd: project, encoding: 'utf8' }))
+const packed = Array.isArray(packOutput) ? packOutput[0] : Object.values(packOutput)[0]
+const tgz = resolve(buildRoot, packed.filename)
 const sourceHashes = {}
 async function hashSources(directory) {
   for (const item of await readdir(directory, { withFileTypes: true })) {
@@ -533,18 +826,21 @@ await hashSources(resolve(project, 'src'))
 const sourcesFile = `SOURCES-${version}.json`
 await writeFile(resolve(buildRoot, sourcesFile), JSON.stringify({ version, sourceHashes }, null, 2) + '\n')
 const report = {
-  name: packageName, version, stockCommit, selectedSdk: { version: stockInputs.version, commit: stockCommit },
+  version, stockCommit, selectedSdk: { version: stockInputs.version, commit: stockCommit },
   enginesDsh: supportedDshRange, tgz, sha256: createHash('sha256').update(await readFile(tgz)).digest('hex'),
-  clientImports: [...new Set(imports)], pluginFiles: packed.files.map(value => value.path),
+  clientImports: gateResult.clientImports,
+  verifiedNodePeers: gateResult.importedPeers,
+  verifiedNodeDependencies: gateResult.importedDependencies,
+  pluginFiles: packed.files.map(value => value.path),
   cssInputs: [...new Set(cssInputs)], assetInputs: [...new Set(assetInputs)],
   sdkEmissionRewrites,
-  googleRewrites, bundledThirdParty, hostBundledThirdParty, clientBundledThirdParty,
+  googleRewrites, bundledThirdParty,
   inlineNativeProtocol,
   nativeHostSources,
   sourceInputs: sourcesFile,
   buildScriptSha256: createHash('sha256').update(await readFile(fileURLToPath(import.meta.url))).digest('hex'),
   buildTools: stockInputs.tools,
-  hostPatched: false, phase: 'Public build; runtime acceptance is separate',
+  hostPatched: false, phase: 'Full migration candidate; runtime acceptance is separate',
 }
 await writeFile(resolve(buildRoot, 'BUILD.json'), JSON.stringify(report, null, 2) + '\n')
 await writeFile(resolve(buildRoot, `BUILD-${version}.json`), JSON.stringify(report, null, 2) + '\n')
@@ -552,4 +848,5 @@ console.log(JSON.stringify({ version, tgz, sha256: report.sha256 }, null, 2))
 }
 } finally {
   if (checkOnly) await rm(buildRoot, { recursive: true, force: true })
+}
 }

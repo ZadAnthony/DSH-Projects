@@ -8,9 +8,46 @@ import { visibleSourceItemText } from '../sources/model-visible-content.ts'
 
 /** Failures have no switch side effects; the coordinator records their actual category. */
 export class SessionManagerEvaluationError extends Error {
-  constructor(readonly code: 'invalid-output' | 'failed' | 'cancelled' | 'busy' | 'unavailable', message: string, options?: ErrorOptions) {
+  readonly repairable: boolean
+  constructor(
+    readonly code: 'invalid-output' | 'failed' | 'cancelled' | 'busy' | 'unavailable',
+    message: string,
+    options?: ErrorOptions & { readonly repairable?: boolean },
+  ) {
     super(message, options)
     this.name = 'SessionManagerEvaluationError'
+    this.repairable = options?.repairable ?? false
+  }
+}
+
+class EvidenceProvenanceError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'EvidenceProvenanceError'
+  }
+}
+
+/** Validate a structured decision value (from JSON text or schema-enforced tool) against delivered sources. */
+export function parseSessionManagerDecisionValue(value: unknown, sources: readonly SourceRef[]): SessionManagerDecision {
+  try {
+    if (!object(value) || Object.keys(value).length !== 4
+      || !['decision', 'reason', 'continuation', 'evidence'].every(key => Object.hasOwn(value, key))) throw new Error('仅接受四个声明字段。')
+    if (value.decision !== 'keep' && value.decision !== 'switch') throw new Error('decision非法。')
+    if (typeof value.reason !== 'string') throw new Error('reason须为字符串。')
+    if (value.continuation !== null && value.continuation !== 'same_work' && value.continuation !== 'other_work') throw new Error('continuation非法。')
+    if (!Array.isArray(value.evidence)) throw new Error('evidence须为数组。')
+    const actual = new Set(sources.map(nativeProjectSourceKey))
+    const evidence = value.evidence.map(entry => {
+      const source = resolveEvidenceEntry(entry, sources)
+      if (!actual.has(nativeProjectSourceKey(source))) throw new EvidenceProvenanceError('evidence未在本次实际输入或读取中提供。')
+      return source
+    })
+    if (value.decision === 'switch' && (!value.reason.trim() || value.continuation === null || evidence.length === 0)) throw new Error('switch缺少理由、延续关系或真实依据。')
+    return { decision: value.decision, reason: value.reason, continuation: value.continuation, evidence }
+  } catch (error) {
+    if (error instanceof SessionManagerEvaluationError) throw error
+    const repairable = !(error instanceof EvidenceProvenanceError)
+    throw new SessionManagerEvaluationError('invalid-output', `会话管理Bot输出无效：${error instanceof Error ? error.message : String(error)}`, { cause: error, repairable })
   }
 }
 
@@ -22,24 +59,14 @@ export class SessionManagerEvaluationError extends Error {
 export function parseSessionManagerDecision(text: string, sources: readonly SourceRef[]): SessionManagerDecision {
   try {
     const value: unknown = extractJsonObject(text)
-    if (!object(value) || Object.keys(value).length !== 4
-      || !['decision', 'reason', 'continuation', 'evidence'].every(key => Object.hasOwn(value, key))) throw new Error('仅接受四个声明字段。')
-    if (value.decision !== 'keep' && value.decision !== 'switch') throw new Error('decision非法。')
-    if (typeof value.reason !== 'string') throw new Error('reason须为字符串。')
-    if (value.continuation !== null && value.continuation !== 'same_work' && value.continuation !== 'other_work') throw new Error('continuation非法。')
-    if (!Array.isArray(value.evidence)) throw new Error('evidence须为数组。')
-    const actual = new Set(sources.map(nativeProjectSourceKey))
-    const evidence = value.evidence.map(entry => {
-      const source = resolveEvidenceEntry(entry, sources)
-      if (!actual.has(nativeProjectSourceKey(source))) throw new Error('evidence未在本次实际输入或读取中提供。')
-      return source
-    })
-    if (value.decision === 'switch' && (!value.reason.trim() || value.continuation === null || evidence.length === 0)) throw new Error('switch缺少理由、延续关系或真实依据。')
-    return { decision: value.decision, reason: value.reason, continuation: value.continuation, evidence }
+    return parseSessionManagerDecisionValue(value, sources)
   } catch (error) {
-    throw new SessionManagerEvaluationError('invalid-output', `会话管理Bot输出无效：${error instanceof Error ? error.message : String(error)}`, { cause: error })
+    if (error instanceof SessionManagerEvaluationError) throw error
+    throw new SessionManagerEvaluationError('invalid-output', `会话管理Bot输出无效：${error instanceof Error ? error.message : String(error)}`, { cause: error, repairable: true })
   }
 }
+
+const MAX_JSON_CANDIDATE_SCANS = 64
 
 function extractJsonObject(text: string): unknown {
   const trimmed = text.trim()
@@ -49,13 +76,71 @@ function extractJsonObject(text: string): unknown {
   } catch {
     const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(trimmed)
     if (fenced !== null) {
-      try { return JSON.parse(fenced[1]!.trim()) } catch { /* fall through */ }
+      try { return JSON.parse(fenced[1]!.trim()) } catch { /* fall through to balanced scanner */ }
     }
-    const first = trimmed.indexOf('{')
-    const last = trimmed.lastIndexOf('}')
-    if (first !== -1 && last > first) return JSON.parse(trimmed.slice(first, last + 1))
+    const candidates = scanBalancedJsonObjects(trimmed)
+    if (candidates.length === 0) throw new Error('无法解析为合法JSON对象。')
+    if (candidates.length === 1) return candidates[0]
+    const decisions = candidates.filter(candidate => object(candidate) && Object.hasOwn(candidate, 'decision'))
+    if (decisions.length === 1) return decisions[0]
+    if (decisions.length > 1) throw new Error('检测到多个决策JSON对象，仅允许输出单个合法JSON对象。')
     throw new Error('无法解析为合法JSON对象。')
   }
+}
+
+/** String-aware balanced-brace scanner tolerating stray braces in surrounding prose. */
+function scanBalancedJsonObjects(text: string): Record<string, unknown>[] {
+  const results: Record<string, unknown>[] = []
+  let attempts = 0
+  for (let pos = 0; pos < text.length; pos++) {
+    if (text[pos] !== '{') continue
+    if (!looksLikeJsonObjectStart(text, pos)) continue
+    if (++attempts > MAX_JSON_CANDIDATE_SCANS) break
+    const hit = readBalancedJsonObjectAt(text, pos)
+    if (hit !== undefined) {
+      results.push(hit.value)
+      pos = hit.end - 1
+    }
+  }
+  return results
+}
+
+function looksLikeJsonObjectStart(text: string, start: number): boolean {
+  for (let i = start + 1; i < text.length; i++) {
+    const ch = text[i]
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') continue
+    return ch === '"' || ch === '}'
+  }
+  return false
+}
+
+function readBalancedJsonObjectAt(text: string, start: number): { readonly end: number; readonly value: Record<string, unknown> } | undefined {
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) { escaped = false; continue }
+      if (ch === '\\') { escaped = true; continue }
+      if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') { inString = true; continue }
+    if (ch === '{') { depth++; continue }
+    if (ch === '}') {
+      depth--
+      if (depth === 0) {
+        try {
+          const parsed: unknown = JSON.parse(text.slice(start, i + 1))
+          return object(parsed) ? { end: i + 1, value: parsed } : undefined
+        } catch {
+          return undefined
+        }
+      }
+    }
+  }
+  return undefined
 }
 
 function resolveEvidenceEntry(entry: unknown, sources: readonly SourceRef[]): SourceRef {

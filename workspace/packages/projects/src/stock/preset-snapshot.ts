@@ -66,6 +66,7 @@ function captureTree(tree: EntryTree, at: string): ProjectsPresetTreeSnapshot {
  */
 export async function captureProjectsPresetSnapshot(root: Context, id?: string): Promise<ProjectsPresetSnapshot> {
   const presetId = id ?? root.agentPresets.defaultId
+  if (presetId === undefined) throw new ProjectsPresetSnapshotError('$', 'no default agent preset is configured')
   const lease = await root.agentPresets.acquireScope(presetId)
   try {
     const matches = projectPresetTrees(root, lease.key)

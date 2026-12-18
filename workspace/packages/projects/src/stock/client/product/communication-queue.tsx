@@ -1,6 +1,6 @@
 /** Projects saved-message presentation through the optional public queue row port. */
 import type { Context } from '@deepseek-ai/cordis'
-import type { PropsLocale, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsLocale, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ComponentType } from 'react'
 import { ProjectCommunicationMessage } from '../../../client/ProjectCommunicationCard.tsx'
 import type { QueueDockProps } from '../compat/input/client/queue/QueueDock.tsx'

@@ -57,6 +57,8 @@ export interface ManualCompactionChatData {
 export interface RetryChatData {
   readonly attempts: readonly ModelRetryNode[]
   readonly current: ModelRetryNode
+  readonly inFlight: boolean
+  readonly failed: boolean
 }
 
 /** One provider/model route that contributed a billed request attempt. */

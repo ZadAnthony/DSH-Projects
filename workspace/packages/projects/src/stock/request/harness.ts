@@ -1,4 +1,4 @@
-import type { Context } from '@deepseek-ai/cordis'
+import { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentCancelCause } from '@deepseek-ai/dsh-agent'
 import type { ContextSnapshotSection, LlmCallConfig, LlmImageRequestPricing, MessageId, RequestMessage, MessageSource } from '@deepseek-ai/dsh-llm'
 import type { SessionSeq, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
@@ -97,7 +97,7 @@ function listen<T>(set: Set<Listener<T>>, subject: Context | Agent, callback: (v
 }
 function emit<T extends { agent: Agent }>(set: Set<Listener<T>>, value: T): void {
   for (const { subject, callback } of set) {
-    if ('session' in subject ? subject !== value.agent : subject.root !== value.agent.ctx.root) continue
+    if ('session' in subject ? subject !== value.agent : subject[Context.root] !== value.agent.ctx[Context.root]) continue
     const report = (error: unknown) => { value.agent.ctx.logger.warn('Projects Harness notification failed: %s', error instanceof Error ? error.message : String(error)) }
     try { const returned: unknown = callback(value); void Promise.resolve(returned).catch(report) }
     catch (error) { report(error) }

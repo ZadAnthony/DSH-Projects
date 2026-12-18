@@ -34,15 +34,21 @@ import type {
   UpdateProjectRequest,
 } from "../../public-types.ts";
 import type { NativeProjectSource } from "../../shared/source-types.ts";
+import { projectDocumentCopy } from "../ui/copy.ts";
 import { unavailableReason } from "./references.ts";
 import {
   valueOf,
   type NativeFileOpenPort,
+  type ProjectBackgroundBotStatus,
   type ProjectId,
   type ProjectPermanentDeleteIntent,
   type ProjectSessionId,
   type ProjectsRemote,
 } from "./types.ts";
+
+function controllerCopy() {
+  return projectDocumentCopy(typeof document === "undefined" ? undefined : document);
+}
 
 function nativeProjectSource(
   source: StoredMemorySource,
@@ -99,7 +105,7 @@ export interface FeatureActionAdapters {
   readonly projectLifecycle: (input: ProjectLifecycleActionRequest) => Promise<ProjectLifecycleActionResult>;
   readonly listProjects: () => Promise<readonly ProjectRecord[]>;
   readonly createProject: (input: CreateProjectRequest) => Promise<CreateProjectResult>;
-  readonly getProject: (projectId: ProjectId) => Promise<ProjectDetail>;
+  readonly getProject: (projectId: ProjectId, signal?: AbortSignal) => Promise<ProjectDetail>;
   readonly readProjectSnapshot: (projectId: ProjectId, signal?: AbortSignal) => Promise<ProjectDetail>;
   readonly createExecutionSession: (input: CreateProjectSessionRequest) => Promise<ProjectDetail>;
   readonly renameExecutionSession: (input: RenameExecutionSessionRequest) => Promise<RenameExecutionSessionResult>;
@@ -112,6 +118,8 @@ export interface FeatureActionAdapters {
   readonly overviewActions: OverviewClientActions;
   readonly overviewSource: (projectId: ProjectId, reference: OverviewSourceRef) => Promise<OverviewSourceView>;
   readonly memoryActions: (projectId: ProjectId) => ProjectMemorySettingsActions;
+  readonly readBackgroundBotStatus?: (projectId: ProjectId, signal?: AbortSignal) => Promise<ProjectBackgroundBotStatus | undefined>;
+  readonly retryBackgroundMemoryBot?: (projectId: ProjectId, signal?: AbortSignal) => Promise<ProjectBackgroundBotStatus | ProjectBackgroundBotStatus['memoryBot'] | void>;
   readonly scheduleActions: (projectId: ProjectId) => ScheduleSettingsActions;
   readonly executionDefaultsActions: (projectId: ProjectId) => ExecutionDefaultsActions;
   readonly projectInstructionsActions: (projectId: ProjectId) => ProjectInstructionsActions;
@@ -134,8 +142,9 @@ export function createFeatureActions(deps: FeatureActionDeps): FeatureActionAdap
       );
     // The Memory owner alone interprets legacy record/file/settings locators; Projects no longer has a record source API.
     const read = valueOf(await remote.memorySource({ projectId, source }));
-    if (!read.readable) throw new Error(read.reason ?? '来源当前不可读。');
-    return [read.text ?? '', ...(read.partial ? ['仅显示有限原文；完整正文请使用来源分页入口。'] : []), ...(read.limitations ?? [])].join('\n');
+    const copy = controllerCopy();
+    if (!read.readable) throw new Error(read.reason ?? copy('controller.sourceUnreadable'));
+    return [read.text ?? '', ...(read.partial ? [copy('controller.sourcePartialPreview')] : []), ...(read.limitations ?? [])].join('\n');
   };
 
   const memoryActions = (projectId: ProjectId): ProjectMemorySettingsActions => ({
@@ -201,8 +210,14 @@ export function createFeatureActions(deps: FeatureActionDeps): FeatureActionAdap
       deps.applySourceInvalidations(result.detail);
       return result;
     },
-    getProject: async (projectId) => {
-      const detail = valueOf(await remote.get({ projectId }));
+    getProject: async (projectId, signal) => {
+      signal?.throwIfAborted();
+      const result =
+        signal === undefined
+          ? await remote.get({ projectId })
+          : await remote.get({ projectId }, signal);
+      signal?.throwIfAborted();
+      const detail = valueOf(result);
       deps.applySourceInvalidations(detail);
       return detail;
     },
@@ -259,7 +274,7 @@ export function createFeatureActions(deps: FeatureActionDeps): FeatureActionAdap
       if (unavailable.length === 0) return result;
       const items = result.items.filter(item => !deps.hasUnavailableSource(item.session.hostSessionId));
       return { status: items.length === 0 ? "unavailable" : "partial", items,
-        limitations: [...result.limitations, "部分来源会话正在删除或已删除，原聊天不可读取。"] };
+        limitations: [...result.limitations, controllerCopy()("controller.historyPartialDeleted")] };
     },
     readHistory: async (projectId, request, signal) => {
       const result = valueOf(await remote.readHistory({ projectId, ...request }, signal));
@@ -268,9 +283,10 @@ export function createFeatureActions(deps: FeatureActionDeps): FeatureActionAdap
         limitations: [], reason: unavailableReason(unavailable) };
     },
     openLibraryOriginal: async target => {
-      if (target.kind === 'url') throw new Error('网页请使用原网页链接打开。');
+      const copy = controllerCopy();
+      if (target.kind === 'url') throw new Error(copy('controller.libraryOpenUrlDirectly'));
       if (deps.nativeFiles === undefined || !valueOf(await deps.nativeFiles.canOpenWorkspacePath())) {
-        throw new Error('当前宿主不支持本机打开；仍可读取实际文件预览。');
+        throw new Error(copy('controller.libraryNativeOpenUnsupported'));
       }
       valueOf(await deps.nativeFiles.openWorkspacePath({ path: target.path }));
     },
@@ -298,6 +314,24 @@ export function createFeatureActions(deps: FeatureActionDeps): FeatureActionAdap
     overviewSource: async (projectId, reference) =>
       valueOf(await remote.overviewSource({ projectId, reference })),
     memoryActions,
+    readBackgroundBotStatus: async (projectId, signal) => {
+      if (remote.backgroundBotStatus === undefined) return undefined;
+      signal?.throwIfAborted();
+      const result = await remote.backgroundBotStatus({ projectId }, signal);
+      signal?.throwIfAborted();
+      return valueOf(result);
+    },
+    retryBackgroundMemoryBot: async (projectId, signal) => {
+      if (remote.backgroundMemoryRetry === undefined) return undefined;
+      signal?.throwIfAborted();
+      const result = valueOf(await remote.backgroundMemoryRetry({ projectId }, signal));
+      signal?.throwIfAborted();
+      if (result !== null && typeof result === 'object') {
+        if ('memoryBot' in result) return result as ProjectBackgroundBotStatus;
+        if ('quarantinedBatches' in result) return result as ProjectBackgroundBotStatus['memoryBot'];
+      }
+      return undefined;
+    },
     scheduleActions: (projectId) => ({
       read: async () => valueOf(await remote.scheduleRead({ projectId })),
       save: async (input) => valueOf(await remote.scheduleSave({

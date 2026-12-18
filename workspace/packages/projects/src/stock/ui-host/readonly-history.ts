@@ -187,13 +187,13 @@ export class ReadonlySessionHistoryController {
     try {
       // The directory action and any one-time projection bootstrap end before
       // yielding. Only the selected opening frame survives the follow.
-      const opening = await this.withSource(address, signal, async source => {
+      const opening = await this.withSource(address, signal, async (source, validatedProjections) => {
         signal.throwIfAborted()
         const cursor = source.directory.nextSeq === 0 ? -1 : SessionSeq(source.directory.nextSeq - 1)
         snapshotCursor = cursor
         const page = uiHistoryWindow(source.directory, cursor, undefined, request.maxMessages ?? DEFAULT_MAX_MESSAGES, request.turnWindow)
         const records = (await uiHistoryEvents(source, page.from, page.to)).map(entryFor)
-        const projections = await uiHistoryProjections(this.ctx, source, signal)
+        const projections = validatedProjections ?? await uiHistoryProjections(this.ctx, source, signal)
         let assistantStream = request.assistantStream === true
           ? this.assistantStreams.get(target)?.snapshot() ?? { revision: 0 }
           : undefined
@@ -269,7 +269,7 @@ export class ReadonlySessionHistoryController {
   private async withSource<T>(
     address: SessionAddress,
     signal: AbortSignal,
-    action: (source: ProjectDirectoryObservation) => Promise<T>,
+    action: (source: ProjectDirectoryObservation, projections?: SessionProjectionBaseline) => Promise<T>,
   ): Promise<T> {
     const sessionId = addressId(address)
     try {
@@ -277,7 +277,7 @@ export class ReadonlySessionHistoryController {
         if (observation.directory.header.cwd === undefined) rejectNotFound(address)
         const projections = address.kind === 'subagent' ? await uiHistoryProjections(this.ctx, observation, signal) : undefined
         validateAddress(address, observation.directory.header, observation.directory.inheritedEventCount, projections)
-        return action(observation)
+        return action(observation, projections)
       }, { signal })
     } catch (error) {
       if (error instanceof SessionPersistenceNotFoundError) rejectNotFound(address)

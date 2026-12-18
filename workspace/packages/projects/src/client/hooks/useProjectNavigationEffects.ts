@@ -6,7 +6,7 @@ import {
   type MutableRefObject,
   type SetStateAction,
 } from "react";
-import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots";
+import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots/client";
 import type {
   ProjectDetail,
   ProjectSessionRecord,
@@ -84,8 +84,15 @@ export function useProjectNavigationEffects({
 }) {
   const currentProjectDetail = useRef(projectDetail);
   currentProjectDetail.current = projectDetail;
-  const replyCommittedDetail = useRef<ProjectDetail>();
-  const handledNavigation = useRef<ProjectPanelNavigation["id"]>();
+  const lastProjectId = useRef<string | undefined>(
+    screen.kind === "project" ? screen.projectId : undefined,
+  );
+  if (screen.kind === "project") lastProjectId.current = screen.projectId;
+  else if (screen.kind === "list") lastProjectId.current = undefined;
+  const replyCommittedDetail = useRef<ProjectDetail | undefined>(undefined);
+  const handledNavigation = useRef<ProjectPanelNavigation["id"] | undefined>(
+    undefined,
+  );
 
   useEffect(
     () => () => {
@@ -114,10 +121,15 @@ export function useProjectNavigationEffects({
     handledNavigation.current = projectNavigation.id;
     replyNavigation.current?.abort();
     const epoch = ++viewEpoch.current;
+    const targetProjectId = projectNavigation.detail.project.id;
+    const currentProjectId =
+      screen.kind === "project" ? screen.projectId : lastProjectId.current;
+    const sameProject = currentProjectId === targetProjectId;
+    lastProjectId.current = targetProjectId;
     const readingCurrentProject =
       projectNavigation.target.source !== undefined &&
       screen.kind === "project" &&
-      screen.projectId === projectNavigation.detail.project.id;
+      screen.projectId === targetProjectId;
     if (!readingCurrentProject) {
       setReferenceRefresh({
         detail: projectNavigation.detail,
@@ -142,7 +154,11 @@ export function useProjectNavigationEffects({
     );
     setExecutionCreateOrigin(undefined);
     setSettingsWindow(undefined);
-    reading.clearReadingPanels();
+    if (sameProject) {
+      reading.clearReadingPanels();
+    } else {
+      reading.resetReadingState();
+    }
     setBusy(false);
     setError(undefined);
     setWarning(undefined);

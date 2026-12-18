@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type {} from '@deepseek-ai/dsh-api-session-controller'
 import { nativeSourceDigest } from '../../shared/native-source-host.ts'
 import type { ProjectRecordLocator } from './types.ts'

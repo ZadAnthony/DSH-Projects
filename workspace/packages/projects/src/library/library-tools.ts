@@ -55,16 +55,17 @@ export function installLibraryTools(agent: Agent, bindings: LibraryToolBindings)
   try {
     disposers.push(agent.ctx.tools.register(defineTool({
       name: 'project_library_list',
-      description: 'List one Project files directory level and explicit external references (Project files need no registration). Reports per-part read errors.',
-      parameters: { directory: { type: 'string', description: 'Relative Project file directory; omitted or empty means its root. Lists one directory layer.' } }, output: output(),
+      description: 'List one Project files directory level and external references (Project files auto-appear).',
+      parameters: { directory: { type: 'string', description: 'Relative directory (omit/empty for root).' } }, output: output(),
+      isConcurrencySafe: () => true,
       execute: (args, exec) => run(exec, request => bindings.service.list({ ...request, directory: args.directory }, exec.signal)),
     })))
     disposers.push(agent.ctx.tools.register(defineTool({
       name: 'project_library_add',
-      description: 'Register an external file, directory, or http/https URL reference without copying or checking the original (Project files already appear automatically). On `unknown`, reread references before retrying.',
+      description: 'Register an external file, directory, or http/https URL reference (does not copy/check original). Reread on `unknown`.',
       parameters: {
         name: { type: 'string', required: true }, kind: { type: 'string', required: true, enum: ['file', 'directory', 'url'] },
-        location: { type: 'string', required: true, description: 'Actual path in this session execution world, or http/https URL.' },
+        location: { type: 'string', required: true, description: 'Local path or http/https URL.' },
         description: { type: 'string' },
       }, output: output(),
       execute: (args, exec) => mutate(exec, async request => {
@@ -80,8 +81,9 @@ export function installLibraryTools(agent: Agent, bindings: LibraryToolBindings)
     })))
     disposers.push(agent.ctx.tools.register(pager.wrap(defineTool({
       name: 'project_library_open',
-      description: 'Read current file/reference via `project_relative_path` or `entry_id` (not both; empty `project_relative_path` lists root). URLs return references; binary files return metadata only.',
+      description: 'Open file/reference via `project_relative_path` or `entry_id` (exclusive; empty path lists root). Binary/URL return metadata.',
       parameters: { project_relative_path: { type: 'string' }, entry_id: { type: 'string' } }, output: output(),
+      isConcurrencySafe: () => true,
       execute: (args, exec) => run(exec, async request => {
         if ((args.entry_id === undefined) === (args.project_relative_path === undefined)) {
           throw new ToolArgsError(['Specify exactly one Library file location: provide either project_relative_path or entry_id, not both.'])
@@ -94,7 +96,7 @@ export function installLibraryTools(agent: Agent, bindings: LibraryToolBindings)
     }), { textField: 'text' })))
     disposers.push(agent.ctx.tools.register(defineTool({
       name: 'project_library_remove',
-      description: 'Remove an explicit Library reference without deleting the underlying file or directory. On `unknown`, reread references before retrying.',
+      description: 'Remove an explicit Library reference (keeps underlying file/dir). Reread on `unknown`.',
       parameters: { entry_id: { type: 'string', required: true } }, output: output(),
       execute: (args, exec) => mutate(exec, async request => {
         await bindings.service.remove({ ...request, entryId: args.entry_id }, exec.signal)

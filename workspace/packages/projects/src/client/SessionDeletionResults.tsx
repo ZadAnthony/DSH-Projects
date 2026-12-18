@@ -1,6 +1,6 @@
 import React, { type ReactNode } from "react";
-import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots";
-import { Button, ErrorState, Tag } from "./ui/index.ts";
+import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots/client";
+import { Button, ErrorState, StateDot, Tag } from "./ui/index.ts";
 import type { ProjectRecord, ProjectSessionDeletionResult } from "../public-types.ts";
 
 type Translate = PropsLocale<"projects">["t"];
@@ -101,16 +101,23 @@ export function ProjectDeletionResult({ project, results, t, busy, onContinue }:
   const current = lifecycle?.kind === "deleted" ? undefined : lifecycle;
   return <section className="dsh-projects__deletion-results dsp-deletion-results dsp-deletion-project" data-state={lifecycle?.kind ?? 'deleting'} aria-label={t("project.deletion.title")}>
     <h2>{t("project.deletion.title")}</h2>
-    <p className="dsp-deletion-project-status" role="status">{lifecycle === undefined ? t("deletion.processing")
-      : t(`project.deletion.${lifecycle.kind}`)}</p>
-    <p className="dsp-deletion-note">{t("project.deletion.readonly")}</p>
+    <p className="dsp-deletion-project-status" role="status">
+      {busy && lifecycle?.kind === "deleting" && <StateDot state="ongoing" />}
+      {lifecycle === undefined ? t("deletion.processing")
+        : t(`project.deletion.${lifecycle.kind}`)}
+    </p>
+    <p className="dsp-deletion-note">
+      {busy && lifecycle?.kind === "deleting"
+        ? t("project.deletion.autoReturn")
+        : t("project.deletion.readonly")}
+    </p>
     {lifecycle?.kind !== "deleted" && <p className="dsp-deletion-attachment-status"><span>{t("project.deletion.files")}</span><strong>{current?.progress.projectFiles === undefined
       ? t("sessions.deletion.unconfirmed") : t(`sessions.deletion.progress.${current.progress.projectFiles}`)}</strong></p>}
     {current?.failure !== undefined && <ErrorState className="dsp-deletion-error" title={t(`sessions.deletion.stage.${current.failure.stage}`)} diagnostic={{ label: t('p5.panel.errorDetails'), content: current.failure.message }} inline>
       <p>{t(`sessions.deletion.certainty.${current.failure.certainty}`)}</p>
     </ErrorState>}
     <SessionDeletionResults results={results} t={t} />
-    {lifecycle !== undefined && lifecycle.kind !== "deleted" && <Button className="projects-ui__danger-action" variant="outline" size="sm" type="button" disabled={busy}
+    {lifecycle !== undefined && lifecycle.kind !== "deleted" && !(busy && lifecycle.kind === "deleting") && <Button className="projects-ui__danger-action" variant="outline" size="sm" type="button" disabled={busy}
       onClick={onContinue}>{t("project.deletion.continue")}</Button>}
   </section>;
 }

@@ -24,18 +24,6 @@ export { installProjectCurrentSessionPickers, type ProjectCurrentSessionPickerPo
 export { installProjectPresentedFiles, type ProjectPresentedFilesPorts } from './deliverables/index.ts'
 export { installProjectChangedFiles, type ProjectChangedFilesPorts } from './changes/index.ts'
 
-/** These factories must remain external in the normal plugin's dsh.client.external table. */
-export const PROJECT_NATIVE_CAPABILITY_EXTERNALS = Object.freeze([
-  '@deepseek-ai/dsh-client-ui-input-trigger/client',
-  '@deepseek-ai/dsh-client-ui-commands/client',
-  '@deepseek-ai/dsh-client-ui-reference/client',
-  '@deepseek-ai/dsh-client-ui-model-selection/client',
-  '@deepseek-ai/dsh-client-ui-approval/client',
-  '@deepseek-ai/dsh-client-ui-user-questions/client',
-  '@deepseek-ai/dsh-client-ui-plan/client',
-  '@deepseek-ai/dsh-client-resources/client',
-] as const)
-
 export interface ProjectNativeCapabilities {
   readonly mode: 'live' | 'reader'
   readonly shortcuts: ProjectScopedShortcuts | undefined
@@ -75,7 +63,7 @@ async function awaitNativeService(ctx: Context, plugin: Parameters<Context['regi
  * Goal is deliberately absent: its commands must also be excluded by the Project catalog owner.
  */
 export async function installProjectNativeCapabilities(ctx: Context, ports: ProjectNativeCapabilityPorts): Promise<ProjectNativeCapabilities> {
-  if (ctx.get('remote') !== ports.remote) throw new Error('Projects capabilities must use the private Domain Remote')
+  if ((ctx.get('remote') as unknown) !== (ports.remote as unknown)) throw new Error('Projects capabilities must use the private Domain Remote')
   if (ports.changedFiles !== undefined && ports.presentedFiles === undefined) throw new Error('Projects changed-file cards require the shared presented-files definition owner')
   const planNavigation = ports.planNavigation ?? new ProjectPlanNavigation(ctx, ports.openResourceFallback, ports.selectedTools?.openSubagentAside)
   requireMethod(planNavigation.sidebarRight, 'openResource', 'sidebarRight')
@@ -83,12 +71,12 @@ export async function installProjectNativeCapabilities(ctx: Context, ports: Proj
   requireMethod(planNavigation.sidebarRight.mounted, 'subscribe', 'sidebarRight.mounted')
   requireMethod(planNavigation.sidebarRightTabs, 'register', 'sidebarRightTabs')
   requireMethod(planNavigation, 'mount', 'planNavigation')
-  for (const [owner, method] of [['commands', 'list'], ['commands', 'execute'], ['fileReferences', 'list'], ['sessionReferenceResolver', 'candidates'], ['userQuestions', 'answer'], ['userQuestions', 'attachWait']] as const) {
+  for (const [owner, method] of [['models', 'catalog'], ['subagents', 'prompt'], ['subagents', 'interruptByUser'], ['subagents', 'selectModelByUser'], ['commands', 'list'], ['commands', 'execute'], ['fileReferences', 'list'], ['sessionReferenceResolver', 'candidates'], ['workspaceFiles', 'stat'], ['userQuestions', 'answer'], ['userQuestions', 'attachWait']] as const) {
     requireMethod(ports.remote[owner], method, `remote.${owner}`)
   }
   // Cordis treats dotted injection names as service keys. Publishing a Remote
   // object alone does not activate native plugins that inject its namespaces.
-  for (const owner of ['session', 'commands', 'fileReferences', 'sessionReferenceResolver', 'userQuestions'] as const) {
+  for (const owner of ['session', 'models', 'subagents', 'commands', 'fileReferences', 'sessionReferenceResolver', 'workspaceFiles', 'userQuestions'] as const) {
     const key = `remote.${owner}`
     if (ctx.get(key) === undefined) ctx.provide(key, ports.remote[owner])
     else if (ctx.get(key) !== ports.remote[owner]) throw new Error(`Projects native namespace belongs to another owner: ${key}`)

@@ -1,5 +1,5 @@
 /** Plan-only navigation owner. Its history/resource provider is installed by stock ui-plan. */
-import { useSyncExternalStore } from 'react'
+import { useEffect, useRef, useSyncExternalStore } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-client-ui-session/client'
@@ -194,16 +194,67 @@ export class ProjectPlanNavigation implements ProjectPlanNavigationPort {
 function ProjectPlanPreview({ owner }: { readonly owner: ProjectPlanNavigation }) {
   const view = useSyncExternalStore(owner.view.subscribe, owner.view.getSnapshot)
   useSyncExternalStore(owner.subscribeLocale, owner.readLocale)
+  const sectionRef = useRef<HTMLElement>(null)
+  const closeButtonRef = useRef<HTMLButtonElement>(null)
+  const openedAddressRef = useRef<string | undefined>(undefined)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
+
+  const closePreview = () => {
+    const doc = sectionRef.current?.ownerDocument ?? (typeof document === 'undefined' ? undefined : document)
+    const previousFocus = previousFocusRef.current
+    previousFocusRef.current = null
+    owner.close()
+    if (
+      previousFocus !== null &&
+      previousFocus.isConnected &&
+      !previousFocus.matches(':disabled, [aria-disabled="true"]') &&
+      (doc === undefined || doc.activeElement === doc.body || doc.activeElement === null || sectionRef.current?.contains(doc.activeElement))
+    ) {
+      previousFocus.focus()
+    }
+  }
+
+  useEffect(() => {
+    const address = view?.address
+    if (address === undefined) {
+      openedAddressRef.current = undefined
+      previousFocusRef.current = null
+      return
+    }
+    const doc = sectionRef.current?.ownerDocument ?? (typeof document === 'undefined' ? undefined : document)
+    if (openedAddressRef.current !== address) {
+      if (openedAddressRef.current === undefined && doc !== undefined) {
+        const active = doc.activeElement
+        const ElementCtor = doc.defaultView?.HTMLElement ?? HTMLElement
+        previousFocusRef.current =
+          active instanceof ElementCtor && !sectionRef.current?.contains(active) ? active : null
+      }
+      openedAddressRef.current = address
+      closeButtonRef.current?.focus()
+    }
+    if (doc === undefined) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing) return
+      if (doc.querySelector('[role="dialog"][aria-modal="true"]') !== null) return
+      if (!sectionRef.current?.contains(doc.activeElement)) return
+      event.preventDefault()
+      event.stopPropagation()
+      closePreview()
+    }
+    doc.addEventListener('keydown', onKeyDown)
+    return () => { doc.removeEventListener('keydown', onKeyDown) }
+  }, [owner, view?.address])
+
   if (view === undefined) return null
   const plan = view.resource.value
   const t = owner.translate
   const title = plan?.title ?? view.title
   const unavailable = view.resource.status === 'none'
   const failed = view.resource.status === 'failed'
-  return <section role="dialog" aria-label={plan?.title ?? view.title} data-projects-plan-preview={view.address}
+  return <section ref={sectionRef} role="dialog" aria-modal="false" aria-label={plan?.title ?? view.title} data-projects-plan-preview={view.address}
     className="projects-ui__stock-aside projects-ui__stock-plan">
     <header className="projects-ui__stock-head"><Tooltip label={title}><strong className="projects-ui__stock-title">{title}</strong></Tooltip>
-      <IconAction aria-label={t('whole.stock.plan.close')} title={t('whole.stock.plan.close')} icon={<IconCloseOutlineRegular />} onClick={() => owner.close()} />
+      <IconAction ref={closeButtonRef} aria-label={t('whole.stock.plan.close')} title={t('whole.stock.plan.close')} icon={<IconCloseOutlineRegular />} onClick={closePreview} />
     </header>
     <div className="projects-ui__stock-plan-content">
       {failed || unavailable ? <ErrorState title={t('whole.stock.plan.unavailable')} description={view.resource.failure?.message}

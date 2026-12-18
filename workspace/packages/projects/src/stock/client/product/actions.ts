@@ -1,5 +1,5 @@
 /** Join the controller's project actions with the actual product file owner. */
-import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots'
+import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ProjectsPanelActions, ProjectsPanelCoreActions } from '../../../client/controller.ts'
 import type { ProjectConversationFileRequest, ReadConversationFile } from '../../../client/workflow-navigation.ts'
 

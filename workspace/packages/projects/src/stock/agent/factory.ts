@@ -1,15 +1,18 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { modelSelectionProjectionDefinition } from '@deepseek-ai/dsh-agent'
-import type { AgentFactory, AgentHandle, AgentOptions, AgentSetup, CreateAgentOptions, ResumeAgentOptions, Agent, InboxState, ModelSelectionProjectionState } from '@deepseek-ai/dsh-agent'
+import type { AgentFactory, AgentHandle, AgentOptions, AgentSetup, CreateAgentFromDataOptions, CreateAgentOptions, ResumeAgentOptions, Agent, InboxState, ModelSelectionProjectionState } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-api-session-controller/types'
-import { interruptedTurnClosers, SessionPreparation, SessionLogOffset, SessionSeq, type Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { buildSessionHeader, checkSessionLog, interruptedTurnClosers, SessionLogOffset, SessionSeq, type Session, type SessionId } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, type SessionData } from '@deepseek-ai/dsh-session-data'
+import { SessionPreparation } from '@deepseek-ai/dsh-session-store'
 import type { SessionHandle, SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import { createProjectRecordingPort, projectRecordingPolicy } from '../recording/index.ts'
 import { inboxProjectionDefinition } from './inbox.ts'
 import { userInputTimingProjectionDefinition, type UserInputTimingState } from '../../shared/input-timing.ts'
-import { ProjectAgent } from './driver.ts'
+import { ProjectAgent, validateMaxStepsPerTurn } from './driver.ts'
+import { resolveProjectLoopGuardOptions, type ProjectLoopGuardOptions, type ResolvedProjectLoopGuardOptions } from './loop-guard.ts'
 import { installProjectDriverSchemas, type ProjectDriverPersistence, type ProjectRequestHooks, type ProjectSchemaPersistence } from '../request/dispatch.ts'
 import { initializeProjectRequestProjection, applyProjectRequestProjection, disposeProjectRequestProjection } from '../request/records.ts'
 import { ProjectSessionPersistence, ProjectSessionHandle } from '../persistence/index.ts'
@@ -29,6 +32,8 @@ export interface ProjectAgentFactoryOptions {
   setupBase?: ProjectAgentSetup
   request?: ProjectRequestHooks
   maxParallelToolCalls?: number
+  maxStepsPerTurn?: number
+  loopGuard?: ProjectLoopGuardOptions
 }
 interface OwnedPersistence extends SessionPersistence, ProjectSchemaPersistence {
   registerSessionOwner(id: SessionId, owner: { projectId: string; logicalSessionId: string }): void
@@ -72,7 +77,11 @@ async function abortable<T>(job: PromiseLike<T> | T, signal: AbortSignal, abando
 /** One writer per exact Session; all native and Projects events use the same append chain. */
 export class ProjectWritePath implements ProjectDriverPersistence, ProjectWriterRoute {
   private tail: Promise<void> = Promise.resolve()
-  private readonly acknowledgements = new Map<number, Promise<void>>()
+  private readonly pendingEvents: import('@deepseek-ai/dsh-session').SessionEvent[] = []
+  private pendingTimer: ReturnType<typeof setImmediate> | undefined
+  private appendInFlight = false
+  private readonly waiters: Array<{ readonly targetNext: number; readonly resolve: () => void; readonly reject: (error: unknown) => void }> = []
+  private activeFlush: { readonly targetSeq: number; readonly promise: Promise<void> } | undefined
   private readonly readConfirmation = new AsyncLocalStorage<{ active: boolean; targetNext: number; signal?: AbortSignal }>()
   private readonly confirmations = new Set<Promise<void>>()
   private failed: unknown
@@ -86,7 +95,84 @@ export class ProjectWritePath implements ProjectDriverPersistence, ProjectWriter
   private bootstrapped = false
   constructor(private readonly ctx: Context, readonly session: Session, private readonly handle: SessionHandle, count: number, private readonly stop: () => void) { this.storedCount = count; this.ackNext = count }
   assertHealthy(): void { if (this.failed !== undefined) throw this.failed }
-  fail(error: unknown): void { this.failed ??= error instanceof Error ? error : new Error('Project journal recording failed', { cause: error }); this.stop() }
+  fail(error: unknown): void {
+    this.recordFailure(error instanceof Error ? error : new Error('Project journal recording failed', { cause: error }))
+  }
+  private recordFailure(error: unknown): void {
+    this.failed ??= error
+    this.cancelPendingTimer()
+    this.pendingEvents.length = 0
+    this.rejectWaiters(this.failed)
+    this.stop()
+  }
+  private cancelPendingTimer(): void {
+    if (this.pendingTimer !== undefined) { clearImmediate(this.pendingTimer); this.pendingTimer = undefined }
+  }
+  private resolveWaiters(): void {
+    if (this.waiters.length === 0) return
+    let write = 0
+    for (let index = 0; index < this.waiters.length; index++) {
+      const waiter = this.waiters[index]!
+      if (waiter.targetNext <= this.ackNext) waiter.resolve()
+      else this.waiters[write++] = waiter
+    }
+    this.waiters.length = write
+  }
+  private rejectWaiters(error: unknown): void {
+    if (this.waiters.length === 0) return
+    const pending = this.waiters.splice(0)
+    for (const waiter of pending) waiter.reject(error)
+  }
+  private minWaiterTarget(): number | undefined {
+    let target: number | undefined
+    for (const waiter of this.waiters) if (target === undefined || waiter.targetNext < target) target = waiter.targetNext
+    return target
+  }
+  private schedulePump(): void {
+    if (this.appendInFlight || this.pendingTimer !== undefined || this.pendingEvents.length === 0) return
+    this.pendingTimer = setImmediate(() => {
+      this.pendingTimer = undefined
+      this.pump()
+    })
+  }
+  private pump(upToNext = this.storedCount): void {
+    if (this.appendInFlight || this.pendingEvents.length === 0) return
+    if (this.failed !== undefined) {
+      this.cancelPendingTimer()
+      this.pendingEvents.length = 0
+      this.rejectWaiters(this.failed)
+      return
+    }
+    const pendingStart = this.storedCount - this.pendingEvents.length
+    if (upToNext <= pendingStart) return
+    this.cancelPendingTimer()
+    const count = Math.min(this.pendingEvents.length, upToNext - pendingStart)
+    const batch = count === this.pendingEvents.length
+      ? this.pendingEvents.splice(0)
+      : this.pendingEvents.splice(0, count)
+    const next = pendingStart + batch.length
+    this.appendInFlight = true
+    this.tail = this.tail.then(async () => {
+      try {
+        this.assertHealthy()
+        await this.handle.append(batch)
+        this.ackNext = next
+        this.assertHealthy()
+      } catch (error) {
+        this.appendInFlight = false
+        this.recordFailure(error)
+        throw error
+      }
+      this.appendInFlight = false
+      this.resolveWaiters()
+      if (this.failed === undefined && this.pendingEvents.length > 0) {
+        const minWaiter = this.minWaiterTarget()
+        if (minWaiter !== undefined) this.pump(minWaiter)
+        else this.schedulePump()
+      }
+    })
+    void this.tail.catch(() => {})
+  }
   private enqueue(events: readonly import('@deepseek-ai/dsh-session').SessionEvent[]): void {
     if (events.length === 0) return
     try {
@@ -97,15 +183,8 @@ export class ProjectWritePath implements ProjectDriverPersistence, ProjectWriter
       }
     } catch (error) { this.fail(error); throw error }
     this.storedCount += events.length
-    const next = this.storedCount
-    this.tail = this.tail.then(async () => { this.assertHealthy(); await this.handle.append(events); this.ackNext = next }).catch(error => {
-      this.failed ??= error
-      this.stop()
-      throw error
-    })
-    this.acknowledgements.set(next, this.tail)
-    void this.tail.then(() => this.acknowledgements.delete(next), () => this.acknowledgements.delete(next))
-    void this.tail.catch(() => {})
+    for (let index = 0; index < events.length; index++) this.pendingEvents.push(events[index]!)
+    this.schedulePump()
   }
   async attach(): Promise<void> {
     this.captureBootstrap()
@@ -139,11 +218,19 @@ export class ProjectWritePath implements ProjectDriverPersistence, ProjectWriter
     if (this.ackNext >= targetNext) return
     // Only a batch covering this cut is required. Later queued batches remain
     // owned by the writer, but are not dependencies of an older observation.
-    let required: Promise<void> | undefined
-    for (const [next, pending] of this.acknowledgements) if (next >= targetNext) { required = pending; break }
+    const waiter = Promise.withResolvers<void>()
+    const entry = { targetNext, resolve: waiter.resolve, reject: waiter.reject }
+    this.waiters.push(entry)
+    void waiter.promise.catch(() => {})
+    this.pump(targetNext)
     // The writer already owns this append chain. A read waiting for its ACK
     // owns no storage operation yet; cancellation retires only that waiter.
-    if (required !== undefined) await (signal === undefined ? required : abortable(required, signal))
+    try {
+      await (signal === undefined ? waiter.promise : abortable(waiter.promise, signal))
+    } finally {
+      const index = this.waiters.indexOf(entry)
+      if (index !== -1) this.waiters.splice(index, 1)
+    }
     this.assertHealthy(); signal?.throwIfAborted()
     if (this.ackNext < targetNext) { const error = new Error('PROJECT_WRITER_ACK_CUT_UNCONFIRMED'); this.fail(error); throw error }
   }
@@ -181,7 +268,7 @@ export class ProjectWritePath implements ProjectDriverPersistence, ProjectWriter
       else await this.handle.flush(signal === undefined ? undefined : { signal })
     }
     catch (error) {
-      if (!signal?.aborted || error !== signal.reason) { this.failed ??= error; this.stop() }
+      if (!signal?.aborted || error !== signal.reason) this.recordFailure(error)
       throw error
     }
     signal?.throwIfAborted()
@@ -195,10 +282,25 @@ export class ProjectWritePath implements ProjectDriverPersistence, ProjectWriter
     if (id !== this.session.id) return Promise.reject(new Error('PROJECT_PAYLOAD_FOREIGN_WRITER'))
     return (this.ctx.sessionPersistence as ProjectSessionPersistence).readPayload(id, ref, options)
   }
-  async flush(): Promise<void> {
-    await this.acknowledgeThrough(Number(this.session.seq))
-    try { await this.handle.flush() }
-    catch (error) { this.failed ??= error; this.stop(); throw error }
+  flush(): Promise<void> {
+    if (this.closing !== undefined) return this.closing
+    return this.flushOwned()
+  }
+  private flushOwned(): Promise<void> {
+    const targetSeq = Number(this.session.seq)
+    if (this.activeFlush !== undefined && this.activeFlush.targetSeq === targetSeq) {
+      return this.activeFlush.promise
+    }
+    const promise = (async () => {
+      await this.acknowledgeThrough(targetSeq)
+      try { await this.handle.flush() }
+      catch (error) { this.recordFailure(error); throw error }
+    })()
+    const entry = { targetSeq, promise }
+    this.activeFlush = entry
+    const clear = () => { if (this.activeFlush === entry) this.activeFlush = undefined }
+    void promise.then(clear, clear)
+    return promise
   }
   close(): Promise<void> {
     if (this.closing !== undefined) return this.closing
@@ -212,7 +314,8 @@ export class ProjectWritePath implements ProjectDriverPersistence, ProjectWriter
       this.accepting = false
       // 已接纳的真实lease确认须先结清；后来的读只等待本次关闭交接。
       await Promise.all(this.confirmations)
-      try { await this.flush() } catch (error) { failures.push(error) }
+      try { await this.flushOwned() } catch (error) { failures.push(error) }
+      this.cancelPendingTimer()
       try { await this.handle.close() } catch (error) { failures.push(error) }
       this.detach?.(); this.detachFlush?.(); this.detachRoute?.()
       if (failures.length) throw new AggregateError(failures, 'Project journal close failed')
@@ -232,12 +335,16 @@ export class ProjectAgentFactory implements AgentFactory {
   private closing: Promise<void> | undefined
   private readonly unregister: () => void
   private readonly persistence: OwnedPersistence
+  private readonly maxStepsPerTurn: number
+  private readonly loopGuard: ResolvedProjectLoopGuardOptions
   private readonly projectionsReady: Promise<void>
   private modelProjection!: ProjectionHandle<ModelSelectionProjectionState>
   private inboxProjection!: ProjectionHandle<InboxState>
   private timingProjection!: ProjectionHandle<UserInputTimingState>
   constructor(private readonly ctx: Context, private readonly options: ProjectAgentFactoryOptions = {}) {
-    if (!Number.isSafeInteger(options.maxParallelToolCalls ?? 4) || (options.maxParallelToolCalls ?? 4) < 1) throw new Error('invalid Project maxParallelToolCalls')
+    if (!Number.isSafeInteger(options.maxParallelToolCalls ?? 10) || (options.maxParallelToolCalls ?? 10) < 1) throw new Error('invalid Project maxParallelToolCalls')
+    this.maxStepsPerTurn = validateMaxStepsPerTurn(options.maxStepsPerTurn)
+    this.loopGuard = resolveProjectLoopGuardOptions(options.loopGuard)
     this.lifecycle = options.lifecycle
     this.persistence = ctx.sessionPersistence as OwnedPersistence
     if (!this.persistence?.registerProjectEventSchema) throw new Error('Projects requires its own SessionPersistence')
@@ -312,11 +419,10 @@ export class ProjectAgentFactory implements AgentFactory {
   private async createOwned(ownerCtx: Context, options: CreateAgentOptions, signal: AbortSignal, parent?: Agent): Promise<AgentHandle> {
     await abortable(this.projectionsReady, signal)
     this.assertParent(parent)
-    using preparation = SessionPreparation.create(this.ctx.sessions.prepare(options.sessionId, {
-      ...options.seed === undefined ? {} : { seed: options.seed },
-      ...options.meta === undefined ? {} : { meta: options.meta },
-      ...options.inheritedEventCount === undefined ? {} : { inheritedEventCount: options.inheritedEventCount },
-    }))
+    const initialHeader = buildSessionHeader(options.sessionId, options.meta)
+    const initialLog = checkSessionLog(options.sessionId, initialHeader, options.seed, options.inheritedEventCount, 'snapshot')
+    const initialData = new ArraySessionData(initialLog, this.ctx.sessionData)
+    using preparation = SessionPreparation.create(this.ctx.sessions.prepare(initialData, { mode: 'create' }))
     let stored: SessionHandle | undefined
     try {
       signal.throwIfAborted()
@@ -327,7 +433,9 @@ export class ProjectAgentFactory implements AgentFactory {
         const parentId = preparation.session.header.parentSession
         if (parentId === undefined || parent !== undefined && parent.id !== parentId) throw new Error('PROJECT_INHERITED_SOURCE_NOT_CONFIRMED')
         const rebound = await (this.persistence as ProjectSessionPersistence).copyInheritedSeed(options.sessionId, parentId, options.seed, { signal })
-        using copied = SessionPreparation.create(this.ctx.sessions.prepare(options.sessionId, { seed: [...rebound], meta: preparation.session.header, inheritedEventCount: preparation.session.inheritedEventCount, eventState: 'detached' }))
+        const copiedLog = checkSessionLog(options.sessionId, structuredClone(preparation.session.header), [...rebound], preparation.session.inheritedEventCount, 'detached')
+        const copiedData = new ArraySessionData(copiedLog, this.ctx.sessionData)
+        using copied = SessionPreparation.create(this.ctx.sessions.prepare(copiedData, { mode: 'create' }))
         return await this.setupAndPublish(ownerCtx, copied.session, stored, 0, options.agentOptions ?? {}, options.setup, signal, 'startup', parent, rebound)
       }
       return await this.setupAndPublish(ownerCtx, preparation.session, stored, 0, options.agentOptions ?? {}, options.setup, signal, 'startup', parent, options.seed ?? [])
@@ -350,12 +458,94 @@ export class ProjectAgentFactory implements AgentFactory {
       const cold = resumed
       const closers = interruptedTurnClosers(cold.events)
       if (closers.length) await stored.append(closers)
-      using preparation = SessionPreparation.create(this.ctx.sessions.prepare(options.resumeSessionId, {
-        seed: [...cold.events, ...closers], meta: structuredClone(stored.header),
-        inheritedEventCount: stored.inheritedEventCount, eventState: cold.eventState,
-      }))
+      const resumedLog = checkSessionLog(
+        options.resumeSessionId,
+        structuredClone(stored.header),
+        [...cold.events, ...closers],
+        stored.inheritedEventCount,
+        cold.eventState,
+      )
+      const resumedData = new ArraySessionData(resumedLog, this.ctx.sessionData)
+      using preparation = SessionPreparation.create(this.ctx.sessions.prepare(resumedData, { mode: 'restore' }))
       return await this.setupAndPublish(ownerCtx, preparation.session, stored, cold.events.length + closers.length, options.agentOptions ?? {}, options.setup, signal, 'resume', parent, [...cold.events, ...closers])
     } catch (error) { try { await stored?.close() } catch (cleanup) { throw new AggregateError([error, cleanup], 'Project creation and journal release were not fully confirmed', { cause: error }) }; throw error }
+  }
+  async createFromData(ownerCtx: Context, data: SessionData, options: CreateAgentFromDataOptions): Promise<AgentHandle> {
+    const sessionId = data.header.id
+    const kind = options.mode === 'create' ? 'create' : 'resume'
+    const parent = projectAgentParent()
+    try {
+      this.assertActive(ownerCtx)
+    } catch (error) {
+      await data.close().catch(() => {})
+      throw error
+    }
+    try {
+      return await this.creation(ownerCtx, sessionId, parent, kind, options.signal, signal => this.createFromDataOwned(ownerCtx, data, options, signal, parent))
+    } catch (error) {
+      await data.close().catch(() => {})
+      throw error
+    }
+  }
+  private async createFromDataOwned(
+    ownerCtx: Context,
+    data: SessionData,
+    options: CreateAgentFromDataOptions,
+    signal: AbortSignal,
+    parent?: Agent,
+  ): Promise<AgentHandle> {
+    await abortable(this.projectionsReady, signal)
+    this.assertParent(parent)
+    const sessionId = data.header.id
+    const initialEvents = data.snapshotEvents()
+    let dataClosed = false
+    const closeData = async () => {
+      if (dataClosed) return
+      dataClosed = true
+      await data.close()
+    }
+    let stored: SessionHandle | undefined
+    try {
+      const session = this.ctx.sessions.prepare(data, { mode: options.mode })
+      using preparation = SessionPreparation.create(session)
+      if (options.signal?.aborted !== true) {
+        await abortable(data.flush(), signal)
+      }
+      signal.throwIfAborted()
+      await closeData()
+      const existing = await abortable(this.persistence.stat(sessionId, { signal }), signal)
+      let storedCount = 0
+      if (existing !== undefined) {
+        const opened = await abortable((this.persistence as ProjectSessionPersistence).openForRun(sessionId, { signal }), signal, value => value.handle.close())
+        stored = opened.handle
+        storedCount = opened.canonicalCount
+        await this.assertProjectOwner(sessionId, parent, signal)
+      } else {
+        if (this.options.resolveOwner) this.persistence.registerSessionOwner(sessionId, await abortable(this.options.resolveOwner(sessionId, parent), signal))
+        stored = await abortable(this.persistence.create(preparation.session.header, { inheritedEventCount: preparation.session.inheritedEventCount, signal }), signal, handle => handle.close())
+        await this.assertProjectOwner(sessionId, parent, signal)
+      }
+      return await this.setupAndPublish(
+        ownerCtx,
+        preparation.session,
+        stored,
+        storedCount,
+        options.agentOptions ?? {},
+        options.setup,
+        signal,
+        options.mode === 'create' ? 'startup' : 'resume',
+        parent,
+        initialEvents,
+      )
+    } catch (error) {
+      const cleanupFailures: unknown[] = []
+      try { await closeData() } catch (cleanup) { cleanupFailures.push(cleanup) }
+      try { await stored?.close() } catch (cleanup) { cleanupFailures.push(cleanup) }
+      if (cleanupFailures.length) {
+        throw new AggregateError([error, ...cleanupFailures], 'Project creation from data and journal release were not fully confirmed', { cause: error })
+      }
+      throw error
+    }
   }
   private assertParent(parent: Agent | undefined): void {
     if (parent !== undefined && this.ctx.agents.get(parent.id) !== parent) throw new Error('Project parent must belong to the same runtime graph')
@@ -373,16 +563,16 @@ export class ProjectAgentFactory implements AgentFactory {
     signal.throwIfAborted()
     if (options.maxTokens !== undefined && (!Number.isSafeInteger(options.maxTokens) || options.maxTokens <= 0)) throw new Error('invalid Project maxTokens')
     initializeProjectRequestProjection(session, seed)
-    const detachProjection = this.ctx.on('session/event', (subject, event) => { if (subject === session) applyProjectRequestProjection(session, event) })
     let agent!: ProjectAgent
     const writer = new ProjectWritePath(this.ctx, session, stored, storedCount, () => agent?.haltPersistence())
     const dependencies = this.ctx.inject(['agents', 'sessions', 'sessionPersistence', 'sessionProjections', 'systemPrompt', 'llm', 'tools'], runtimeCtx => {
       agent = new ProjectAgent(runtimeCtx, session.id, options, session, writer,
         { modelSelection: this.modelProjection.readerFor(session), inbox: this.inboxProjection.readerFor(session) },
-        this.options.request, this.options.maxParallelToolCalls ?? 4)
+        this.options.request, this.options.maxParallelToolCalls ?? 10,
+        { maxStepsPerTurn: this.maxStepsPerTurn, loopGuard: this.loopGuard })
     })
     try { await abortable(dependencies.await(), signal) }
-    catch (error) { const cleanup = await Promise.allSettled([dependencies.dispose(), writer.close()]); detachProjection(); disposeProjectRequestProjection(session); const errors = cleanup.flatMap(value => value.status === 'rejected' ? [value.reason] : []); if (errors.length) throw new AggregateError([error, ...errors], 'Project driver setup and close failed', { cause: error }); throw error }
+    catch (error) { const cleanup = await Promise.allSettled([dependencies.dispose(), writer.close()]); disposeProjectRequestProjection(session); const errors = cleanup.flatMap(value => value.status === 'rejected' ? [value.reason] : []); if (errors.length) throw new AggregateError([error, ...errors], 'Project driver setup and close failed', { cause: error }); throw error }
     let detachAgent: (() => void) | undefined
     let detachSession: (() => void) | undefined
     let disposing: Promise<void> | undefined
@@ -399,7 +589,7 @@ export class ProjectAgentFactory implements AgentFactory {
       try { await writer.close() } catch (error) { failures.push(error) }
       detachAgent?.(); detachSession?.()
       try { await dependencies.dispose() } catch (error) { failures.push(error) }
-      detachProjection(); disposeProjectRequestProjection(session)
+      disposeProjectRequestProjection(session)
       this.active.delete(handle)
       this.parents.delete(handle)
       if (failures.length) throw new AggregateError(failures, 'Project agent disposal failed')

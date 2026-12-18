@@ -1,7 +1,7 @@
 import { projectCopy, type ProjectsTranslate } from './ui/copy.ts'
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import type { ConnectionHandle, ModelSelection } from '@deepseek-ai/dsh-api-remotes/client';
-import { Button, ErrorState, LoadingState, Select } from './ui/index.ts';
+import { Button, ErrorState, formatErrorMessage, LoadingState, Select } from './ui/index.ts';
 import type { ModelDirectory } from '@deepseek-ai/dsh-client-ui-model-selection/client';
 
 type Directory = Pick<ModelDirectory, 'store' | 'load' | 'select'>;
@@ -26,13 +26,13 @@ export function ProjectMainModelControl({ acquireDirectory, generation , transla
     let lease: ReturnType<ProjectMainModelControlInjected['acquireDirectory']>;
     try { lease = acquireDirectory(); }
     catch (error: unknown) {
-      setOpened({ generation: currentGeneration, error: error instanceof Error ? error.message : String(error) });
+      setOpened({ generation: currentGeneration, error: formatErrorMessage(error) });
       return;
     }
     void lease.ready.then(directory => {
       if (active) setOpened({ generation: currentGeneration, directory });
     }).catch((error: unknown) => {
-      if (active) setOpened({ generation: currentGeneration, error: error instanceof Error ? error.message : String(error) });
+      if (active) setOpened({ generation: currentGeneration, error: formatErrorMessage(error) });
     });
     return () => { active = false; lease.release(); };
   }, [acquireDirectory, currentGeneration]);
@@ -54,7 +54,7 @@ function ProjectModelDirectoryControl({ directory, generation , copy}: { directo
     () => generation.getSnapshot() !== undefined,
   );
   const [actionError, setActionError] = useState<string | null>(null);
-  const showError = (error: unknown) => setActionError(error instanceof Error ? error.message : String(error));
+  const showError = (error: unknown) => setActionError(formatErrorMessage(error));
   const load = () => {
     setActionError(null);
     void directory.load().catch(showError);

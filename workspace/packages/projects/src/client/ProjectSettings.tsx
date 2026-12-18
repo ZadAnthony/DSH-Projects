@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { flushSync } from 'react-dom'
-import { Button, ErrorState, IconCodeOutlineRegular, IconDatabaseOutlineRegular, IconFolderOpenOutlineRegular, IconGaugeOutlineRegular, IconSettingsOutlineRegular, Input, LoadingState, Modal, Select, SettingsShell, projectCopy, type ProjectsTranslate } from './ui/index.ts'
+import { Button, DiscardConfirmModal, ErrorState, IconCodeOutlineRegular, IconDatabaseOutlineRegular, IconFolderOpenOutlineRegular, IconGaugeOutlineRegular, IconSettingsOutlineRegular, Input, LoadingState, Select, SettingsShell, projectCopy, type ProjectsTranslate } from './ui/index.ts'
 import type { ProjectDetail, ProjectEnvironmentView } from '../public-types.ts'
 import { ExecutionDefaultsSettings, ProjectInstructionsSettings, SessionInstructionsSettings } from '../features/settings/client.ts'
 import { UsagePanel } from '../features/usage/client.ts'
@@ -12,7 +12,7 @@ import { applySettingsDraftDiscards, useSettingsDraftGuard, type RegisterSetting
 type Page = 'general' | 'memory' | 'execution' | 'usage'
 export interface ProjectSettingsProps {
   readonly detail: ProjectDetail
-  readonly actions: Pick<ProjectsPanelActions, 'updateProject' | 'memoryActions' | 'executionDefaultsActions' | 'projectInstructionsActions' | 'sessionInstructionsActions' | 'settingsEnvironment' | 'usageActions'>
+  readonly actions: Pick<ProjectsPanelActions, 'updateProject' | 'memoryActions' | 'executionDefaultsActions' | 'projectInstructionsActions' | 'sessionInstructionsActions' | 'settingsEnvironment' | 'usageActions'> & Partial<Pick<ProjectsPanelActions, 'readBackgroundBotStatus' | 'retryBackgroundMemoryBot'>>
   readonly initialPage?: Page
   readonly initialSessionId?: string
   readonly initialMemoryId?: string
@@ -20,6 +20,7 @@ export interface ProjectSettingsProps {
   readonly onClose: () => void
   readonly mainModelControl?: ReactNode
   readonly runtimeNotice?: ReactNode
+  readonly memoryWatchDisconnected?: boolean
   readonly onOpenNativeModel: (sessionId: string) => void
   readonly pickWorkspaceDirectory?: (() => Promise<string | null>) | undefined
   readonly readProject?: ((projectId: string) => Promise<ProjectDetail>) | undefined
@@ -30,7 +31,7 @@ export function ProjectSettings(props: ProjectSettingsProps): ReactNode {
   return <ProjectSettingsProject key={props.detail.project.id} {...props} />
 }
 
-function ProjectSettingsProject({ detail, actions, initialPage = 'general', initialSessionId, initialMemoryId, initialNameEditing = false, onClose, onOpenNativeModel, pickWorkspaceDirectory, readProject, mainModelControl, runtimeNotice, translate }: ProjectSettingsProps): ReactNode {
+function ProjectSettingsProject({ detail, actions, initialPage = 'general', initialSessionId, initialMemoryId, initialNameEditing = false, onClose, onOpenNativeModel, pickWorkspaceDirectory, readProject, mainModelControl, runtimeNotice, memoryWatchDisconnected, translate }: ProjectSettingsProps): ReactNode {
   const text = projectCopy(translate)
   const mainModelError = detail.modelInitializationErrors?.find(item => item.hostSessionId === detail.sessions.find(session => session.role === 'main')?.hostSessionId)
   const [page, setPage] = useState<Page>(initialPage)
@@ -60,6 +61,26 @@ function ProjectSettingsProject({ detail, actions, initialPage = 'general', init
   }
   const close = (): void => { requestNavigate(onClose) }
   const changePage = (next: Page): void => { if (next !== page) requestNavigate(() => { setPage(next) }) }
+  const prevInitialPage = useRef(initialPage)
+  const prevInitialSessionId = useRef(initialSessionId)
+  const latestNavigation = useRef({ requestNavigate, page, sessionId, defaultSessionId: detail.project.mainSessionId ?? detail.sessions[0]?.id ?? '' })
+  latestNavigation.current = { requestNavigate, page, sessionId, defaultSessionId: detail.project.mainSessionId ?? detail.sessions[0]?.id ?? '' }
+  useEffect(() => {
+    const pageChanged = initialPage !== prevInitialPage.current
+    const sessionChanged = initialSessionId !== prevInitialSessionId.current
+    prevInitialPage.current = initialPage
+    prevInitialSessionId.current = initialSessionId
+    if (!pageChanged && !sessionChanged) return
+    const current = latestNavigation.current
+    const nextSessionId = initialSessionId ?? current.defaultSessionId
+    const needsPageChange = pageChanged && initialPage !== current.page
+    const needsSessionChange = sessionChanged && nextSessionId !== current.sessionId
+    if (!needsPageChange && !needsSessionChange) return
+    current.requestNavigate(() => {
+      if (needsPageChange) setPage(initialPage)
+      if (needsSessionChange) setSessionId(nextSessionId)
+    })
+  }, [initialPage, initialSessionId])
   const basics = useProjectBasicsDraft(detail, actions.updateProject, text, () => setEnvironment(undefined), readProject)
   const { name, workspace } = basics.fields
   const fieldId = useId()
@@ -113,10 +134,17 @@ function ProjectSettingsProject({ detail, actions, initialPage = 'general', init
 
   return <SettingsShell<Page> open title={text('settings.window.title')} projectName={name.saved} navigation={pages} activeId={page} onNavigate={changePage} onClose={close} closeLabel={text('settings.window.closeLabel')}
     footer={<><Button variant="outline" size="md" type="button" onClick={close}>{text('settings.close')}</Button></>}>
-    {pendingNavigation !== undefined && <Modal open title={text('p3.settings.draft.title')} description={text('p3.settings.draft.description')} closeLabel={text('p3.settings.cancel')} onClose={() => setPendingNavigation(undefined)}
-      footer={<><Button variant="outline" size="md" type="button" data-modal-autofocus onClick={() => setPendingNavigation(undefined)}>{text('p3.settings.cancel')}</Button><Button variant="primary" size="md" type="button" onClick={confirmNavigation}>{text('p3.settings.draft.discard')}</Button></>}>
+    <DiscardConfirmModal
+      open={pendingNavigation !== undefined}
+      title={text('p3.settings.draft.title')}
+      description={text('p3.settings.draft.description')}
+      cancelLabel={text('p3.settings.cancel')}
+      confirmLabel={text('p3.settings.draft.discard')}
+      onCancel={() => setPendingNavigation(undefined)}
+      onConfirm={confirmNavigation}
+    >
       {navigationNotice && <p className="projects-ui__field-status" role="status">{navigationNotice}</p>}
-    </Modal>}
+    </DiscardConfirmModal>
     {runtimeNotice}
     {(page === 'memory' || page === 'usage') && <p className="projects-ui__settings-section-intro">{selectedPage.description}</p>}
     {navigationNotice && <p className="projects-ui__field-status" role="status">{navigationNotice}</p>}
@@ -158,7 +186,7 @@ function ProjectSettingsProject({ detail, actions, initialPage = 'general', init
               <ExecutionDefaultsSettings translate={text} projectId={detail.project.id} actions={actions.executionDefaultsActions(detail.project.id)} registerUnsavedGuard={registerUnsavedGuard} />
             </section>
           </>}
-          {page === 'memory' && <MemorySettings translate={text} initialMemoryId={initialMemoryId} projectId={detail.project.id} actions={actions.memoryActions(detail.project.id)} scopeOptions={{ session: detail.sessions.map(item => ({ id: item.id, label: item.title })) }} registerUnsavedGuard={registerUnsavedGuard} requestNavigate={requestNavigate} requirements={<ProjectInstructionsSettings translate={text} projectId={detail.project.id} actions={actions.projectInstructionsActions(detail.project.id)} registerUnsavedGuard={registerUnsavedGuard} />} />}
+          {page === 'memory' && <MemorySettings translate={text} initialMemoryId={initialMemoryId} projectId={detail.project.id} actions={actions.memoryActions(detail.project.id)} readBackgroundBotStatus={actions.readBackgroundBotStatus} retryBackgroundMemoryBot={actions.retryBackgroundMemoryBot} memoryWatchDisconnected={memoryWatchDisconnected} scopeOptions={{ session: detail.sessions.map(item => ({ id: item.id, label: item.title })) }} registerUnsavedGuard={registerUnsavedGuard} requestNavigate={requestNavigate} requirements={<ProjectInstructionsSettings translate={text} projectId={detail.project.id} actions={actions.projectInstructionsActions(detail.project.id)} registerUnsavedGuard={registerUnsavedGuard} />} />}
           {page === 'execution' && <>
             <section className="dsp-form-section dsp-settings-section projects-ui__settings-row"><label className="dsp-field dsp-settings-session-row">{text('p3.settings.execution.select')}<Select aria-label={text('p3.settings.execution.selectLabel')} value={sessionId} onValueChange={value => requestNavigate(() => setSessionId(value))}>{detail.sessions.map(item => <option key={item.id} value={item.id}>{item.role === 'main' ? text('project.conversation.main') : text('project.conversation.execution')} · {item.title}</option>)}</Select></label></section>
             <section className="dsp-form-section dsp-settings-section dsp-settings-location" aria-label={text('p5.settings.simple.location')}>

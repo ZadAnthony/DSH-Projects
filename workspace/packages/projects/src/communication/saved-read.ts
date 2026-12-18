@@ -1,9 +1,9 @@
 /** Host-only reads of the two saved chat copies. No client snapshot or write path. */
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import { isAbsolute } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
-import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/surface'
+import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session'
 import type { ProjectsCoreAccess } from '../core/core-access.ts'
 import type { ProjectStore } from '../records/records.ts'
 import { selectNativeProjectVisibleDirectoryEvents, readNativeProjectSourceFromDirectory } from '../sources/source-reader.ts'

@@ -1,6 +1,6 @@
 /** `conversation` namespace dictionaries. */
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { LocaleKeysOf } from '@deepseek-ai/dsh-client-ui-slots'
+import type { LocaleKeysOf } from '@deepseek-ai/dsh-client-ui-slots/client'
 
 /** Dictionary namespace owned by this plugin. */
 export const NS = 'conversation'
@@ -407,6 +407,32 @@ export const zh = {
   'tool.title.officeRender': '渲染文档',
   'tool.title.officeConvert': '转换文档',
   'tool.title.officeRecalculate': '重算工作簿',
+  'attachments.unavailable': '部分草稿附件已失效，请重新添加',
+  'row.subCallsOmitted': '显示更多（已折叠 {count} 项）',
+  'tool.activity.read': '读取文件',
+  'tool.activity.search': '查找文本',
+  'tool.activity.edit': '编辑文件',
+  'tool.activity.commands': '运行命令',
+  'tool.activity.web': '联网',
+  'tool.activity.agents': '子智能体',
+  'tool.activity.plan': '计划',
+  'tool.activity.questions': '提问',
+  'tool.activity.tasks': '管理任务',
+  'tool.activity.sessions': '读取会话',
+  'tool.activity.computer': '操作电脑',
+  'tool.activity.browser': '操作浏览器',
+  'tool.activity.messages': '消息',
+  'tool.activity.skills': '加载技能',
+  'tool.activity.deliverables': '交付文件',
+  'tool.activity.plugins': '管理插件',
+  'tool.activity.workflows': '工作流',
+  'tool.webFetch.failure.dns': '无法解析域名，请检查网络、代理或 DNS 设置',
+  'tool.webFetch.failure.refused': '连接被拒绝，请检查地址、端口或代理',
+  'tool.webFetch.failure.connectionTimeout': '连接超时，请检查网络或代理后重试',
+  'tool.webFetch.failure.certificate': '安全证书校验失败，请检查系统时间、代理或证书配置',
+  'tool.webFetch.failure.interrupted': '连接中断，请稍后重试',
+  'tool.webFetch.failure.unreachable': '网络或主机不可达，请检查网络连接或代理',
+  'tool.webFetch.failure.network': '网络请求失败，详情见输出',
 } satisfies Record<string, string>
 
 /** The conversation namespace key union. */
@@ -812,4 +838,30 @@ export const en = {
   'tool.title.officeRender': 'Render document',
   'tool.title.officeConvert': 'Convert document',
   'tool.title.officeRecalculate': 'Recalculate workbook',
+  'attachments.unavailable': 'Some draft attachments are no longer available; add them again',
+  'row.subCallsOmitted': 'Show more ({count} hidden)',
+  'tool.activity.read': 'Read file',
+  'tool.activity.search': 'Find text',
+  'tool.activity.edit': 'Edit file',
+  'tool.activity.commands': 'Run command',
+  'tool.activity.web': 'Web',
+  'tool.activity.agents': 'Subagent',
+  'tool.activity.plan': 'Plan',
+  'tool.activity.questions': 'Ask question',
+  'tool.activity.tasks': 'Manage tasks',
+  'tool.activity.sessions': 'Read session',
+  'tool.activity.computer': 'Computer use',
+  'tool.activity.browser': 'Browser use',
+  'tool.activity.messages': 'Message',
+  'tool.activity.skills': 'Load skill',
+  'tool.activity.deliverables': 'Present file',
+  'tool.activity.plugins': 'Manage plugin',
+  'tool.activity.workflows': 'Workflow',
+  'tool.webFetch.failure.dns': 'Couldn\'t resolve the host name. Check your network, proxy, or DNS settings.',
+  'tool.webFetch.failure.refused': 'Connection refused. Check the address, port, or proxy.',
+  'tool.webFetch.failure.connectionTimeout': 'Connection timed out. Check your network or proxy, then retry.',
+  'tool.webFetch.failure.certificate': 'Certificate verification failed. Check the system clock, proxy, or certificates.',
+  'tool.webFetch.failure.interrupted': 'Connection interrupted. Try again later.',
+  'tool.webFetch.failure.unreachable': 'Network or host unreachable. Check your network connection or proxy.',
+  'tool.webFetch.failure.network': 'Network request failed. See the output for details.',
 } satisfies Record<keyof typeof zh, string>

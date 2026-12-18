@@ -1,4 +1,4 @@
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import { isDeepStrictEqual } from 'node:util'
 import type { ContentBlock, ContextSnapshotSection, MessageId } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -33,6 +33,20 @@ export interface PreparedProjectReadEvidence {
   readonly issues: readonly { readonly seq: number; readonly message: string }[]
 }
 
+
+export const DIRECT_PROJECT_EVIDENCE_TOOLS: ReadonlySet<string> = new Set<string>([
+  'project_memory_read',
+  'project_memory_list',
+  'project_library_open',
+  'project_overview_read',
+  'project_history',
+  'project_read',
+  'project_instructions_read',
+  'project_instructions_save',
+  'project_overview_put_block',
+  'project_overview_remove_block',
+  'project_overview_reorder',
+])
 
 /** 只取真实工具结果中的结构化正文；不把原聊天或任意相同字符串当成读取证据。 */
 export function projectReadEvidence(
@@ -89,6 +103,11 @@ export function projectReadEvidence(
       const name = call?.name
       const receipts = call === undefined ? [] : nested.get(call.startSeq) ?? []
       const retainedContent = retained.project(message.id, seq, message.content, read => expiredMemory(read, current))
+      const isDirectProjectTool = name !== undefined && DIRECT_PROJECT_EVIDENCE_TOOLS.has(name)
+      if (!isDirectProjectTool && receipts.length === 0) {
+        if (retainedContent !== undefined) overrides.push({ messageId: message.id, content: retainedContent })
+        continue
+      }
       let changed = retainedContent !== undefined
       const content = (retainedContent ?? message.content).map((block, blockIndex) => {
         if (block.type !== 'text') return block
@@ -198,9 +217,7 @@ export function projectReadEvidence(
           if (object !== undefined) return Object.fromEntries(Object.entries(object).map(([key, child]) => [key, walk(child, [...path, key])]))
           return value
         }
-        const next = name === 'project_memory_read' || name === 'project_memory_list' || name === 'project_library_open' || name === 'project_overview_read' || name === 'project_history' || name === 'project_read'
-          || name === 'project_instructions_read' || name === 'project_instructions_save' || name === 'project_overview_put_block' || name === 'project_overview_remove_block' || name === 'project_overview_reorder'
-          ? process(value, name, []) : walk(value, [])
+        const next = isDirectProjectTool ? process(value, name, []) : walk(value, [])
         occurrences.push(...found)
         return !blockChanged ? block : { ...block, text: JSON.stringify(next) }
       })

@@ -1,5 +1,5 @@
 import { projectCopy, type ProjectsTranslate } from '../ui/copy.ts'
-import type { MemoryDraft, MemoryScope, MemoryType, MemoryWriteResult, ProjectMemory, SaveMemoryInput, StoredMemoryDraft, StoredMemoryScope } from '../../memory/memory-types.ts'
+import type { MemoryDraft, MemoryScope, MemoryType, MemoryWriteResult, ProjectMemory, SaveMemoryInput, StoredMemoryDraft, StoredMemoryScope, StoredMemorySource } from '../../memory/memory-types.ts'
 import { memoryMutationFailure } from '../../memory/memory-types.ts'
 
 export function emptyMemoryDraft(): MemoryDraft {
@@ -55,8 +55,54 @@ export function scopeWithTargets(kind: MemoryScope['kind'], text: string, preser
   }
 }
 
-export const memoryTypeLabels: Record<MemoryType, string> = {
-  rule: '持续规则', preference: '项目内偏好', background: '相关背景', fact: '事实与发现', experience: '选择经验与事情回忆',
+export const memoryTypes: readonly MemoryType[] = ['rule', 'preference', 'background', 'fact', 'experience']
+
+export function typeLabel(type: MemoryType, copy: ProjectsTranslate): string {
+  return copy(`p3.memory.type.${type}`)
+}
+
+export function scopeLabel(scope: StoredMemoryScope, copy: ProjectsTranslate): string {
+  return copy(`p3.memory.scope.${scope.kind}`)
+}
+
+export function natureLabel(nature: MemoryDraft['nature'], copy: ProjectsTranslate): string {
+  return copy(`p3.memory.nature.${nature}`)
+}
+
+export function sourceTitle(source: StoredMemorySource, copy: ProjectsTranslate): string {
+  return copy(`p3.memory.source.kind.${source.kind}`)
+}
+
+export function sourceLabel(source: StoredMemorySource, copy: ProjectsTranslate): string {
+  switch (source.kind) {
+    case 'native-event':
+      return copy('p3.memory.source.locator.native', {
+        sessionId: source.sessionId,
+        hostSessionId: source.hostSessionId,
+        eventType: source.eventType,
+        eventSeq: source.eventSeq,
+        body: source.body === undefined ? '' : ` · ${source.body.stream}${source.body.range === undefined ? '' : ` [${source.body.range.start}, ${source.body.range.end})`}`,
+      })
+    case 'communication-part':
+      return copy('p3.memory.source.locator.communication', {
+        hostSessionId: source.holder.hostSessionId,
+        deliveryId: source.deliveryId,
+        partId: source.partId,
+        version: source.snapshotVersion,
+      })
+    case 'message':
+      return copy('p3.memory.source.locator.message', { hostSessionId: source.hostSessionId, messageId: source.messageId })
+    case 'tool':
+      return copy('p3.memory.source.locator.tool', { hostSessionId: source.hostSessionId, toolCallId: source.toolCallId })
+    case 'file':
+      return copy('p3.memory.source.locator.file', { path: source.path, locator: source.locator === undefined ? '' : ` · ${source.locator}` })
+    case 'settings':
+      return copy('p3.memory.source.locator.settings', { changeId: source.changeId })
+  }
+}
+
+export function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 /** Preserves the unknown outcome after transport removes the Error prototype. */

@@ -57,6 +57,10 @@ export interface ScheduleAttemptFact {
 
 /** Recheck unreadable catalog/configuration sources; never a retry of an attempted occurrence. */
 const FAILED_SCAN_RECHECK_MS = 1_000
+const PROJECT_DRIVE_CONCURRENCY = 8
+export const MAX_SETTLED_ATTEMPTS_PER_RULE = 64
+export const MAX_TOTAL_SETTLED_ATTEMPTS = 256
+const MAX_UNPERSISTED_ATTEMPTS = 1_024
 
 /** Coordinates only admission and observation. Native Inbox remains the only execution queue. */
 export class ProjectScheduleRuntime {
@@ -72,7 +76,9 @@ export class ProjectScheduleRuntime {
   private running?: Promise<void>
   private requested = false
   private readonly attempted = new Map<string, ScheduleAttemptFact>()
+  private readonly attemptRules = new Map<string, string>()
   private readonly candidates = new Map<string, string | undefined>()
+  private readonly candidateProjects = new Map<string, string>()
   private connection?: 'controlled' | 'host'
   private latestPower?: SchedulePowerFact
   private lastNativePower?: DarwinSchedulePowerFact
@@ -171,7 +177,7 @@ export class ProjectScheduleRuntime {
             const previous = state.runs.find(item => item.id === key)
             if (previous !== undefined) { result = { ...result, kind: 'existing', link: previous,
               admission: previous.observation?.admission ?? 'unknown', runLinkSaved: 'confirmed', status: 'unknown' }; return }
-            const requestedAt = new Date().toISOString()
+            const requestedAt = new Date(this.now()).toISOString()
             const source = parseScheduleMessageSource({ kind: 'project-schedule', projectId: target.projectId, sessionId: target.id,
               scheduleId: live.id, occurrenceId: key, trigger: 'manual', plannedAt: requestedAt, requestedAt, requestId,
               acceptedRevision: live.revision, definitionRevision: live.revision, ruleIdentity: scheduleRuleIdentity(live),
@@ -342,80 +348,194 @@ export class ProjectScheduleRuntime {
     // 每个hint重新取事实；即便尚无到期项，状态也不能滞留在上次已知样本。
     this.readPower()
     const active = new Set<string>()
+    const failedProjects = new Set<string>()
+    const failedRuleKeys = new Set<string>()
     let scanFailed = false
     let projects: Awaited<ReturnType<ScheduleRuntimeHost['projects']>>
     try { projects = await this.host.projects() }
     catch (error) { this.diagnostics.set('host', describe(error)); return true }
-    for (const project of projects) {
-      if (this.closing) return scanFailed
-      try {
-        const store = new ProjectScheduleStore(project.projectId, project.projectDirectory)
-        const state = await store.read()
-        const targets = await this.host.targets(project.projectId)
-        // 只有已确认定义/历史均清除且真实来源没有未开始项，才释放本项目易失防重事实。
-        if (state.schedules.length === 0 && state.runs.length === 0
-          && ([...this.attempted.values()].some(fact => fact.projectId === project.projectId)
-            || [...this.activationBoundaries.values()].some(boundary => boundary.projectId === project.projectId))) {
-          let pending = false
-          for (const target of targets) {
-            const rows = await this.host.native(target)
-            pending ||= currentScheduleObservations(rows).some(row => row.pending !== undefined || row.inserted && !row.claimed && !row.discarded)
-          }
-          if (!pending) {
-            await store.readWith(latest => {
-              if (latest.schedules.length !== 0 || latest.runs.length !== 0) return
-              for (const [key, fact] of this.attempted) if (fact.projectId === project.projectId && fact.phase === 'settled') this.attempted.delete(key)
-              for (const [key, boundary] of this.activationBoundaries) if (boundary.projectId === project.projectId) this.activationBoundaries.delete(key)
-            })
-          }
+    let cursor = 0
+    const workerCount = Math.min(PROJECT_DRIVE_CONCURRENCY, projects.length)
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        if (this.closing) return
+        const index = cursor++
+        if (index >= projects.length) return
+        const failed = await this.driveProject(projects[index]!, active, failedProjects, failedRuleKeys)
+        if (failed) scanFailed = true
+      }
+    }))
+    if (!this.closing) {
+      for (const key of this.candidates.keys()) {
+        const ownerProject = this.candidateProjects.get(key)
+        if (!active.has(key) && !failedRuleKeys.has(key) && (ownerProject === undefined || !failedProjects.has(ownerProject))) {
+          this.candidates.delete(key)
+          this.candidateProjects.delete(key)
         }
-        for (const schedule of state.schedules) {
-          if (this.closing) return scanFailed
-          if (!schedule.enabled) continue
-          const target = targets.find(item => item.id === schedule.sessionId)
-          if (target === undefined) { this.diagnostics.set(project.projectId, '计划目标不是当前可用的原项目工作会话。'); continue }
-          let current: ReturnType<ScheduleRuntimeHost['current']>
-          try { current = this.host.current(target) } catch { continue }
-          if (current.projectArchived || current.sessionArchived) continue
-          const ruleKey = `${schedule.id}:${scheduleRuleIdentity(schedule)}`
-          active.add(ruleKey)
-          let plannedAt = this.candidates.has(ruleKey) ? this.candidates.get(ruleKey) : schedule.anchorAt
-          while (plannedAt !== undefined && instant(plannedAt) <= instant(this.now()) && !this.closing) {
-            const key = scheduleOccurrenceId(schedule, plannedAt)
-            const stored = state.runs.find(item => item.id === key || item.observation?.occurrenceId === key)
-            if (!this.attempted.has(key) && stored === undefined) {
-              // 仅占住本次尝试，避免失败或晚通知重试；不代表原会话准备已开始。
-              const fact: ScheduleAttemptFact = { key, projectId: schedule.projectId, sessionId: schedule.sessionId,
-                plannedAt, phase: 'preparing', persisted: false, nativeInserted: false }
-              this.attempted.set(key, fact)
-              try {
-                await this.host.withTargetAdmission(target, `schedule-automatic:${key}`, (actualTarget, assertCurrent) =>
-                  this.attempt(store, schedule, actualTarget, fact, assertCurrent))
-              }
-              catch (error) { fact.error = describe(error); fact.phase = 'settled' }
-            }
-            const observed = this.attempted.get(key)?.observation ?? stored?.observation
-            // 已确认入队只证明本槽；不能把后续未观察的旧候选一并当成已结算。
-            const recordedCutoff = observed?.outcome === 'enqueued' ? plannedAt : observed?.boundaryAt ?? plannedAt
-            const advanceAfter = this.attempted.get(key)?.advanceAfter
-            const link = stored ?? (observed === undefined ? undefined : this.link(schedule, target, this.attempted.get(key)!))
-            const savedUpper = link === undefined ? undefined : savedUnknownRangeUpper(link, schedule, scheduleRuleIdentity(schedule), key, plannedAt)
-            const cutoffBase = new Date(Math.max(...[plannedAt, recordedCutoff, advanceAfter, savedUpper]
-              .filter((value): value is string => value !== undefined).map(instant))).toISOString()
-            // 先结算原准备，再越过真实恢复期间其它漏跑；不从原 plannedAt 连续补投。
-            const { power } = this.readPower()
-            const recoveryFloor = power.kind !== 'known' ? undefined : power.provenance === 'darwin-kernel'
-              ? power.recoveryWindow?.lowerBound : power.recoveredAt
-            const cutoff = recoveryFloor !== undefined && instant(recoveryFloor) > instant(cutoffBase) ? recoveryFloor : cutoffBase
-            plannedAt = nextScheduleTime(schedule, cutoff).nextAt
-            this.candidates.set(ruleKey, plannedAt)
-          }
-          if (!this.candidates.has(ruleKey)) this.candidates.set(ruleKey, plannedAt)
-        }
-      } catch (error) { scanFailed = true; this.diagnostics.set(project.projectId, describe(error)) }
+      }
     }
-    for (const key of this.candidates.keys()) if (!active.has(key)) this.candidates.delete(key)
+    this.pruneSettledAttempts()
     return scanFailed
+  }
+
+  private async driveProject(
+    project: { projectId: string; projectDirectory: string },
+    active: Set<string>,
+    failedProjects: Set<string>,
+    failedRuleKeys: Set<string>,
+  ): Promise<boolean> {
+    if (this.closing) return false
+    try {
+      const store = new ProjectScheduleStore(project.projectId, project.projectDirectory)
+      const state = await store.read()
+      const targets = await this.host.targets(project.projectId)
+      // 只有已确认定义/历史均清除且真实来源没有未开始项，才释放本项目易失防重事实。
+      if (state.schedules.length === 0 && state.runs.length === 0
+        && ([...this.attempted.values()].some(fact => fact.projectId === project.projectId)
+          || [...this.activationBoundaries.values()].some(boundary => boundary.projectId === project.projectId))) {
+        let pending = false
+        for (const target of targets) {
+          const rows = await this.host.native(target)
+          pending ||= currentScheduleObservations(rows).some(row => row.pending !== undefined || row.inserted && !row.claimed && !row.discarded)
+        }
+        if (!pending) {
+          await store.readWith(latest => {
+            if (latest.schedules.length !== 0 || latest.runs.length !== 0) return
+            for (const [key, fact] of this.attempted) if (fact.projectId === project.projectId && fact.phase === 'settled') {
+              this.attempted.delete(key)
+              this.attemptRules.delete(key)
+            }
+            for (const [key, boundary] of this.activationBoundaries) if (boundary.projectId === project.projectId) this.activationBoundaries.delete(key)
+          })
+        }
+      }
+      for (const schedule of state.schedules) {
+        if (this.closing) return false
+        if (!schedule.enabled) continue
+        const target = targets.find(item => item.id === schedule.sessionId)
+        if (target === undefined) { this.diagnostics.set(project.projectId, '计划目标不是当前可用的原项目工作会话。'); continue }
+        const ruleIdentity = scheduleRuleIdentity(schedule)
+        const ruleKey = `${schedule.id}:${ruleIdentity}`
+        let current: ReturnType<ScheduleRuntimeHost['current']>
+        try { current = this.host.current(target) } catch { failedRuleKeys.add(ruleKey); continue }
+        if (current.projectArchived || current.sessionArchived) continue
+        active.add(ruleKey)
+        let plannedAt = this.candidates.has(ruleKey)
+          ? this.candidates.get(ruleKey)
+          : this.initialCandidate(schedule, state, ruleIdentity)
+        while (plannedAt !== undefined && instant(plannedAt) <= instant(this.now()) && !this.closing) {
+          const key = scheduleOccurrenceId(schedule, plannedAt)
+          const stored = state.runs.find(item => item.id === key || item.observation?.occurrenceId === key)
+          if (!this.attempted.has(key) && stored === undefined) {
+            // 仅占住本次尝试，避免失败或晚通知重试；不代表原会话准备已开始。
+            const fact: ScheduleAttemptFact = { key, projectId: schedule.projectId, sessionId: schedule.sessionId,
+              plannedAt, phase: 'preparing', persisted: false, nativeInserted: false }
+            this.attempted.set(key, fact)
+            this.attemptRules.set(key, ruleKey)
+            try {
+              await this.host.withTargetAdmission(target, `schedule-automatic:${key}`, (actualTarget, assertCurrent) =>
+                this.attempt(store, schedule, actualTarget, fact, assertCurrent))
+            }
+            catch (error) { fact.error = describe(error); fact.phase = 'settled' }
+          }
+          const observed = this.attempted.get(key)?.observation ?? stored?.observation
+          // 已确认入队只证明本槽；不能把后续未观察的旧候选一并当成已结算。
+          const recordedCutoff = observed?.outcome === 'enqueued' ? plannedAt : observed?.boundaryAt ?? plannedAt
+          const advanceAfter = this.attempted.get(key)?.advanceAfter
+          const link = stored ?? (observed === undefined ? undefined : this.link(schedule, target, this.attempted.get(key)!))
+          const savedUpper = link === undefined ? undefined : savedUnknownRangeUpper(link, schedule, scheduleRuleIdentity(schedule), key, plannedAt)
+          const cutoffBase = new Date(Math.max(...[plannedAt, recordedCutoff, advanceAfter, savedUpper]
+            .filter((value): value is string => value !== undefined).map(instant))).toISOString()
+          // 先结算原准备，再越过真实恢复期间其它漏跑；不从原 plannedAt 连续补投。
+          const { power } = this.readPower()
+          const recoveryFloor = power.kind !== 'known' ? undefined : power.provenance === 'darwin-kernel'
+            ? power.recoveryWindow?.lowerBound : power.recoveredAt
+          const cutoff = recoveryFloor !== undefined && instant(recoveryFloor) > instant(cutoffBase) ? recoveryFloor : cutoffBase
+          plannedAt = nextScheduleTime(schedule, cutoff).nextAt
+          this.candidates.set(ruleKey, plannedAt)
+          this.candidateProjects.set(ruleKey, project.projectId)
+        }
+        if (!this.candidates.has(ruleKey)) {
+          this.candidates.set(ruleKey, plannedAt)
+          this.candidateProjects.set(ruleKey, project.projectId)
+        }
+      }
+      return false
+    } catch (error) {
+      failedProjects.add(project.projectId)
+      this.diagnostics.set(project.projectId, describe(error))
+      return true
+    }
+  }
+
+  /**
+   * Seed the starting candidate from retained automatic runs for this exact rule
+   * on cold restart or archive-restore, preventing replay of pruned ancient slots.
+   */
+  private initialCandidate(schedule: ProjectSchedule, state: ScheduleState, ruleIdentity: string): string | undefined {
+    let latestCutoffMs: number | undefined
+    for (const run of state.runs) {
+      if (run.scheduleId !== schedule.id || run.trigger !== 'automatic') continue
+      if (run.observation !== undefined) {
+        if (run.observation.ruleIdentity !== ruleIdentity) continue
+      } else if (run.id !== scheduleOccurrenceId(schedule, run.plannedAt)) {
+        continue
+      }
+      const observed = run.observation
+      const recordedCutoff = observed?.outcome === 'enqueued' ? run.plannedAt : observed?.boundaryAt ?? run.plannedAt
+      const savedUpper = savedUnknownRangeUpper(run, schedule, ruleIdentity, run.id, run.plannedAt)
+      const cutoffMs = Math.max(
+        ...[run.plannedAt, recordedCutoff, savedUpper]
+          .filter((value): value is string => value !== undefined)
+          .map(instant),
+      )
+      if (latestCutoffMs === undefined || cutoffMs > latestCutoffMs) latestCutoffMs = cutoffMs
+    }
+    if (latestCutoffMs === undefined) return schedule.anchorAt
+    return nextScheduleTime(schedule, new Date(latestCutoffMs).toISOString()).nextAt
+  }
+
+  /** Keep a bounded sliding window of settled persisted attempts so RAM stays bounded. */
+  private pruneSettledAttempts(): void {
+    if (this.attempted.size <= MAX_SETTLED_ATTEMPTS_PER_RULE) return
+    const persistedByRule = new Map<string, string[]>()
+    const allPersisted: string[] = []
+    const unpersistedSettled: string[] = []
+    for (const [key, fact] of this.attempted) {
+      if (fact.phase !== 'settled') continue
+      if (fact.persisted) {
+        allPersisted.push(key)
+        const ruleKey = this.attemptRules.get(key) ?? `${fact.projectId}\0${fact.sessionId}`
+        let bucket = persistedByRule.get(ruleKey)
+        if (bucket === undefined) { bucket = []; persistedByRule.set(ruleKey, bucket) }
+        bucket.push(key)
+      } else {
+        unpersistedSettled.push(key)
+      }
+    }
+    const deleted = new Set<string>()
+    for (const keys of persistedByRule.values()) {
+      const excess = keys.length - MAX_SETTLED_ATTEMPTS_PER_RULE
+      for (let i = 0; i < excess; i++) {
+        const key = keys[i]!
+        this.attempted.delete(key)
+        this.attemptRules.delete(key)
+        deleted.add(key)
+      }
+    }
+    const remainingPersisted = allPersisted.filter(key => !deleted.has(key))
+    const globalExcess = remainingPersisted.length - MAX_TOTAL_SETTLED_ATTEMPTS
+    for (let i = 0; i < globalExcess; i++) {
+      const key = remainingPersisted[i]!
+      this.attempted.delete(key)
+      this.attemptRules.delete(key)
+    }
+    const unpersistedExcess = unpersistedSettled.length - MAX_UNPERSISTED_ATTEMPTS
+    for (let i = 0; i < unpersistedExcess; i++) {
+      const key = unpersistedSettled[i]!
+      this.attempted.delete(key)
+      this.attemptRules.delete(key)
+    }
   }
 
   private async attempt(store: ProjectScheduleStore, schedule: ProjectSchedule, target: ScheduleRuntimeTarget, fact: ScheduleAttemptFact,

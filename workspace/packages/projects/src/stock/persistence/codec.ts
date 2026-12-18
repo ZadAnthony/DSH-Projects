@@ -16,12 +16,25 @@ import {
 
 export const PROJECT_JOURNAL_FORMAT = 'projects-session-journal/v1'
 export const PROJECT_DATA_FORMAT = 'projects-data/v1'
-export const STOCK_SESSION_VERSION = '0.2.2-rc.3'
-export type SupportedStockSessionVersion = typeof STOCK_SESSION_VERSION
+export const STOCK_SESSION_VERSION = '0.3.0-rc.3'
+export type SupportedStockSessionVersion = `${number}.${number}.${number}` | `${number}.${number}.${number}-${string}`
 
-/** Exact birth-version admission; the native v4 validator still owns every payload. */
+const SUPPORTED_STOCK_SESSION_VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
+
+/**
+ * Admit any valid SemVer DSH birth version >= 0.2.2 (including 0.2.2+, 0.3.x,
+ * 0.4.x, 1.x+, and prereleases) while rejecting legacy pre-0.2.2 and malformed values.
+ */
 export function isSupportedStockSessionVersion(value: unknown): value is SupportedStockSessionVersion {
-  return value === STOCK_SESSION_VERSION
+  if (typeof value !== 'string') return false
+  const match = SUPPORTED_STOCK_SESSION_VERSION_RE.exec(value)
+  if (!match) return false
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  if (major > 0) return true
+  if (minor > 2) return true
+  return minor === 2 && patch >= 2
 }
 
 /** Business membership is supplied by the Projects owner, never inferred from cwd. */
@@ -74,10 +87,47 @@ function record(value: unknown, subject: string): Record<string, unknown> {
   return value as Record<string, unknown>
 }
 
-function exactKeys(value: Record<string, unknown>, required: readonly string[], optional: readonly string[], subject: string): void {
-  const allowed = new Set([...required, ...optional])
-  if (required.some(key => !Object.hasOwn(value, key)) || Object.keys(value).some(key => !allowed.has(key))) {
-    throw new TypeError(`${subject} has invalid fields`)
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+
+const OWNER_REQUIRED = ['projectId', 'logicalSessionId'] as const
+const OWNER_ALLOWED: ReadonlySet<string> = new Set(OWNER_REQUIRED)
+const HEADER_REQUIRED = ['version', 'id', 'createdAt', 'isSeeded'] as const
+const HEADER_ALLOWED: ReadonlySet<string> = new Set([
+  ...HEADER_REQUIRED,
+  'cwd',
+  'parentSession',
+  'origin',
+  'delegationDepth',
+  'agentPreset',
+])
+const EVENT_REQUIRED = ['type', 'seq', 'time', 'data'] as const
+const EVENT_ALLOWED: ReadonlySet<string> = new Set([
+  ...EVENT_REQUIRED,
+  'surfaceOp',
+  'sourceEventSeqs',
+  'ignorable',
+])
+const JOURNAL_HEADER_REQUIRED = [
+  'format',
+  'nativeVersion',
+  'projectId',
+  'logicalSessionId',
+  'carrierId',
+  'header',
+  'inheritedEventCount',
+] as const
+const JOURNAL_HEADER_ALLOWED: ReadonlySet<string> = new Set(JOURNAL_HEADER_REQUIRED)
+
+function exactKeys(value: Record<string, unknown>, required: readonly string[], allowed: ReadonlySet<string>, subject: string): void {
+  for (let index = 0; index < required.length; index += 1) {
+    if (!Object.hasOwn(value, required[index]!)) {
+      throw new TypeError(`${subject} has invalid fields`)
+    }
+  }
+  for (const key in value) {
+    if (Object.hasOwn(value, key) && !allowed.has(key)) {
+      throw new TypeError(`${subject} has invalid fields`)
+    }
   }
 }
 
@@ -93,7 +143,7 @@ function integer(value: unknown, subject: string, nonnegative = true): asserts v
 
 export function validateOwner(value: unknown): asserts value is ProjectSessionOwner {
   const item = record(value, 'Project session owner')
-  exactKeys(item, ['projectId', 'logicalSessionId'], [], 'Project session owner')
+  exactKeys(item, OWNER_REQUIRED, OWNER_ALLOWED, 'Project session owner')
   nonempty(item.projectId, 'projectId')
   nonempty(item.logicalSessionId, 'logicalSessionId')
 }
@@ -102,7 +152,7 @@ export function validateOwner(value: unknown): asserts value is ProjectSessionOw
 export function validateHeader(value: unknown, id: SessionId, journalPath?: string): asserts value is SessionHeader {
   const item = record(value, 'Session header')
   assertVersion(item as unknown as SessionHeader, journalPath === undefined ? undefined : { kind: PROJECT_JOURNAL_FORMAT, path: journalPath })
-  exactKeys(item, ['version', 'id', 'createdAt', 'isSeeded'], ['cwd', 'parentSession', 'origin', 'delegationDepth', 'agentPreset'], 'Session header')
+  exactKeys(item, HEADER_REQUIRED, HEADER_ALLOWED, 'Session header')
   nonempty(item.id, 'Session header id')
   assertStoredId(id, item as unknown as SessionHeader)
   integer(item.createdAt, 'Session header createdAt')
@@ -122,7 +172,7 @@ export function validateInherited(header: SessionHeader, cut: unknown): asserts 
 /** Session's envelope validation is kept at the storage boundary as well as at replay. */
 function validateEnvelope(value: unknown): asserts value is SessionEvent {
   const item = record(value, 'Session event')
-  exactKeys(item, ['type', 'seq', 'time', 'data'], ['surfaceOp', 'sourceEventSeqs', 'ignorable'], 'Session event')
+  exactKeys(item, EVENT_REQUIRED, EVENT_ALLOWED, 'Session event')
   nonempty(item.type, 'Session event type')
   integer(item.seq, 'Session event seq')
   integer(item.time, 'Session event time', false)
@@ -175,6 +225,7 @@ export class ProjectJournalScanner {
   private fragments: Buffer[] = []
   private fragmentBytes = 0
   private finished = false
+  private stopped = false
 
   constructor(
     private readonly expectedId: SessionId,
@@ -184,8 +235,12 @@ export class ProjectJournalScanner {
   ) {}
   get header(): JournalHeader | undefined { return this.storage }
 
+  /** Stop scanning further records in the current and subsequent chunks. */
+  stop(): void { this.stopped = true }
+
   write(chunk: Buffer): void {
     if (this.finished) throw new Error('Projects journal scanner is finished')
+    if (this.stopped) return
     const chunkStart = this.sizeBytes
     this.sizeBytes += chunk.length
     let start = 0
@@ -200,6 +255,7 @@ export class ProjectJournalScanner {
       this.consume(line, this.committedBytes, chunkStart + end + 1)
       this.committedBytes = chunkStart + end + 1
       start = end + 1
+      if (this.stopped) return
     }
     // The caller may reuse its I/O buffer after write returns.
     if (start < chunk.length) {
@@ -219,7 +275,7 @@ export class ProjectJournalScanner {
 
   private consume(line: Buffer, byteStart: number, byteEnd: number): void {
     try {
-      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(line)
+      const text = UTF8_DECODER.decode(line)
       const value = JSON.parse(text) as unknown
       if (this.storage === undefined) {
         this.storage = this.parseHeader(value)
@@ -239,7 +295,7 @@ export class ProjectJournalScanner {
     if (item.format !== PROJECT_JOURNAL_FORMAT || !isSupportedStockSessionVersion(item.nativeVersion)) {
       throw new SessionFormatUnsupportedError(`unsupported Projects journal format or stock version (raw log: ${this.journalPath})`, { kind: PROJECT_JOURNAL_FORMAT, path: this.journalPath })
     }
-    exactKeys(item, ['format', 'nativeVersion', 'projectId', 'logicalSessionId', 'carrierId', 'header', 'inheritedEventCount'], [], 'Journal header')
+    exactKeys(item, JOURNAL_HEADER_REQUIRED, JOURNAL_HEADER_ALLOWED, 'Journal header')
     validateOwner({ projectId: item.projectId, logicalSessionId: item.logicalSessionId })
     if (item.carrierId !== this.expectedId) throw new TypeError('Journal carrier identity mismatch')
     validateHeader(item.header, this.expectedId, this.journalPath)
@@ -265,8 +321,11 @@ export function pathSegment(raw: string): string {
   let encoded = ''
   for (let index = 0; index < raw.length; index += 1) {
     const code = raw.charCodeAt(index)
-    const character = String.fromCharCode(code)
-    encoded += /^[A-Za-z0-9._-]$/.test(character) ? character : `~${code.toString(16).toUpperCase().padStart(4, '0')}`
+    const safe = (code >= 0x30 && code <= 0x39)
+      || (code >= 0x41 && code <= 0x5a)
+      || (code >= 0x61 && code <= 0x7a)
+      || code === 0x2e || code === 0x5f || code === 0x2d
+    encoded += safe ? raw[index]! : `~${code.toString(16).toUpperCase().padStart(4, '0')}`
   }
   return encoded
 }

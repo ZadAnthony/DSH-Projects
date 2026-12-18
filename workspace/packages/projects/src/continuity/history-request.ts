@@ -4,6 +4,7 @@ import { SessionId } from '@deepseek-ai/dsh-session'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import { measureProjectRequestCandidate, type PreparedRequestContext, type RequestContentProjection, type RequestDispatchCandidate, type RequestSourcedHistory } from '../stock/request/harness.ts'
+import { hasCarrierCompactedSourcedHistory } from '../stock/request/projection.ts'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import type {} from '../stock/read/index.ts'
 import { canonicalJson, communicationError, jsonFrozen, snapshotCodec } from '../communication/contract.ts'
@@ -34,16 +35,30 @@ export function prepareMainHistoryRequestProjection(holder: Pick<Agent, 'ctx' | 
       const original = input.candidate.messages.find(item => item.message.id === entry.message.id)
       if (entry.message.id === undefined || original?.origin.kind !== 'literal' || original.origin.history?.use !== 'historical-evidence' || canonicalJson(original.origin.history.source) !== canonicalJson(entry.source)) throw communicationError('PROJECT_MAIN_HISTORY_INPUT_INVALID', 'The actual request does not contain the exact imported historical literal')
     }
-    const communications = await communicationRepresentations(holder, imported, input.signal)
-    const projected = await fitImported(imported, { ...options, fits: async history => {
+    const compactedAfterImport = hasCarrierCompactedSourcedHistory(holder.session)
+    const effectiveOptions = compactedAfterImport && options.representation !== 'minimum'
+      ? { ...options, representation: 'minimum' as const }
+      : options
+    const communications = compactedAfterImport
+      ? new Map<string, CommunicationRepresentation>()
+      : await communicationRepresentations(holder, imported, input.signal)
+    let lastFits = false
+    const projected = await fitImported(imported, { ...effectiveOptions, fits: async history => {
       input.signal.throwIfAborted()
       const changes = contentChanges(history, communications)
       const measurement = measureProjectRequestCandidate(holder, projectCandidate(input.candidate, changes), { images: input.imageRequestPricing })
       if (measurement.inputTokens === undefined || !Number.isFinite(measurement.inputTokens) || measurement.inputTokens < 0) throw communicationError('PROJECT_MAIN_HISTORY_CAPACITY_UNKNOWN', 'The actual complete main request cannot be measured')
-      return measurement.inputTokens <= window - reserved
+      lastFits = measurement.inputTokens <= window - reserved
+      return lastFits
     } }, input.signal)
     input.signal.throwIfAborted()
-    return jsonFrozen(contentChanges(projected.sourcedHistory, communications))
+    const changes = contentChanges(projected.sourcedHistory, communications)
+    if (compactedAfterImport && options.representation !== 'minimum' && !lastFits) {
+      const measurement = measureProjectRequestCandidate(holder, projectCandidate(input.candidate, changes), { images: input.imageRequestPricing })
+      if (measurement.inputTokens === undefined || !Number.isFinite(measurement.inputTokens) || measurement.inputTokens < 0) throw communicationError('PROJECT_MAIN_HISTORY_CAPACITY_UNKNOWN', 'The actual complete main request cannot be measured')
+      if (measurement.inputTokens > window - reserved) throw communicationError('PROJECT_MAIN_HISTORY_CAPACITY_UNAVAILABLE', 'The actual request cannot fit even the complete partial-history manifests')
+    }
+    return jsonFrozen(changes)
   }
 }
 
@@ -61,7 +76,7 @@ function requestHistoryContent(entry: RequestSourcedHistory, communications: Rea
     || entry.message.content.length !== 1 || block?.type !== 'text') return entry.message.content
   let value: Record<string, unknown> | undefined
   try { value = object(JSON.parse(block.text)) } catch { return entry.message.content }
-  if (value?.format !== 'projects-main-history/v1' || !['completed-turn', 'unsettled-turn', 'pending-input'].includes(String(value.recordType))
+  if (value?.format !== 'projects-main-history/v1' || !['completed-turn', 'unsettled-turn', 'pending-input', 'compaction-summary'].includes(String(value.recordType))
     || !Array.isArray(value.items)) return entry.message.content
   if (object(value.delivery)?.status === 'partial') {
     const compact = compactPartialHistorySources(value)
@@ -87,7 +102,7 @@ function requestHistoryContent(entry: RequestSourcedHistory, communications: Rea
             text: communicationVisibleText(projection.blocks), visibleBlocks: projection.blocks })
           : { ...metadata, communicationRepresentation: { status: 'unknown', reason: 'The recorded request contains an unsupported communication representation.' } }
       }
-    } else if (equivalentOriginalText(item)) result = visibleSourceItemForModel(item)
+    } else if (equivalentOriginalText(item) || equivalentOriginalToolRecord(item)) result = visibleSourceItemForModel(item)
     if (result !== raw) changed = true
     return result
   })
@@ -207,6 +222,20 @@ function equivalentOriginalText(item: Record<string, unknown>): boolean {
   if (!Array.isArray(item.visibleBlocks) || item.visibleBlocks.length !== 1) return false
   const block = object(item.visibleBlocks[0])
   return block !== undefined && Object.keys(block).length === 2 && block.type === 'text' && block.text === item.text
+}
+
+function equivalentOriginalToolRecord(item: Record<string, unknown>): boolean {
+  const native = object(item.nativeSource)
+  const toolKind = item.kind === 'tool/call' || item.kind === 'tool/result'
+    || item.kind === 'tool/ptc-dispatch-start' || item.kind === 'tool/ptc-dispatch'
+  if (!toolKind || item.role !== 'tool' || item.speaker !== 'tool'
+    || item.classification !== 'original-visible-record' || item.visibleComplete !== true || item.partial === true
+    || typeof item.text !== 'string' || native === undefined || typeof native.hostSessionId !== 'string') return false
+  for (const field of ['missingVisible', 'limitations']) {
+    const entries = item[field]
+    if (entries !== undefined && (!Array.isArray(entries) || entries.length !== 0)) return false
+  }
+  return Array.isArray(item.visibleBlocks) && item.visibleBlocks.length > 0
 }
 
 function object(value: unknown): Record<string, unknown> | undefined {

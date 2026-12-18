@@ -25,15 +25,21 @@ SOFTWARE.
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { UserMessage, RequestMessage } from '@deepseek-ai/dsh-llm'
 import { deepFreeze, isJsonValue } from '@deepseek-ai/dsh-util-values'
-import { canonicalHeader, headerEquals, foldSurface, deriveEventMessage, SessionSeq } from '@deepseek-ai/dsh-session'
+import { deriveEventMessage, SessionSeq } from '@deepseek-ai/dsh-session'
+import { canonicalHeader, headerEquals, foldSurface } from '@deepseek-ai/dsh-session-store'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { RequestCurrentBlockKey, RequestCandidateMessage, RequestContentProjection, RequestBodyOccurrence, RequestOmissionRelation, RequestOccurrenceRef, RequestDispatchPlanInput, RequestDispatchPlan, RequestDispatchedCurrentBlock, RequestInputRecord, RequestDispatchData, RequestHistoryImport, RequestSourcedHistory } from './types.ts'
-import { dispatchFacts, latestProjectContextDispatch, type ProjectRequestRuntimeFacts } from './records.ts'
+import { dispatchFacts, latestProjectContextCurrentBlockSeqs, latestProjectContextDispatch, type ProjectRequestRuntimeFacts } from './records.ts'
 import { nativeSourceDigest } from '../../shared/native-source-host.ts'
-export type ContextDispatch = { seq: SessionSeq; prefixLength: number; data: ProjectRequestRuntimeFacts }
+export type ContextDispatch = { seq: SessionSeq; prefixLength: number; data: ProjectRequestRuntimeFacts; retainedCurrentBlockSeqs?: ReadonlySet<SessionSeq> }
 export function getLatestConversationDispatch(session: Session): ContextDispatch | undefined {
   const event = latestProjectContextDispatch(session)
-  return event === undefined ? undefined : { seq: event.seq, prefixLength: event.data.prefixLength, data: dispatchFacts(event) }
+  return event === undefined ? undefined : {
+    seq: event.seq,
+    prefixLength: event.data.prefixLength,
+    data: dispatchFacts(event),
+    retainedCurrentBlockSeqs: latestProjectContextCurrentBlockSeqs(session),
+  }
 }
 export function readRequestHistory(session: Session, selectedSeqs?: readonly SessionSeq[]): readonly RequestCandidateMessage[] {
  const selected=selectedSeqs===undefined?undefined:new Set(selectedSeqs)
@@ -52,18 +58,29 @@ export function readRequestHistory(session: Session, selectedSeqs?: readonly Ses
 // Session owns an immutable append-only log. Retain only an event locator and
 // the examined cut, never another copy of imported messages or source bodies.
 // A cold Session has its own key; later reads inspect only its appended suffix.
-const sourcedHistoryCuts = new WeakMap<Session, { through: number; latest?: SessionSeq }>()
-export function readRequestSourcedHistory(session: Session):readonly RequestSourcedHistory[]{
- const cut: { through: number; latest?: SessionSeq } = sourcedHistoryCuts.get(session) ?? { through: 0 }
+const sourcedHistoryCuts = new WeakMap<Session, { through: number; latest?: SessionSeq; latestCompactionSummary?: SessionSeq }>()
+function advanceSourcedHistoryCut(session: Session): { through: number; latest?: SessionSeq; latestCompactionSummary?: SessionSeq } {
+ const cut = sourcedHistoryCuts.get(session) ?? { through: 0 }
  const through = Number(session.seq)
- for (let index = through - 1; index >= cut.through; index--) {
+ for (let index = cut.through; index < through; index++) {
   const event = session.eventAt(SessionSeq(index))
-  if (event?.type === 'projects/history-import') { cut.latest = event.seq; break }
+  if (event?.type === 'projects/history-import') cut.latest = event.seq
+  else if (event?.type === 'compaction/summary') cut.latestCompactionSummary = event.seq
  }
  cut.through = through
  sourcedHistoryCuts.set(session, cut)
+ return cut
+}
+export function readRequestSourcedHistory(session: Session):readonly RequestSourcedHistory[]{
+ const cut = advanceSourcedHistoryCut(session)
  const event = cut.latest === undefined ? undefined : session.eventAt(cut.latest)
  return event?.type==='projects/history-import'?event.data.history:[]
+}
+/** Whether this carrier has persisted a compaction/summary after its latest imported history. */
+export function hasCarrierCompactedSourcedHistory(session: Session): boolean {
+ const cut = advanceSourcedHistoryCut(session)
+ if (cut.latestCompactionSummary === undefined) return false
+ return cut.latest === undefined || cut.latestCompactionSummary > cut.latest
 }
 export function validateRequestHistoryImport(imported: RequestHistoryImport):void{
  if(!imported||typeof imported.owner!=='string'||!imported.owner||typeof imported.attemptId!=='string'||!imported.attemptId||!Array.isArray(imported.history))throw new Error('invalid Project historical import')
@@ -156,23 +173,46 @@ export function planRequestDispatch(session: Session, input: RequestDispatchPlan
   const blocks=input.currentBlocks??[]; const blockKeys=new Set(blocks.map(key)); const producers=new Set(blocks.map(block=>block.producer))
   if(blockKeys.size!==blocks.length) throw new Error('duplicate current block key')
   const retainHistoryKeys=new Set(blocks.filter(block=>block.retainHistory===true).map(key))
+  const retireHistoryKeys=new Set(blocks.filter(block=>block.retireHistory===true).map(key))
+  // Keep previously dispatched currentBlock events pinned in their original prefix positions
+  // while the conversation prefix is warm (including compaction auxiliary calls). Consolidate
+  // superseded historical copies only when starting a fresh prefix series or on front-change.
+  const consolidate=previous===undefined||input.allowNewOmissions==='front-change'||input.startsSeries===true
+  const warmBlockSeqs=previous?.retainedCurrentBlockSeqs
   let history:RequestCandidateMessage[]=base.filter(item=>{
     if(input.system!==undefined&&item.message.role==='system') return false
     if(!identifiedUser(item.message)||item.message.currentBlock===undefined) return true
     const currentBlock=item.message.currentBlock
-    if(producers.has(currentBlock.producer)) return retainHistoryKeys.has(key(currentBlock))
+    const blockKey=key(currentBlock)
+    if(retireHistoryKeys.has(blockKey)) return false
+    if(producers.has(currentBlock.producer)){
+      if(retainHistoryKeys.has(blockKey)) return true
+      if(!consolidate&&item.origin.kind==='event'){
+        const eventSeq=item.origin.seq
+        return warmBlockSeqs!==undefined
+          ? warmBlockSeqs.has(eventSeq)
+          : previous.data.currentBlocks.some(block=>block.eventSeq===eventSeq)
+      }
+      return false
+    }
+    if(!consolidate&&item.origin.kind==='event'&&warmBlockSeqs?.has(item.origin.seq)) return true
     return previous?.data.currentBlocks.some(block=>{
-      return key(block)===key(currentBlock)&&block.eventSeq!==undefined&&item.origin.kind==='event'&&block.eventSeq===item.origin.seq
+      return key(block)===blockKey&&block.eventSeq!==undefined&&item.origin.kind==='event'&&block.eventSeq===item.origin.seq
     })===true
   })
+  const presentEventSeqs=new Set<SessionSeq>()
+  for(const item of history) if(item.origin.kind==='event') presentEventSeqs.add(item.origin.seq)
   const currents:RequestDispatchedCurrentBlock[]=[]; const newMessages=new Set<UserMessage>()
   for(const block of [...blocks].sort((a,b)=>key(a)<key(b)?-1:key(a)>key(b)?1:0)){
     if(block.value===null) continue
     const old=previous?.data.currentBlocks.find(row=>key(row)===key(block))
     const retained=old?.eventSeq===undefined?undefined:baseBySeq.get(old.eventSeq)
-    const unchanged=retained!==undefined&&old!==undefined&&old.contentDigest===nativeSourceDigest(block.value.content)&&old.sourceDigest===nativeSourceDigest(block.value.source)
+    const unchanged=!retireHistoryKeys.has(key(block))&&retained!==undefined&&old!==undefined&&old.contentDigest===nativeSourceDigest(block.value.content)&&old.sourceDigest===nativeSourceDigest(block.value.source)
     if(unchanged) {
-      if(block.retainHistory!==true) history.push(retained)
+      if(retained.origin.kind==='event'&&!presentEventSeqs.has(retained.origin.seq)){
+        history.push(retained)
+        presentEventSeqs.add(retained.origin.seq)
+      }
     } else {
       const message=deepFreeze({...createUserMessage(block.value),currentBlock:{producer:block.producer,key:block.key}})
       history.push({message,origin:{kind:'literal'}})
@@ -215,6 +255,7 @@ export function planRequestDispatch(session: Session, input: RequestDispatchPlan
   const omittedRefs=new Set(omissions.map(relation=>refKey(relation.omitted)))
   const omitted=occurrences.filter(o=>omittedRefs.has(refKey(o)))
   if(omitted.length>0&&input.historyProjection) history=overrides(history,input.historyProjection.renderOmissions(history,omitted))
+  if(input.systemUpdate!==undefined) history.push({message:input.systemUpdate,origin:{kind:'literal' as const}})
   history.push(...(input.suffix??[]).map(message=>({message,origin:{kind:'literal' as const}})))
   history=overrides(history,input.contentProjection)
   for(const current of currents){
@@ -225,7 +266,9 @@ export function planRequestDispatch(session: Session, input: RequestDispatchPlan
     if(!identifiedUser(item.message)||item.message.currentBlock===undefined) continue
     const currentBlock=item.message.currentBlock
     if(producers.has(currentBlock.producer)) continue
-    if(!currents.some(block=>key(block)===key(currentBlock))) currents.push({...currentBlock,inputIndex})
+    const existing=currents.find(block=>key(block)===key(currentBlock))
+    if(existing===undefined) currents.push({...currentBlock,inputIndex})
+    else (existing as {inputIndex:number}).inputIndex=inputIndex
   }
   const currentnessById=new Map<RequestMessage['id'],RequestCandidateMessage>()
   for(const item of currentnessHistory) if(!currentnessById.has(item.message.id)) currentnessById.set(item.message.id,item)

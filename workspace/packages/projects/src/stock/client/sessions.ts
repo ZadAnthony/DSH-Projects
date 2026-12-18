@@ -27,6 +27,7 @@ interface Generation {
   readonly ready: Promise<void>
   releaseInteractions?: (() => void) | undefined
   readonly sources: Map<SessionRetainOptions['source'], number>
+  readonly facets: Map<string, number>
   references: number
   ended: boolean
 }
@@ -37,6 +38,7 @@ export interface ProjectSessionLifecycle {
 }
 
 const ZERO: SessionRetainInfo = Object.freeze({ referenceCount: 0, retainedBy: {} })
+const REFRESH_CONCURRENCY = 8
 
 export class ProjectSessions implements ISessions {
   readonly list = createSnapshotStore<SessionListState>({ ids: [], byId: {}, phase: 'pending', projectionsBySession: {} })
@@ -50,6 +52,9 @@ export class ProjectSessions implements ISessions {
   private readonly logicalCarriers = new Map<string, CarrierAddress>()
   private readonly carrierWriteAccess = new Map<SessionId, boolean>()
   private readonly subagentAddresses = new Map<SessionId, SubagentAddress>()
+  private batchingProjections = false
+  private readonly dirtyProjectionIds = new Set<SessionId>()
+  private pendingProjectionFlush = false
   private control: ReturnType<typeof createSessionControlStream>
   private controlTerminal = false
   private controlReplacement: Promise<void> | undefined
@@ -118,59 +123,123 @@ export class ProjectSessions implements ISessions {
     if (value === undefined) {
       value = new ProjectionValueStore()
       this.projectionStores.set(id, value)
-      value.subscribeAny(() => { this.publishProjections(id) })
+      value.subscribeAny(() => { this.schedulePublishProjections(id) })
     }
     return value
   }
 
-  private publishProjections(id: SessionId): void {
+  private schedulePublishProjections(id: SessionId): void {
+    this.dirtyProjectionIds.add(id)
+    if (this.batchingProjections || this.pendingProjectionFlush) return
+    this.pendingProjectionFlush = true
+    queueMicrotask(() => {
+      this.pendingProjectionFlush = false
+      if (!this.disposed) this.flushDirtyProjections()
+    })
+  }
+
+  private flushDirtyProjections(): void {
+    if (this.dirtyProjectionIds.size === 0) return
+    const dirty = [...this.dirtyProjectionIds]
+    this.dirtyProjectionIds.clear()
     const current = this.list.getSnapshot()
-    const store = this.projectionStores.get(id)
-    if (store === undefined) return
-    const row = current.byId[id]
-    const title = store.get('title') as { text?: string } | undefined
-    this.list.set({ ...current,
-      byId: row === undefined ? current.byId : { ...current.byId, [id]: {
-        ...row, projectionValues: store.values(), ...(title?.text === undefined ? {} : { title: title.text, displayTitle: title.text }),
-      } },
-      projectionsBySession: { ...current.projectionsBySession, [id]: { values: store.values(), state: 'ready', error: null } },
+    let nextById: Record<SessionId, SessionListState['byId'][SessionId]> | undefined
+    let nextProjections: Record<SessionId, SessionListState['projectionsBySession'][SessionId]> | undefined
+    for (const id of dirty) {
+      const store = this.projectionStores.get(id)
+      if (store === undefined) continue
+      const values = store.values()
+      const prevEntry = current.projectionsBySession[id]
+      if (prevEntry === undefined || prevEntry.values !== values || prevEntry.state !== 'ready' || prevEntry.error !== null) {
+        nextProjections ??= { ...current.projectionsBySession }
+        nextProjections[id] = { values, state: 'ready', error: null }
+      }
+      const row = (nextById ?? current.byId)[id]
+      if (row !== undefined) {
+        const title = (store.get('title') as { text?: string } | undefined)?.text
+        const titleChanged = title !== undefined && (row.title !== title || row.displayTitle !== title)
+        if (row.projectionValues !== values || titleChanged) {
+          nextById ??= { ...current.byId }
+          nextById[id] = {
+            ...row,
+            projectionValues: values,
+            ...(title === undefined ? {} : { title, displayTitle: title }),
+          }
+        }
+      }
+    }
+    if (nextById === undefined && nextProjections === undefined) return
+    this.list.set({
+      ...current,
+      byId: nextById ?? current.byId,
+      projectionsBySession: nextProjections ?? current.projectionsBySession,
     })
   }
 
   private acceptControl(frame: SessionControlFrame): void {
     if (frame.type === 'baseline') {
-      for (const [id, value] of Object.entries(frame.value.projections)) {
-        this.projections(SessionId(id)).seed({ ...value, asOfSeq: value.asOfSeq === -1 ? -1 : SessionSeq(value.asOfSeq) })
+      this.batchingProjections = true
+      try {
+        for (const [id, value] of Object.entries(frame.value.projections)) {
+          const sessionId = SessionId(id)
+          this.projections(sessionId).seed({ ...value, asOfSeq: value.asOfSeq === -1 ? -1 : SessionSeq(value.asOfSeq) })
+          this.dirtyProjectionIds.add(sessionId)
+        }
+      } finally {
+        this.batchingProjections = false
       }
+      this.flushDirtyProjections()
       this.controlError.set(undefined)
       return
     }
-    for (const change of frame.changes) this.projections(frame.sessionId).apply(change.key, change.val, SessionSeq(frame.seq))
+    this.batchingProjections = true
+    try {
+      for (const change of frame.changes) this.projections(frame.sessionId).apply(change.key, change.val, SessionSeq(frame.seq))
+      this.dirtyProjectionIds.add(frame.sessionId)
+    } finally {
+      this.batchingProjections = false
+    }
+    this.flushDirtyProjections()
   }
 
   adoptCatalog(items: readonly NativeSummary[]): void {
     const before = this.list.getSnapshot()
     const byId: SessionListState['byId'] = {}
-    for (const item of items) {
-      const previous = before.byId[item.sessionId]
-      const retainedBy = this.retainInfo(item.sessionId).getSnapshot().retainedBy
-      byId[item.sessionId] = {
-        id: item.sessionId, displayTitle: previous?.displayTitle ?? item.sessionId,
-        ...(previous?.title === undefined ? {} : { title: previous.title }),
-        ...(item.cwd === undefined ? {} : { cwd: item.cwd }),
-        ...(item.parentSessionId === undefined ? {} : { parentId: item.parentSessionId }),
-        ...(item.origin === undefined ? {} : { origin: item.origin }),
-        running: item.running, blank: item.blank, updatedAt: item.updatedAt, retainedBy,
-        ...(previous?.projectionValues === undefined ? {} : { projectionValues: previous.projectionValues }),
+    const updatedProjections = new Map<SessionId, Readonly<Partial<import('@deepseek-ai/dsh-session-projection/types').SessionProjectionMap>>>()
+    this.batchingProjections = true
+    try {
+      for (const item of items) {
+        const previous = before.byId[item.sessionId]
+        const retainedBy = this.retainInfo(item.sessionId).getSnapshot().retainedBy
+        let projectionValues = previous?.projectionValues
+        let title = previous?.title
+        let displayTitle = previous?.displayTitle ?? item.sessionId
+        if (item.projections !== undefined) {
+          const store = this.projections(item.sessionId)
+          if (item.projections.kind === 'cached') store.applyCached(item.projections.values)
+          else store.seed({ ...item.projections, asOfSeq: item.projections.asOfSeq === -1 ? -1 : SessionSeq(item.projections.asOfSeq) })
+          const values = store.values()
+          projectionValues = values
+          const projectedTitle = (store.get('title') as { text?: string } | undefined)?.text
+          if (projectedTitle !== undefined) { title = projectedTitle; displayTitle = projectedTitle }
+          updatedProjections.set(item.sessionId, values)
+          this.dirtyProjectionIds.delete(item.sessionId)
+        }
+        byId[item.sessionId] = {
+          id: item.sessionId, displayTitle,
+          ...(title === undefined ? {} : { title }),
+          ...(item.cwd === undefined ? {} : { cwd: item.cwd }),
+          ...(item.parentSessionId === undefined ? {} : { parentId: item.parentSessionId }),
+          ...(item.origin === undefined ? {} : { origin: item.origin }),
+          running: item.running, blank: item.blank, updatedAt: item.updatedAt, retainedBy,
+          ...(projectionValues === undefined ? {} : { projectionValues }),
+        }
+        const active = this.generations.get(item.sessionId)?.native
+        active?.handleRunning(item.running)
+        active?.handleBlank(item.blank)
       }
-      const active = this.generations.get(item.sessionId)?.native
-      active?.handleRunning(item.running)
-      active?.handleBlank(item.blank)
-      if (item.projections !== undefined) {
-        const store = this.projections(item.sessionId)
-        if (item.projections.kind === 'cached') store.applyCached(item.projections.values)
-        else store.seed({ ...item.projections, asOfSeq: item.projections.asOfSeq === -1 ? -1 : SessionSeq(item.projections.asOfSeq) })
-      }
+    } finally {
+      this.batchingProjections = false
     }
     // Retained generations stay addressable, but a removed carrier is never silently remapped.
     for (const [id, record] of this.generations) {
@@ -182,7 +251,22 @@ export class ProjectSessions implements ISessions {
       if (carrier === undefined || !this.isCurrent(carrier)) record.native.handleRemoved()
       if (before.byId[id] !== undefined) byId[id] = before.byId[id]
     }
-    this.list.set({ ...this.list.getSnapshot(), ids: items.map(item => item.sessionId), byId, phase: 'ready' })
+    const latest = this.list.getSnapshot()
+    let nextProjections: Record<SessionId, SessionListState['projectionsBySession'][SessionId]> | undefined
+    for (const [id, values] of updatedProjections) {
+      const prevEntry = latest.projectionsBySession[id]
+      if (prevEntry === undefined || prevEntry.values !== values || prevEntry.state !== 'ready' || prevEntry.error !== null) {
+        nextProjections ??= { ...latest.projectionsBySession }
+        nextProjections[id] = { values, state: 'ready', error: null }
+      }
+    }
+    this.list.set({
+      ...latest,
+      ids: items.map(item => item.sessionId),
+      byId,
+      phase: 'ready',
+      projectionsBySession: nextProjections ?? latest.projectionsBySession,
+    })
   }
 
   /** Detail provides the exact physical carrier; a logical session id is never used as a native id. */
@@ -272,7 +356,7 @@ export class ProjectSessions implements ISessions {
       } })
       native.bindScope(scope.ctx)
       const binding: SessionBinding = { sessionId: id, session: native, ctx: scope.ctx, eventSource: native.eventSource }
-      record = { binding, native, scope, ready: native.open(), sources: new Map(), references: 0, ended: false }
+      record = { binding, native, scope, ready: native.open(), sources: new Map(), facets: new Map(), references: 0, ended: false }
       this.generations.set(id, record)
       record.releaseInteractions = this.lifecycle.onBinding?.(binding)
       const row = this.list.getSnapshot().byId[id]
@@ -280,8 +364,10 @@ export class ProjectSessions implements ISessions {
       native.handleBlank(row?.blank ?? true)
     }
     const owned = record
+    const heldFacets = options.facets === undefined ? [] : Object.entries(options.facets).filter(([, value]) => value === true).map(([key]) => key)
     owned.references++
     owned.sources.set(options.source, (owned.sources.get(options.source) ?? 0) + 1)
+    for (const facet of heldFacets) owned.facets.set(facet, (owned.facets.get(facet) ?? 0) + 1)
     this.publishRetains(id, owned)
     let released = false
     let aborted = false
@@ -302,6 +388,11 @@ export class ProjectSessions implements ISessions {
       const next = (owned.sources.get(options.source) ?? 0) - 1
       if (next <= 0) owned.sources.delete(options.source)
       else owned.sources.set(options.source, next)
+      for (const facet of heldFacets) {
+        const count = (owned.facets.get(facet) ?? 0) - 1
+        if (count <= 0) owned.facets.delete(facet)
+        else owned.facets.set(facet, count)
+      }
       this.publishRetains(id, owned)
       if (owned.references !== 0 || owned.ended) return
       owned.ended = true
@@ -334,7 +425,12 @@ export class ProjectSessions implements ISessions {
   }
 
   private publishRetains(id: SessionId, record: Generation): void {
-    const info: SessionRetainInfo = { referenceCount: record.references, retainedBy: Object.fromEntries(record.sources) }
+    const retainedFacets = record.facets.size === 0 ? undefined : Object.freeze(Object.assign(Object.create(null) as object, Object.fromEntries(record.facets))) as NonNullable<SessionRetainInfo['retainedFacets']>
+    const info: SessionRetainInfo = {
+      referenceCount: record.references,
+      retainedBy: Object.fromEntries(record.sources),
+      ...(retainedFacets === undefined ? {} : { retainedFacets }),
+    }
     this.retainInfo(id).set(info)
     const current = this.list.getSnapshot()
     const row = current.byId[id]
@@ -344,13 +440,25 @@ export class ProjectSessions implements ISessions {
   async refresh(): Promise<void> {
     const result = await this.remote.projects.list()
     if (!result.ok) throw result.error
-    for (const project of result.value) {
-      const value = await this.remote.projects.get({ projectId: project.id })
-      if (!value.ok) throw value.error
-      this.adoptDetail(value.value)
+    const projects = result.value
+    if (projects.length > 0) {
+      const details = new Array<ProjectDetail>(projects.length)
+      let nextIndex = 0
+      const worker = async (): Promise<void> => {
+        while (nextIndex < projects.length) {
+          const index = nextIndex++
+          const project = projects[index]!
+          const value = await this.remote.projects.get({ projectId: project.id })
+          if (!value.ok) throw value.error
+          details[index] = value.value
+        }
+      }
+      const workers = Math.min(REFRESH_CONCURRENCY, projects.length)
+      await Promise.all(Array.from({ length: workers }, () => worker()))
+      for (const detail of details) this.adoptDetail(detail)
     }
     const current = this.list.getSnapshot()
-    this.list.set({ ...current, phase: 'ready' })
+    if (current.phase !== 'ready') this.list.set({ ...current, phase: 'ready' })
   }
 
   async refreshProjections(sessionId: SessionId): Promise<void> {
@@ -400,7 +508,7 @@ export class ProjectSessions implements ISessions {
   scope: ISessions['scope'] = id => this.generations.get(id)?.binding.ctx
   scopeOf: ISessions['scopeOf'] = context => {
     const id = scopeOf(context)
-    if (id === undefined || context.root !== this.ctx.root) return undefined
+    if (id === undefined || context[Context.root] !== this.ctx[Context.root]) return undefined
     const binding = this.generations.get(id)?.binding
     // Service trackers can derive a caller proxy; the public scope filter preserves exact generation.
     const filter = (context as Context & { readonly [Context.filter]?: unknown })[Context.filter]

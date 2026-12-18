@@ -23,10 +23,13 @@ export type ProjectNativeRefreshEvent = 'commands/change' | 'agent-preset/select
 
 /** The Remote shim must dispatch interactions with the exact retained physical Session Context as `this`. */
 export interface ProjectNativeRemoteCapabilities {
-  readonly session: Pick<ClientRemote['session'], 'follow' | 'page' | 'modelCatalog' | 'selectModel'>
+  readonly session: Pick<ClientRemote['session'], 'follow' | 'page' | 'selectModel'>
+  readonly models: Pick<ClientRemote['models'], 'catalog'>
+  readonly subagents: Pick<ClientRemote['subagents'], 'prompt' | 'interruptByUser' | 'selectModelByUser'>
   readonly commands: ProjectNativeCommands
   readonly fileReferences: ProjectNativeFileReferences
   readonly sessionReferenceResolver: ProjectNativeSessionReferences
+  readonly workspaceFiles: Pick<ClientRemote['workspaceFiles'], 'stat'>
   readonly userQuestions: ProjectNativeUserQuestions
 }
 

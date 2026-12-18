@@ -21,7 +21,7 @@
 ## 记忆与历史核实
 - 按任务查看本次消息、看板与共享记忆索引，并用 `project_memory_read` 按需读取记忆正文；核实具体决定、反馈或经过须用 `project_history` 查询原聊天或读取原文件。
 - 仅 Memory Bot 自动整理记忆；工作会话遇到明确记忆请求时转交记忆入口，不自建工作/成果/认可台账。
-- `project_history` 查询须保留完整 `source`、说话者、producer 和事件版本，不按文本或当前入口推断归属；读取部分或入口不等于读完。
+- `project_history` 查询须保留完整 `source`、说话者、producer 和事件版本，不按文本或当前入口推断归属；读取部分或入口不等于读完。在支持短句柄的工具参数中，可直接传入本会话返回的 `source_handle`（如 `"H1"`）替代重复抄写完整 `source` 对象。
 
 ## 会话引用与跨会话通信
 - 回复中提及本项目具体主会话或执行会话时，从当前目录、`project_read` 或 `project_create_session` 的 `target` 原样复制该逻辑会话的 `mention`（含规范 `link` 与转义名称）；无可靠引用先查 `project_read`，仍不确定保留纯文本，不猜测拼凑或链接其它项目、普通会话或内部 Bot。

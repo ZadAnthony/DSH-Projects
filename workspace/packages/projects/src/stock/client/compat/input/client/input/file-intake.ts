@@ -8,7 +8,7 @@
  * inert subtree, or behind the foreground modal dialog or menu, is never
  * addressed.
  */
-import { modalSelector } from '@deepseek-ai/dsh-client-ui-primitives'
+import { modalSelector } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ComposerBarInjected } from '@deepseek-ai/dsh-client-ui-conversation/client'
 type ComposerFileIntake = ComposerBarInjected['registerFileIntake']
 type ComposerFileIntakeTarget = Parameters<ComposerFileIntake>[0]

@@ -6,7 +6,7 @@ import type {
   InjectFace,
   PropsLocale,
   PropsRuntime,
-} from "@deepseek-ai/dsh-client-ui-slots";
+} from "@deepseek-ai/dsh-client-ui-slots/client";
 import type { ProjectMemoryNotice } from "../memory/memory-types.ts";
 import type { ProjectDetail } from "../public-types.ts";
 

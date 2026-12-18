@@ -10,6 +10,12 @@ import { NATIVE_CONTENT_DEFAULT_LIMIT, NATIVE_CONTENT_LIMIT_MAX } from '../sourc
 import { COMMUNICATION_CONTENT_LIMIT_MAX } from '../communication/content.ts';
 import { ToolReadPager, type PreparedToolRead } from '../sources/tool-read-pages.ts';
 import { historyResultForModel } from '../sources/model-visible-content.ts';
+import {
+  clearSessionSourceHandles,
+  resolveSourceHandleInput,
+  sessionSourceHandles,
+  type SessionSourceHandleRegistry,
+} from '../sources/source-handles.ts';
 import type { ProjectHistoryContentPage, ProjectHistoryContentRequest } from '../sources/project-history.ts';
 import { communicationSourceParameter, communicationRecordSchema } from '../communication/source-schema.ts';
 import type { ProjectHistorySpeaker } from '../sources/project-history.ts';
@@ -67,50 +73,51 @@ export interface ProjectToolRuntime {
 }
 function sourceParameters() {
   return {
-    source_host_session_id: { type: 'string' as const, description: 'Exact native session id within this Project.' },
-    source_message_id: {
-      type: 'string' as const, description: 'Exact native message id; use this or source_tool_call_id.'
-    },
-    source_tool_call_id: {
-      type: 'string' as const, description: 'Exact native tool call id; use this or source_message_id.'
-    },
+    source_host_session_id: { type: 'string' as const, description: 'Native host session id in this Project.' },
+    source_message_id: { type: 'string' as const, description: 'Native message id (exclusive with source_tool_call_id).' },
+    source_tool_call_id: { type: 'string' as const, description: 'Native tool call id (exclusive with source_message_id).' },
   };
 }
 export function installProjectTools(agent: Agent, runtime: ProjectToolRuntime, installationRole: 'main' | 'execution' = 'main'): () => void {
   const disposers: Array<() => unknown> = [];
   const communicationInvocations = new WeakMap<object, ToolInvocationSource>();
+  const sourceHandles = sessionSourceHandles(agent);
   try {
     disposers.push(agent.ctx.tools.register(strictTool(defineTool({
       name: 'project_read',
-      description: 'Read Project membership, board, and legacy deliveries directory, or query one v2 delivery receipt (`operation_ref` or `delivery_id`, never both or with a native locator), or read one exact native source. Session rows include `link` and Markdown mention for that stable logical session ID (`mention` opens the current session, not a delivery receipt). Transport receipt does not prove processing, reply, or completion; query `project_history` for details.',
-      parameters: { ...sourceParameters(), operation_ref: { type: 'string', description: 'Original `operation_ref` from `project_send_message`; queries status without resending.' }, delivery_id: { type: 'string', description: 'Incoming `deliveryId` from `project-delivery`; queries that v2 receipt.' } }, output: jsonOutputSpec(), execute: async (args, exec) => {
+      description: 'Read Project membership, board, and deliveries, or query one v2 delivery receipt (`operation_ref` or `delivery_id`, never both or with native locators), or read one exact native source. Session rows include stable `link` and `mention`. Transport receipt != reply/completion; query `project_history` for details.',
+      parameters: {
+        ...sourceParameters(),
+        operation_ref: { type: 'string', description: 'Original `operation_ref` from `project_send_message` (checks status without resending).' },
+        delivery_id: { type: 'string', description: 'Incoming `deliveryId` from `project-delivery`.' },
+      },
+      output: jsonOutputSpec(), isConcurrencySafe: () => true,
+      execute: async (args, exec) => {
         const value = await runtime.readProject(exec, args);
-        if (typeof value !== 'object' || value === null || Array.isArray(value) || !Object.hasOwn(value, 'source')) return value;
-        const source = historyResultForModel(value.source);
-        return source === value.source ? value : { ...value, source } as JsonValue;
+        return annotateProjectReadValue(value, sourceHandles);
       },
     }))));
     if (installationRole === 'main') disposers.push(agent.ctx.tools.register(strictTool(defineTool({
       name: 'project_create_session',
-      description: 'Main-session only: create an empty execution session with a title and optional user-supplement `instructions` (omitted or empty leaves none). Does not send work or run a model; returns target id, link, and escaped Markdown `mention` (remains created if later work fails). Reuse suitable existing sessions.',
-      parameters: { title: { type: 'string', required: true }, instructions: { type: 'string', description: 'Optional user supplement for this session assignment.' } },
+      description: 'Main only: create a separate empty execution session solely for delegating concrete independent work (`title` and optional user-supplement `instructions`). Never call this when the user asks to switch topics, end a phase, or start a new Main conversation—Main Session handoff is handled automatically in the background. Does not send work or wake a model; returns target id, `link`, and `mention`. Reuse suitable existing sessions.',
+      parameters: { title: { type: 'string', required: true }, instructions: { type: 'string', description: 'Optional user supplement.' } },
       output: jsonOutputSpec(), execute: (args, exec) => runtime.createProjectSession(exec, args),
     }))));
     disposers.push(agent.ctx.tools.register(strictTool(defineTool({
       name: 'project_send_message',
-      description: 'Send to one Project session (`target_session_id`) or reply to a received communication (`reply_to_delivery_id`, never both) with at least one nonblank `message`, `user_message_refs` (verified human-user messages/parts, forwarded verbatim when capacity allows), or `context_refs` (related context entries, supplied as saved-part references). Preserves list order; any unavailable ref fails the send. Archived execution sessions accept saved messages without waking. On unknown/cancelled outcome, check `project_read` with `operation_ref` rather than resending. Delivery/wakeup does not prove reply or completion.',
+      description: 'Async delivery to one Project session (`target_session_id`) or reply (`reply_to_delivery_id`, never both) with nonblank `message`, `user_message_refs` (verified human inputs), and/or `context_refs`. Preserves order; replies arrive automatically in a later turn—do not wait, poll, or pre-read queued replies in the same turn. Any missing ref fails the send; archived executions save without waking. On unknown/cancelled outcome, check `project_read` with `operation_ref` instead of resending.',
       parameters: {
-        ...(installationRole === 'main' ? { delivery_mode: { type: 'string' as const, enum: ['queued', 'direct'], description: 'queued (default) waits for the next turn; direct steers at the next consumable step after current model/tool calls finish (not Stop or in-flight injection). Inspect receipt if raced with Stop.' } } : {}),
-        target_session_id: { type: 'string', description: 'Recipient session ID for a new message (omit when replying).' },
-        reply_to_delivery_id: { type: 'string', description: 'Received delivery ID to reply to its original sender (omit target_session_id).' },
+        ...(installationRole === 'main' ? { delivery_mode: { type: 'string' as const, enum: ['queued', 'direct'], description: 'queued (default) waits for next turn; direct steers at next consumable step.' } } : {}),
+        target_session_id: { type: 'string', description: 'Target session ID (omit when replying).' },
+        reply_to_delivery_id: { type: 'string', description: 'Delivery ID to reply to (omit target_session_id).' },
         message: { type: 'string' },
-        user_message_refs: { type: 'array', items: communicationSourceParameter(false) },
-        context_refs: { type: 'array', items: communicationSourceParameter(true) },
+        user_message_refs: { type: 'array', items: communicationSourceParameter(false, true) },
+        context_refs: { type: 'array', items: communicationSourceParameter(true, true) },
       },
       output: jsonOutputSpec(), execute: (args, exec) => {
         const source = projectInvocationPort.get(exec);
         if (source !== undefined) communicationInvocations.set(exec, source);
-        return runtime.sendProjectMessage(exec, validateSendArgs(args));
+        return runtime.sendProjectMessage(exec, validateSendArgs(resolveSendArgsWithHandles(args, sourceHandles)));
       },
       finalizeContent: (exec, result) => {
         const source = communicationInvocations.get(exec) ?? projectInvocationPort.get(exec);
@@ -125,41 +132,55 @@ export function installProjectTools(agent: Agent, runtime: ProjectToolRuntime, i
         ];
       },
     }))));
-    disposers.push(installProjectHistoryTools(agent, runtime));
+    disposers.push(installProjectHistoryTools(agent, runtime, undefined, { sourceHandles }));
   }
   catch (error) {
+    clearSessionSourceHandles(agent);
     for (const dispose of disposers.toReversed())
       dispose();
     throw error;
   }
-  return () => { for (const dispose of disposers.toReversed())
-    dispose(); };
+  return () => {
+    clearSessionSourceHandles(agent);
+    for (const dispose of disposers.toReversed())
+      dispose();
+  };
 }
 /** The exact read-only History capability is shared by work and the isolated Memory Bot. */
-export function installProjectHistoryTools(agent: Agent, runtime: Pick<ProjectToolRuntime, 'history' | 'readHistoryContent' | 'prepareHistoryRead'>,
-  prepareResult?: (value: unknown, exec: ToolRunContext) => ReturnType<ToolDefinition['execute']>): () => void {
+export function installProjectHistoryTools(
+  agent: Agent,
+  runtime: Pick<ProjectToolRuntime, 'history' | 'readHistoryContent' | 'prepareHistoryRead'>,
+  prepareResult?: (value: unknown, exec: ToolRunContext) => ReturnType<ToolDefinition['execute']>,
+  options?: { readonly concurrencySafe?: boolean; readonly sourceHandles?: SessionSourceHandleRegistry },
+): () => void {
+  const allowParallel = options?.concurrencySafe ?? (prepareResult === undefined);
+  const sourceHandles = options?.sourceHandles ?? sessionSourceHandles(agent);
+  const projectModelHistory = (value: unknown): JsonValue => {
+    const projected = historyResultForModel(value);
+    return (sourceHandles === undefined ? projected : sourceHandles.annotateResult(projected)) as JsonValue;
+  };
   const historyContent = new WeakMap<Readonly<ToolExecution>, PreparedProjectHistoryContent>();
   const pager = new ToolReadPager(agent);
   const history = defineTool({
       name: 'project_history',
-      description: 'Read original visible Project chat without waking a model. ' + PROJECT_HISTORY_RECORD_VERSIONS + ' `search` uses its list cursor/filters; `read` takes a returned `source` (including communication-part) or `source_host_session_id` + one message/tool id (no mixing); `read_content` pages a body (`limit` up to 16384, default 4096 Unicode code points) using returned stable source or communication part (`record`, `delivery_id`, `snapshot_version=1`, `part_id`). Continue body with its own `next_cursor` (retry `same_page_cursor` if retained); partial page != complete read. Retains verified attachment read paths, distinct human-user vs Agent identity, and excludes internal instructions/reasoning.',
+      description: 'Read visible Project chat without waking a model. ' + PROJECT_HISTORY_RECORD_VERSIONS + ' `search`: filter/list cursor; `read`: `source`/handle or `source_host_session_id` + one message/tool id; `read_content`: page body (`limit` 1–16384, default 4096) via stable `source`/handle or communication part (`record`, `delivery_id`, `snapshot_version=1`, `part_id`). Excludes internal instructions/reasoning.',
       parameters: {
         action: { type: 'string', required: true, enum: ['search', 'read', 'read_content'] },
-        session_ids: { type: 'array', items: { type: 'string' }, description: "search: logical Project session IDs (native source.sessionId); may span multiple carriers; omitted means caller's authorized scope." },
-        host_session_ids: { type: 'array', items: { type: 'string' }, description: 'search: native carrier IDs (native source.hostSessionId, not logical session IDs) to narrow scope; never grant extra access.' },
-        producer: { type: 'string', description: 'search: exact sourceKind (user, model, project-delivery, tool).' },
-        record_kinds: { type: 'array', items: { type: 'string' }, description: 'search: exact item.kind event names (e.g. user/message, assistant/message); messageGroup.versionsCursor opens all saved stages.' },
-        time_field: { type: 'string', enum: ['recorded'], description: 'Native event append/record time filter basis for from_time/to_time.' },
-        from_time: { type: 'string', description: 'Inclusive ISO timestamp with timezone (recorded time).' },
-        to_time: { type: 'string', description: 'Inclusive ISO timestamp with timezone (recorded time).' },
-        speaker: { type: 'string', enum: ['user', 'assistant', 'project-delivery', 'system', 'tool', 'unknown'], description: 'search: visible speaker; does not deduplicate distinct human inputs.' },
-        keyword: { type: 'string', description: 'search: literal case-insensitive substring, not semantic search; ordered by recorded-time/source order, not relevance.' },
-        limit: { type: 'integer', description: `search: 1–${PROJECT_HISTORY_LIMIT_MAX} (default ${PROJECT_HISTORY_DEFAULT_LIMIT}); read_content: 1–${NATIVE_CONTENT_LIMIT_MAX} (default ${NATIVE_CONTENT_DEFAULT_LIMIT}).` },
-        cursor: { type: 'string', description: 'search: nextCursor or messageGroup.versionsCursor; read_content: body page cursor.' },
+        session_ids: { type: 'array', items: { type: 'string' }, description: "search: logical Project session IDs (native source.sessionId, may span multiple carriers; omit for caller's authorized scope)." },
+        host_session_ids: { type: 'array', items: { type: 'string' }, description: 'search: native carrier IDs (native source.hostSessionId, not logical session IDs); never grant extra access.' },
+        producer: { type: 'string', description: 'search: sourceKind (user, model, project-delivery, tool).' },
+        record_kinds: { type: 'array', items: { type: 'string' }, description: 'search: exact item.kind names (e.g. user/message, assistant/message).' },
+        time_field: { type: 'string', enum: ['recorded'], description: 'Time basis for from_time/to_time.' },
+        from_time: { type: 'string', description: 'Inclusive ISO timestamp with timezone.' },
+        to_time: { type: 'string', description: 'Inclusive ISO timestamp with timezone.' },
+        speaker: { type: 'string', enum: ['user', 'assistant', 'project-delivery', 'system', 'tool', 'unknown'], description: 'search: visible speaker.' },
+        keyword: { type: 'string', description: 'search: literal case-insensitive substring, not semantic search (space-separated AND terms, "quoted phrase"); ordered by recorded-time/source order, not relevance.' },
+        limit: { type: 'integer', description: `search: 1–${PROJECT_HISTORY_LIMIT_MAX} (${PROJECT_HISTORY_DEFAULT_LIMIT}); read_content: 1–${NATIVE_CONTENT_LIMIT_MAX} (${NATIVE_CONTENT_DEFAULT_LIMIT}).` },
+        cursor: { type: 'string', description: 'search: nextCursor/versionsCursor; read_content: body cursor.' },
         ...sourceParameters(),
-        before: { type: 'integer', enum: Array.from({ length: PROJECT_HISTORY_CONTEXT_MAX + 1 }, (_, index) => index), description: `read: 0–${PROJECT_HISTORY_CONTEXT_MAX} entries before target (default 1; 0/omit for saved parts).` },
-        after: { type: 'integer', enum: Array.from({ length: PROJECT_HISTORY_CONTEXT_MAX + 1 }, (_, index) => index), description: `read: 0–${PROJECT_HISTORY_CONTEXT_MAX} entries after target (default 1; 0/omit for saved parts).` },
-        source: communicationSourceParameter(true),
+        before: { type: 'integer', enum: Array.from({ length: PROJECT_HISTORY_CONTEXT_MAX + 1 }, (_, index) => index), description: `read: 0–${PROJECT_HISTORY_CONTEXT_MAX} before target (default 1; 0 for saved parts).` },
+        after: { type: 'integer', enum: Array.from({ length: PROJECT_HISTORY_CONTEXT_MAX + 1 }, (_, index) => index), description: `read: 0–${PROJECT_HISTORY_CONTEXT_MAX} after target (default 1; 0 for saved parts).` },
+        source: communicationSourceParameter(true, sourceHandles !== undefined),
         record: communicationRecordSchema(),
         delivery_id: { type: 'string' }, snapshot_version: { type: 'integer', const: 1 }, part_id: { type: 'string' },
       },
@@ -169,9 +190,10 @@ export function installProjectHistoryTools(agent: Agent, runtime: Pick<ProjectTo
         }
         return [{ type: 'text', text: JSON.stringify(value) }];
       } },
+      ...(allowParallel ? { isConcurrencySafe: () => true } : {}),
       execute: async (input, exec) => {
-        const args = validateHistoryArgs(input as unknown as HistoryArgs);
-        if (args.action !== 'read_content') return historyResultForModel(await runtime.history(exec, args)) as JsonValue;
+        const args = validateHistoryArgs(resolveHistoryArgsWithHandles(input, sourceHandles));
+        if (args.action !== 'read_content') return projectModelHistory(await runtime.history(exec, args));
         const request: ProjectHistoryContentRequest = args.source?.kind === 'native-event'
           ? { source: args.source, ...(args.cursor === undefined ? {} : { cursor: args.cursor }), ...(args.limit === undefined ? {} : { limit: args.limit }) }
           : { record: args.record!, delivery_id: args.delivery_id!, snapshot_version: 1, part_id: args.part_id!,
@@ -200,11 +222,11 @@ export function installProjectHistoryTools(agent: Agent, runtime: Pick<ProjectTo
       },
   });
   const bounded = pager.wrap(history, { cursorField: 'result_cursor', prepare: async (args, exec) => {
-    const input = validateHistoryArgs(args as unknown as HistoryArgs);
+    const input = validateHistoryArgs(resolveHistoryArgsWithHandles(args, sourceHandles));
     if (input.action !== 'search' || runtime.prepareHistoryRead === undefined) return { value: await history.execute(args, exec) as JsonValue };
     const { value, reread } = await runtime.prepareHistoryRead(exec, input);
-    return { value: historyResultForModel(value) as JsonValue,
-      ...(reread === undefined ? {} : { reread: async (next: ToolRunContext) => historyResultForModel(await reread(next)) as JsonValue }) };
+    return { value: projectModelHistory(value),
+      ...(reread === undefined ? {} : { reread: async (next: ToolRunContext) => projectModelHistory(await reread(next)) }) };
   } });
   try {
     const dispose = agent.ctx.tools.register(strictTool({
@@ -219,6 +241,46 @@ export function installProjectHistoryTools(agent: Agent, runtime: Pick<ProjectTo
     }));
     return () => { pager.clear(); dispose(); };
   } catch (error) { pager.clear(); throw error; }
+}
+
+function annotateProjectReadValue(value: JsonValue, handles: SessionSourceHandleRegistry): JsonValue {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || !Object.hasOwn(value, 'source')) {
+    return value;
+  }
+  const source = historyResultForModel(value.source);
+  const projected = source === value.source ? value : { ...value, source };
+  return handles.annotateResult(projected) as JsonValue;
+}
+
+function resolveSendArgsWithHandles(raw: unknown, handles: SessionSourceHandleRegistry): unknown {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const record = raw as Record<string, unknown>;
+  let next: Record<string, unknown> = record;
+  const resolveList = (key: 'user_message_refs' | 'context_refs') => {
+    const list = record[key];
+    if (!Array.isArray(list)) return;
+    let changed = false;
+    const resolved = list.map((entry, index) => {
+      const item = resolveSourceHandleInput(entry, handles, `${key}[${index}]`);
+      if (item !== entry) changed = true;
+      return item;
+    });
+    if (changed) {
+      if (next === record) next = { ...record };
+      next[key] = resolved;
+    }
+  };
+  resolveList('user_message_refs');
+  resolveList('context_refs');
+  return next;
+}
+
+function resolveHistoryArgsWithHandles(raw: unknown, handles: SessionSourceHandleRegistry | undefined): HistoryArgs {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return raw as HistoryArgs;
+  const record = raw as Record<string, unknown>;
+  if (!Object.hasOwn(record, 'source') || record.source === undefined) return raw as HistoryArgs;
+  const resolved = resolveSourceHandleInput(record.source, handles, 'source');
+  return (resolved === record.source ? raw : { ...record, source: resolved }) as HistoryArgs;
 }
 
 /** 每种历史动作仅接受自己的定位/游标，避免正文游标被当成列表续页。 */

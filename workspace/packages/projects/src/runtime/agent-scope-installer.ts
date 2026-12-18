@@ -48,6 +48,7 @@ import type {
 import { userInputTiming } from '../shared/input-timing.ts'
 import { nativeProjectSourceKey } from '../shared/native-source.ts'
 import type { NativeProjectSource } from '../sources/source-reader.ts'
+import { clearSessionSourceHandles } from '../sources/source-handles.ts'
 import { PendingInputCoordinationError } from '../stock/control/identity.ts'
 import { installMainDelegationPolicy } from '../stock/main-delegation.ts'
 import type { ProjectsRuntimeComposition } from '../stock/project-ports.ts'
@@ -100,7 +101,7 @@ export class AgentScopeInstaller {
 
   /** Factory setup receives only the exact Agent created inside this graph. */
   async installAgent(agent: Agent): Promise<void> {
-    const ownership = await this.deps.store.resolveHostOwnership(String(agent.id))
+    const ownership = await this.resolveAgentOwnership(agent)
     if (ownership?.kind === 'preparation') {
       if (ownership.preparation.toHeader === undefined) {
         // This exact reserved create has not run caller.setup yet. Its owner
@@ -114,98 +115,124 @@ export class AgentScopeInstaller {
       await this.installPreparedMainScope(agent, ownership)
       return
     }
-    const binding = await this.deps.store.findCarrierByHostSessionId(String(agent.id))
     // Native children inherit their root's scope/preset; they do not become logical work sessions.
-    if (binding === undefined && agent.session.header.parentSession !== undefined) {
+    if (ownership === undefined && agent.session.header.parentSession !== undefined) {
       this.deps.composition.ports.recording.install(
         agent,
         this.deps.originalRecording ?? { streamCheckpointBytes: 4096, streamCheckpointIntervalMs: 1000 },
       )
       return
     }
-    if (binding === undefined) throw new Error('Factory Agent has no saved Project membership')
+    if (ownership === undefined) throw new Error('Factory Agent has no saved Project membership')
     await this.installProjectAgentScope(agent, {
-      project: binding.project,
+      project: ownership.project,
       session: {
-        ...binding.session,
-        hostSessionId: binding.carrier.hostSessionId,
-        sourceLifecycle: binding.carrier.sourceLifecycle,
-        ownedLifecycle: binding.carrier.ownedLifecycle,
+        ...ownership.session,
+        hostSessionId: ownership.carrier.hostSessionId,
+        sourceLifecycle: ownership.carrier.sourceLifecycle,
+        ownedLifecycle: ownership.carrier.ownedLifecycle,
       },
     })
   }
 
+  private async resolveAgentOwnership(agent: Agent): Promise<ProjectHostOwnership | undefined> {
+    const id = String(agent.id)
+    const persistence = this.deps.ctx.sessionPersistence as import('../stock/persistence/index.ts').ProjectSessionPersistence | undefined
+    const persistedOwner = typeof persistence?.resolveOwner === 'function'
+      ? await persistence.resolveOwner(agent.id)
+      : undefined
+    const indexedProjectId = persistedOwner?.projectId
+      ?? this.deps.membership.membershipsByHostSessionId.get(id)?.project.id
+      ?? this.findSnapshotProjectId(id)
+    return this.deps.store.resolveHostOwnership(
+      id,
+      persistedOwner ?? (indexedProjectId === undefined ? undefined : { projectId: indexedProjectId }),
+    )
+  }
+
+  private findSnapshotProjectId(hostSessionId: string): string | undefined {
+    for (const snapshot of this.deps.membership.snapshotsByProjectId.values()) {
+      for (const session of snapshot.sessions) {
+        if (session.hostSessionId === hostSessionId) return snapshot.project.id
+        if (session.carriers?.some(carrier => carrier.hostSessionId === hostSessionId)) return snapshot.project.id
+        if (session.mainPreparations?.some(prep => prep.toHostSessionId === hostSessionId && prep.state !== 'committed')) return snapshot.project.id
+      }
+    }
+    return undefined
+  }
+
   /** Install static identity plus a synchronous view over committed Project records. */
   async installProjectAgentScope(agent: Agent, membership: ProjectMembership, prepared = false): Promise<void> {
-    if (this.installedScopes.has(agent)) return
+    if (this.installedScopes.has(agent)) {
+      if (
+        !prepared
+        && (this.installedScopeModes.get(agent) === 'prepared' || this.deps.membership.withheldMainHosts.has(String(agent.id)))
+      ) {
+        await this.ensureMainCarrierActivated(agent)
+      }
+      return
+    }
     this.installedScopes.add(agent)
     this.installedScopeModes.set(agent, prepared ? 'prepared' : 'current')
     const disposers: Array<() => unknown> = []
-    if (membership.session.role === 'main') disposers.push(installMainDelegationPolicy(agent))
-    const recording = this.deps.originalRecording ?? { streamCheckpointBytes: 4096, streamCheckpointIntervalMs: 1000 }
-    if (
-      !Number.isSafeInteger(recording.streamCheckpointBytes) || recording.streamCheckpointBytes < 1
-      || !Number.isSafeInteger(recording.streamCheckpointIntervalMs) || recording.streamCheckpointIntervalMs < 1
-    ) {
-      this.installedScopes.delete(agent)
-      throw new Error('Projects original recording policy must contain positive integer limits.')
-    }
-    this.deps.composition.ports.recording.install(agent, recording)
-    this.deps.lifecycle.install(agent, prepared)
-    if (prepared) {
-      agent.ctx.tools.guard(() =>
-        this.installedScopeModes.get(agent) === 'prepared' ? 'Prepared main has no business execution authority.' : undefined,
-      )
-    }
-    // 未固定模型的来源只保留原停止责任，不安装工作能力或触发说明初始化。
-    if (this.deps.membership.modelInitializationErrors.has(agent.id)) return
-    if (!prepared) await this.confirmCarrierHeader(agent, membership)
-    // 用量属于每个真实Projects会话；Bot结算只通知视图，不触发工作活动或清理工作输入。
-    const disposeUsage = agent.ctx.on('session/event', (session, event) => {
-      if (session !== agent.session) return
-      if (
-        event.type === 'turn/end'
-        || event.type === 'compaction/summary'
-        || event.type === 'compaction/end'
-        || event.type === 'projects/model-request-usage'
-        || event.type === 'session/title-llm-request'
-      ) {
-        this.deps.features.notifyUsage(membership.project.id)
-      }
-    })
-    disposers.push(disposeUsage)
-    if (membership.session.role === 'session-manager' || membership.session.role === 'memory') {
-      const route = membership.session.role === 'memory' ? this.deps.memoryModel : this.deps.sessionManagerModel
-      if (!route?.provider || !route.model) throw new Error('后台模型route尚未明确配置。')
-      // 后台配置在step准备前成为Agent选择，冷恢复也不沿用工作会话的选择。
-      agent.model.select({
-        provider: route.provider,
-        model: route.model,
-        ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
-      })
-      agent.ctx.on('agent/request', async (_payload, next) => {
-        const { maxTokens: _limit, ...config } = await next()
-        if (config.provider !== route.provider || config.model !== route.model || config.reasoningEffort !== route.reasoningEffort) {
-          throw new Error('后台请求与其已固定的模型选择不一致。')
-        }
-        return { ...config, ...(route.maxTokens === undefined ? {} : { maxTokens: route.maxTokens }) }
-      })
-    }
-    if (membership.session.role === 'session-manager') {
-      agent.ctx.effect(() => this.deps.sessionManager.install(agent, membership), 'projects.session-manager')
-      return
-    }
-    if (membership.session.role === 'memory') {
-      try {
-        agent.ctx.effect(() => this.deps.memoryRuntime.installBot(agent, membership), 'projects.memory-bot')
-      } catch (error) {
-        disposeUsage()
-        this.installedScopes.delete(agent)
-        throw error
-      }
-      return
-    }
     try {
+      if (membership.session.role === 'main') disposers.push(installMainDelegationPolicy(agent))
+      const recording = this.deps.originalRecording ?? { streamCheckpointBytes: 4096, streamCheckpointIntervalMs: 1000 }
+      if (
+        !Number.isSafeInteger(recording.streamCheckpointBytes) || recording.streamCheckpointBytes < 1
+        || !Number.isSafeInteger(recording.streamCheckpointIntervalMs) || recording.streamCheckpointIntervalMs < 1
+      ) {
+        throw new Error('Projects original recording policy must contain positive integer limits.')
+      }
+      this.deps.composition.ports.recording.install(agent, recording)
+      this.deps.lifecycle.install(agent, prepared)
+      if (prepared) {
+        disposers.push(agent.ctx.tools.guard(() =>
+          this.installedScopeModes.get(agent) === 'prepared' ? 'Prepared main has no business execution authority.' : undefined,
+        ))
+      }
+      // 未固定模型的来源只保留原停止责任，不安装工作能力或触发说明初始化。
+      if (this.deps.membership.modelInitializationErrors.has(agent.id)) return
+      if (!prepared) await this.confirmCarrierHeader(agent, membership)
+      // 用量属于每个真实Projects会话；Bot结算只通知视图，不触发工作活动或清理工作输入。
+      const disposeUsage = agent.ctx.on('session/event', (session, event) => {
+        if (session !== agent.session) return
+        if (
+          event.type === 'turn/end'
+          || event.type === 'compaction/summary'
+          || event.type === 'compaction/end'
+          || event.type === 'projects/model-request-usage'
+          || event.type === 'session/title-llm-request'
+        ) {
+          this.deps.features.notifyUsage(membership.project.id)
+        }
+      })
+      disposers.push(disposeUsage)
+      if (membership.session.role === 'session-manager' || membership.session.role === 'memory') {
+        const route = membership.session.role === 'memory' ? this.deps.memoryModel : this.deps.sessionManagerModel
+        if (!route?.provider || !route.model) throw new Error('后台模型route尚未明确配置。')
+        // 后台配置在step准备前成为Agent选择，冷恢复也不沿用工作会话的选择。
+        agent.model.select({
+          provider: route.provider,
+          model: route.model,
+          ...(route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort }),
+        })
+        disposers.push(agent.ctx.on('agent/request', async (_payload, next) => {
+          const { maxTokens: _limit, ...config } = await next()
+          if (config.provider !== route.provider || config.model !== route.model || config.reasoningEffort !== route.reasoningEffort) {
+            throw new Error('后台请求与其已固定的模型选择不一致。')
+          }
+          return { ...config, ...(route.maxTokens === undefined ? {} : { maxTokens: route.maxTokens }) }
+        }))
+      }
+      if (membership.session.role === 'session-manager') {
+        agent.ctx.effect(() => this.deps.sessionManager.install(agent, membership), 'projects.session-manager')
+        return
+      }
+      if (membership.session.role === 'memory') {
+        agent.ctx.effect(() => this.deps.memoryRuntime.installBot(agent, membership), 'projects.memory-bot')
+        return
+      }
       const workRole = membership.session.role
       // Initialize native replay once at installation, not while constructing each request's finite source window.
       this.deps.composition.ports.inputTiming.stateOf(agent.session)
@@ -263,6 +290,7 @@ export class AgentScopeInstaller {
           ? { mainHistory: (history, capacity, signal) => this.deps.continuityHistory.fitImported(history, capacity, signal) }
           : {}),
       }))
+      disposers.push(() => clearSessionSourceHandles(agent))
       disposers.push(installOverviewTools(agent, {
         resolveCall: async exec => {
           const scope = await this.deps.core.forTool(exec, 'project_overview')
@@ -273,7 +301,7 @@ export class AgentScopeInstaller {
               sessionId: scope.session.id,
               hostSessionId: scope.hostSessionId,
               role: scope.role,
-            }),
+            }, exec.signal),
             request: { projectId: scope.project.id },
           }
         },
@@ -286,7 +314,7 @@ export class AgentScopeInstaller {
           return action(scope)
         }),
         updateName: (projectId, name, expectedRevision) => this.deps.store.updateProject(projectId, { name }, { expectedRevision }),
-        queryUsage: query => this.deps.features.usage.query(query),
+        queryUsage: (query, signal) => this.deps.features.usage.query(query, signal),
       }, workRole))
       disposers.push(installProjectControlTools(agent, this.deps.toolRuntime, workRole))
       disposers.push(installInstructionTools(agent, {
@@ -380,7 +408,10 @@ export class AgentScopeInstaller {
       }
     } catch (error: unknown) {
       this.installedScopes.delete(agent)
-      for (const dispose of disposers.toReversed()) dispose()
+      this.installedScopeModes.delete(agent)
+      for (const dispose of disposers.toReversed()) {
+        try { dispose() } catch { /* Best-effort rollback of registered scope disposers. */ }
+      }
       throw error
     }
   }
@@ -401,32 +432,64 @@ export class AgentScopeInstaller {
 
   /** Publication is the authority; installed preparation must explicitly transition to current. */
   async activatePublishedMainScope(agent: Agent): Promise<void> {
-    const owner = await this.deps.store.resolveHostOwnership(String(agent.id))
+    const owner = await this.resolveAgentOwnership(agent)
     if (owner?.kind !== 'current' || owner.carrier.header?.createdAt !== agent.session.header.createdAt) {
       throw new Error('Published current creation identity is unavailable.')
     }
     if (this.installedScopeModes.get(agent) !== 'prepared' && this.installedScopeModes.get(agent) !== 'current') {
       throw new Error('Published main scope was not installed.')
     }
+    let snapshot: ProjectSnapshot
     try {
-      this.deps.membership.replaceProjectMembership(await this.deps.store.getSnapshot(owner.project.id))
+      snapshot = await this.deps.store.getSnapshot(owner.project.id)
+    } catch (error) {
+      // Store.resolveHostOwnership already confirmed this exact carrier is committed current on disk.
+      // Never leave an already-committed current main carrier permanently blocked by withheldMainHosts.
       this.installedScopeModes.set(agent, 'current')
       this.deps.membership.withheldMainHosts.delete(String(agent.id))
-      this.deps.membership.publishCatalogSnapshot()
-    } catch (error) {
-      this.deps.membership.withheldMainHosts.add(String(agent.id))
-      this.installedScopeModes.set(agent, 'prepared')
       try {
         this.deps.membership.publishCatalogSnapshot()
       } catch (publicationError) {
-        this.deps.ctx.logger.warn('projects: published main remains unavailable after activation failure', publicationError)
+        this.deps.ctx.logger.warn('projects: catalog publication failed while recovering committed main carrier', publicationError)
       }
+      throw error
+    }
+    const committedSession = snapshot.sessions.find(row => row.id === owner.session.id)
+    const committedCarrier = committedSession?.carriers?.find(row => row.isCurrent)
+    if (committedCarrier?.hostSessionId !== String(agent.id) || committedCarrier.header?.createdAt !== agent.session.header.createdAt) {
+      throw new Error('Published current creation identity is unavailable.')
+    }
+    // Transition mode and clear withholding BEFORE publishing the catalog snapshot so the
+    // committed current main carrier is never bricked if a catalog listener throws.
+    this.installedScopeModes.set(agent, 'current')
+    this.deps.membership.withheldMainHosts.delete(String(agent.id))
+    try {
+      this.deps.membership.replaceProjectMembership(snapshot)
+    } catch (error) {
+      this.deps.ctx.logger.warn('projects: catalog publication failed after committed main activation; keeping committed carrier active', error)
       throw error
     }
   }
 
+  /** Lazy recovery seam: if an already-installed prepared carrier is confirmed committed current on disk, activate it. */
+  async ensureMainCarrierActivated(agent: Agent): Promise<boolean> {
+    if (this.installedScopeModes.get(agent) !== 'prepared' && !this.deps.membership.withheldMainHosts.has(String(agent.id))) {
+      return true
+    }
+    const owner = await this.resolveAgentOwnership(agent)
+    if (owner?.kind !== 'current' || owner.session.role !== 'main' || owner.carrier.header?.createdAt !== agent.session.header.createdAt) {
+      return false
+    }
+    await this.activatePublishedMainScope(agent)
+    return true
+  }
+
   async confirmCarrierHeader(agent: Agent, membership: ProjectMembership): Promise<void> {
-    const binding = await this.deps.store.findCarrierByHostSessionId(String(agent.id))
+    const owner = await this.deps.store.resolveHostOwnership(String(agent.id), {
+      projectId: membership.project.id,
+      logicalSessionId: membership.session.id,
+    })
+    const binding = owner === undefined || owner.kind === 'preparation' ? undefined : owner
     if (binding === undefined || binding.project.id !== membership.project.id || binding.session.id !== membership.session.id) {
       throw new Error('Projects recording requires the exact durable carrier binding.')
     }

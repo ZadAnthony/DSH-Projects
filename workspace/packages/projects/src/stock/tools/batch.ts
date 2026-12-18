@@ -38,7 +38,7 @@ packages/core/tools/src/batch.ts
  * @module projects/tools/batch
  */
 
-import { withProjectToolCall, bindProjectToolToken, releaseProjectToolToken } from './runtime.ts'
+import { withProjectToolCall, bindProjectToolToken, releaseProjectToolToken, acquireProjectCommitReservation } from './runtime.ts'
 import { isProjectStreamingToolBatch, PROJECT_STREAM_TOOL_BATCH, type ProjectToolBatchObservability } from './protocol.ts'
 import type { ProjectDriverPersistence } from '../request/dispatch.ts'
 import { createToolResultMessage, type ToolCallBlock } from '@deepseek-ai/dsh-llm'
@@ -55,11 +55,14 @@ interface PlannedCall {
 }
 
 /** Settled dispatch awaiting model-order finalization. */
-interface Slot {
-  exec: ToolRunContext
-  result: ToolExecutionResult
-  needsPost: boolean
-}
+type Slot =
+  | {
+    kind: 'prepared'
+    exec: ToolRunContext
+    result: ToolExecutionResult
+    needsPost: boolean
+  }
+  | { kind: 'skipped' }
 
 /** One scheduler group outcome, including a drained cancellation. */
 interface GroupOutcome {
@@ -94,7 +97,7 @@ export async function executeProjectToolBatch(
   acceptContext: (context: UserMessage) => void,
   maxParallel: () => number,
 ): Promise<{ concluded: boolean }> {
-  const { calls: toolCalls, signal, agent, toolSet, log } = input
+  const { calls: toolCalls, signal, agent, toolStep, log } = input
   if (agent === undefined || log === undefined) throw new Error('Projects durable tool batches require an Agent and committed model step')
   const { turn, step } = log
   const { session } = agent
@@ -113,7 +116,7 @@ export async function executeProjectToolBatch(
         arguments: parsedArguments,
         agent,
         signal,
-        ...toolSet === undefined ? {} : { toolSet },
+        ...toolStep === undefined ? {} : { toolStep },
       },
     }
   })
@@ -192,9 +195,25 @@ async function runGroup(
       const slot = slots[committed]
       if (slot === undefined) break
       const call = group[committed]
-      const result = slot.needsPost
-        ? await pipeline.complete(slot.exec, { kind: 'post-result', result: slot.result })
-        : await pipeline.complete(slot.exec, { kind: 'final-result', result: slot.result })
+      if (slot.kind === 'skipped') {
+        persistence.assertHealthy()
+        // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded index
+        appendToolResult(session, turn, step, call!.block, skippedToolResult(), callSeqs[committed]!)
+        committed++
+        continue
+      }
+      const releaseCommitReservation = await acquireProjectCommitReservation(agent, slot.exec, async () => {
+        if (committed > released) await flushCommitted()
+        else await persistence.flush()
+      })
+      let result: ToolExecutionResult
+      try {
+        result = slot.needsPost
+          ? await pipeline.complete(slot.exec, { kind: 'post-result', result: slot.result })
+          : await pipeline.complete(slot.exec, { kind: 'final-result', result: slot.result })
+      } finally {
+        releaseCommitReservation()
+      }
       // Native result observers contain their exceptions. The Projects writer's
       // sticky failure must nevertheless stop this carrier before another call.
       persistence.assertHealthy()
@@ -221,9 +240,6 @@ async function runGroup(
     // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded index
     const call = group[index]!
     persistence.assertHealthy()
-    callSeqs[index] = appendToolCall(session, turn, step, call.block, call.parsedArguments)
-    await persistence.flush()
-    started++
     const binding = { agent, callSeq: callSeqs[index]!, persistence, turn, step, ...observability }
     const prepared = await withProjectToolCall(binding, () => pipeline.prepare(call.exec))
     executions.add(prepared.exec.token)
@@ -233,7 +249,7 @@ async function runGroup(
       case 'dispatch': {
         const promise = pipeline.dispatch(prepared.exec).then(
           (outcome) => {
-            slots[index] = { exec: prepared.exec, result: outcome.result, needsPost: outcome.kind === 'post-result' }
+            slots[index] = { kind: 'prepared', exec: prepared.exec, result: outcome.result, needsPost: outcome.kind === 'post-result' }
             return index
           },
           (error: unknown) => {
@@ -245,10 +261,10 @@ async function runGroup(
         break
       }
       case 'post-result':
-        slots[index] = { exec: prepared.exec, result: prepared.result, needsPost: true }
+        slots[index] = { kind: 'prepared', exec: prepared.exec, result: prepared.result, needsPost: true }
         break
       case 'final-result':
-        slots[index] = { exec: prepared.exec, result: prepared.result, needsPost: false }
+        slots[index] = { kind: 'prepared', exec: prepared.exec, result: prepared.result, needsPost: false }
         break
       /* v8 ignore next -- closed-union exhaustiveness guard */
       default:
@@ -259,18 +275,47 @@ async function runGroup(
   const fillPool = async (): Promise<void> => {
     while (!aborted && nextToStart < group.length && inFlight.size < maxParallelToolCalls) {
       // Re-read later modes after ordered commits so registry changes can create a barrier.
-      // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded by the loop condition
-      const nextCall = group[nextToStart]!
-      if (nextToStart > 0 && mode === 'parallel'
-        && pipeline.executionMode(nextCall.exec).kind !== 'parallel') break
+      const wave: number[] = []
+      const capacity = maxParallelToolCalls - inFlight.size
+      while (wave.length < capacity && nextToStart + wave.length < group.length) {
+        const index = nextToStart + wave.length
+        // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded by the loop condition
+        const nextCall = group[index]!
+        if (index > 0 && mode === 'parallel'
+          && pipeline.executionMode(nextCall.exec).kind !== 'parallel') break
+        wave.push(index)
+      }
+      if (wave.length === 0) break
+
+      // Append call/proposal events for the whole wave before one shared flush so
+      // sibling launches never serialize behind per-call flushes.
       persistence.assertHealthy()
-      await startCall(nextToStart)
-      nextToStart++
+      for (const index of wave) {
+        // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded index
+        const call = group[index]!
+        persistence.assertHealthy()
+        callSeqs[index] = appendToolCall(session, turn, step, call.block, call.parsedArguments)
+        started++
+        nextToStart++
+      }
+      await persistence.flush()
       throwSchedulerFailure()
+      if (signal.aborted) aborted = true
+
+      for (const index of wave) {
+        if (aborted) {
+          slots[index] = { kind: 'skipped' }
+          continue
+        }
+        await startCall(index)
+        throwSchedulerFailure()
+        // Abort may arrive while pre-execute awaits.
+        if (signal.aborted) aborted = true
+      }
+
       await commitReady()
       await flushCommitted()
       throwSchedulerFailure()
-      // Abort may arrive while pre-execute awaits.
       if (signal.aborted) aborted = true
     }
   }
@@ -311,17 +356,22 @@ async function runGroup(
   return { consumed: started, aborted: false, concluded }
 }
 
-/** Append the durable call/result pair for a model call skipped after cancellation. */
-function appendSkippedToolCall(session: Session, turn: number, step: number, block: ToolCallBlock, parsedArguments: unknown): void {
-  const callSeq = appendToolCall(session, turn, step, block, parsedArguments)
-  appendToolResult(session, turn, step, block, {
+/** Canonical synthetic result for a call skipped after cancellation before dispatch. */
+function skippedToolResult(): ToolExecutionResult {
+  return {
     content: [{ type: 'text', text: 'Error: tool call aborted before dispatch' }],
     isError: true,
     error: {
       message: 'tool call aborted before dispatch',
       info: { name: 'AbortError', code: TOOL_ABORTED_BEFORE_DISPATCH },
     },
-  }, callSeq)
+  }
+}
+
+/** Append the durable call/result pair for a model call skipped after cancellation. */
+function appendSkippedToolCall(session: Session, turn: number, step: number, block: ToolCallBlock, parsedArguments: unknown): void {
+  const callSeq = appendToolCall(session, turn, step, block, parsedArguments)
+  appendToolResult(session, turn, step, block, skippedToolResult(), callSeq)
 }
 
 /** Append a requested call and return the event seq that its result must cite. */

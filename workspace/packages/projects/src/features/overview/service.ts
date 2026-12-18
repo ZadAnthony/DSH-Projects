@@ -24,27 +24,34 @@ export class OverviewService {
   constructor(readonly options: OverviewServiceOptions) { this.#now = options.now ?? (() => new Date().toISOString()) }
 
   /** 正文与来源各自读取，来源失败不抹掉已保存的整体说明。 */
-  async read(request: OverviewRequest): Promise<OverviewView> {
+  async read(request: OverviewRequest, signal?: AbortSignal): Promise<OverviewView> {
+    signal?.throwIfAborted()
     const access = await this.#access(request)
+    signal?.throwIfAborted()
     const { document, status: documentStatus } = await this.options.store.readState(access.projectId)
-    const project = await this.#owner(() => this.options.core.readProjectFacts(access))
+    signal?.throwIfAborted()
+    const project = await this.#owner(() => this.options.core.readProjectFacts(access), signal)
+    signal?.throwIfAborted()
     if (project.status === 'available' && (project.value.projectId !== access.projectId
       || project.value.sessions.some(session => session.projectId !== access.projectId))) throw new Error('Overview facts returned another project')
     const runtime = project.status === 'available' && this.options.core.readRuntime !== undefined
-      ? await this.#owner(() => this.options.core.readRuntime!(access))
+      ? await this.#owner(() => this.options.core.readRuntime!(access), signal)
       : this.#unavailable<readonly OverviewRuntimeFact[]>('真实运行来源未接入或项目基本信息不可读。')
+    signal?.throwIfAborted()
     if (project.status === 'available' && runtime.status === 'available'
       && runtime.value.some(fact => !project.value.sessions.some(session => session.id === fact.sessionId))) throw new Error('Overview runtime returned a foreign session')
     const reads = new Map<string, Promise<OverviewSourceView>>()
     const read = (reference: OverviewSourceRef): Promise<OverviewSourceView> => {
       const key = sourceIdentity(reference)
       let pending = reads.get(key)
-      if (pending === undefined) { pending = this.#source(access, reference); reads.set(key, pending) }
+      if (pending === undefined) { pending = this.#source(access, reference, signal); reads.set(key, pending) }
       return pending
     }
     const blocks = await Promise.all(document.blocks.map(async block => ({ block, sources: await Promise.all(block.sources.map(read)) })))
+    signal?.throwIfAborted()
     const views = blocks.flatMap(item => item.sources)
     const final = this.options.core.finalizeSources === undefined ? views : await this.options.core.finalizeSources(access, views)
+    signal?.throwIfAborted()
     let offset = 0
     const published = blocks.map(item => { const sources = final.slice(offset, offset + item.sources.length); offset += item.sources.length; return {...item,sources} })
     return { projectId: access.projectId, document, documentStatus, project, runtime, blocks:published, loadedAt: this.#now() }
@@ -62,10 +69,15 @@ export class OverviewService {
   }
 
   /** 供公共只读来源导航复用，权限与看板读取一致。 */
-  async readSource(request: OverviewRequest & { readonly reference: OverviewSourceRef }): Promise<OverviewSourceView> {
+  async readSource(request: OverviewRequest & { readonly reference: OverviewSourceRef }, signal?: AbortSignal): Promise<OverviewSourceView> {
+    signal?.throwIfAborted()
     const access = await this.#access(request)
-    const source = await this.#source(access, parseOverviewSource(request.reference))
-    return this.options.core.finalizeSources === undefined ? source : (await this.options.core.finalizeSources(access,[source]))[0]!
+    signal?.throwIfAborted()
+    const source = await this.#source(access, parseOverviewSource(request.reference), signal)
+    signal?.throwIfAborted()
+    const result = this.options.core.finalizeSources === undefined ? source : (await this.options.core.finalizeSources(access,[source]))[0]!
+    signal?.throwIfAborted()
+    return result
   }
 
   async putBlock(request: OverviewRequest & { readonly block: OverviewBlockInput }): Promise<OverviewDocument> {
@@ -115,8 +127,14 @@ export class OverviewService {
     return this.options.core.withMetadataWrite(request, access, scope => this.options.store.updateWithin(scope, request.projectId, transform))
   }
 
-  async #source(access: OverviewAccess, reference: OverviewSourceRef): Promise<OverviewSourceView> {
-    try { return currentSource(access.projectId, reference, await this.options.core.readSource(access, reference)) } catch (error) {
+  async #source(access: OverviewAccess, reference: OverviewSourceRef, signal?: AbortSignal): Promise<OverviewSourceView> {
+    signal?.throwIfAborted()
+    try {
+      const read = await this.options.core.readSource(access, reference)
+      signal?.throwIfAborted()
+      return currentSource(access.projectId, reference, read)
+    } catch (error) {
+      signal?.throwIfAborted()
       return { ...unavailableSource(access.projectId, reference, this.#now(), '当前无法读取该来源，请刷新看板后重试。', 'unreadable'), diagnostic: errorMessage(error) }
     }
   }
@@ -133,8 +151,12 @@ export class OverviewService {
     return access as OverviewWriterAccess
   }
 
-  async #owner<T>(read: () => Promise<OverviewOwnerRead<T>>): Promise<OverviewOwnerRead<T>> {
-    try { return await read() } catch (error) { return { status: 'unreadable', message: errorMessage(error), readAt: this.#now() } }
+  async #owner<T>(read: () => Promise<OverviewOwnerRead<T>>, signal?: AbortSignal): Promise<OverviewOwnerRead<T>> {
+    signal?.throwIfAborted()
+    try { return await read() } catch (error) {
+      signal?.throwIfAborted()
+      return { status: 'unreadable', message: errorMessage(error), readAt: this.#now() }
+    }
   }
 
   #unavailable<T>(message: string): OverviewOwnerRead<T> { return { status: 'unavailable', message, readAt: this.#now() } }

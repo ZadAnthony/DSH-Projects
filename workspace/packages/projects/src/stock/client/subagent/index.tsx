@@ -2,6 +2,8 @@
 import { Context } from '@deepseek-ai/cordis'
 import { apply as applyRenderer } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { apply as applyUiSession } from '@deepseek-ai/dsh-client-ui-session/client'
+import { apply as applySessionStatus } from '@deepseek-ai/dsh-client-ui-session-status/client'
+import UiResponsiveService from '@deepseek-ai/dsh-client-ui-responsive/client'
 import { apply as applyConversation, UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { apply as applyTools } from '@deepseek-ai/dsh-client-ui-tool/client'
 import { apply as applyAttachments } from '@deepseek-ai/dsh-client-ui-attachment/client'
@@ -13,12 +15,12 @@ import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-gateway/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type { SessionReference, SessionTarget } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
-import type { PropsRuntime, PropsRenderSlots, PropsRenderFactories, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsRuntime, PropsRenderSlots, PropsRenderFactories, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ConversationViewsProps } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { ProjectDetail } from '../../../public-types.ts'
 import { ProjectClientPreferences } from '../preferences.ts'
-import { installProjectNativeAccess } from '../access.ts'
+import { installProjectNativeAccess, installProjectNativeModules } from '../access.ts'
 import { ProjectRemoteShim, type FullProjectClientRemotePort } from '../remote-shim.ts'
 import { ProjectFileReaderOwner } from '../read/file-reader.ts'
 import { ProjectFocusOwner } from '../read/focus.ts'
@@ -62,10 +64,10 @@ type RootProps = PropsRuntime<'root'> & {
 function SubagentReadRoot({ renderSlot, SessionProvider, reference, mode, useSubagentFailure }: RootProps & PropsRenderSlots<'conversation.view' | 'shell.overlay'>) {
   const error = useSubagentFailure(value => value)
   return <div className="dsh-projects-subagent-domain" data-project-subagent-mode={mode}
-    data-project-read-only="" style={{ display: 'flex', flex: 1, flexDirection: 'column', width: '100%', height: '100%', minHeight: 0 }}>
+    data-project-read-only="">
     {error === undefined ? null : <p role="alert">{error}</p>}
     <SessionProvider session={reference}>
-      {renderSlot('conversation.view', { inspectCall: undefined, viewRequest: null,
+      {renderSlot('conversation.view', { inspectCall: undefined, inspectRequest: undefined, viewRequest: null,
         openView: () => {}, completeViewRequest: () => {} }, { only: 'chat' })}
     </SessionProvider>
     {renderSlot('shell.overlay', {})}
@@ -73,8 +75,7 @@ function SubagentReadRoot({ renderSlot, SessionProvider, reference, mode, useSub
 }
 function SubagentLiveRoot({ renderSlot, SessionProvider, reference, mode, useSubagentFailure }: RootProps & PropsRenderSlots<'projects.subagent.live' | 'shell.overlay'>) {
   const error = useSubagentFailure(value => value)
-  return <div className="dsh-projects-subagent-domain" data-project-subagent-mode={mode}
-    style={{ display: 'flex', flex: 1, flexDirection: 'column', width: '100%', height: '100%', minHeight: 0 }}>
+  return <div className="dsh-projects-subagent-domain" data-project-subagent-mode={mode}>
     {error === undefined ? null : <p role="alert">{error}</p>}
     <SessionProvider session={reference}>
       {renderSlot('projects.subagent.live', {})}
@@ -89,7 +90,7 @@ function ContinuableBody({ useSession, useConversation, renderFactorySlot }: Pro
   const session = useSession(value => value), conversation = useConversation(value => value)
   const active = conversation.activeTargets.size > 0 || (!session.blank && !session.awaitingFirstTurn) || session.running
   const settling = session.openState === 'loading'
-  return renderFactorySlot('conversation.content', { variant: 'embedded', phase: settling ? 'settling' : active ? 'active' : 'hero', hero: !active }, {
+  return renderFactorySlot('conversation.content', { variant: 'embedded', phase: settling ? 'settling' : active ? 'active' : 'hero', hero: !active, onWorkspaceSelected: async () => {} }, {
     slots: { views: FixedChatViews },
   })
 }
@@ -126,11 +127,13 @@ export class ProjectSubagentDomain {
     })
     ctx.effect(() => () => this.remote.dispose(), 'Projects child private Remote')
     ctx.effect(() => this.remote.subscribeFailure(error => this.failure.set(String(error))), 'Projects child interaction failures')
-    ctx.provide('remote', this.remote); ctx.provide('connection', options.connection); ctx.provide('configForms', this.preferences)
+    ctx.provide('remote', this.remote); ctx.provide('remote.sessionStatus', this.remote.sessionStatus); ctx.provide('connection', options.connection); ctx.provide('configForms', this.preferences)
     if (!this.capture.readOnly) ctx.provide('fileUpload', this.remote.fileUpload)
     ctx.provide('uiWorkspace', { openSession: (target: SessionTarget) => { void (async () => { await options.onOpenSession(target) })().catch(error => this.failure.set(String(error))) },
       openWorkspace: async () => { throw new Error('Open the Project workspace from its project settings') } })
+    installProjectNativeModules(ctx)
     applyRenderer(ctx)
+    new UiResponsiveService(ctx)
     installProjectNativeAccess(ctx, this.capture.readOnly ? undefined : {
       sessionId: this.capture.address.childSessionId,
       writable: {
@@ -154,12 +157,16 @@ export class ProjectSubagentDomain {
     ctx.effect(() => () => this.sessions.dispose(), 'Projects fixed native child')
     ctx.effect(() => this.sessions.controlError.subscribe(() => { const error = this.sessions.controlError.getSnapshot(); if (error !== undefined) this.failure.set(error) }), 'Projects child control failures')
     applyUiSession(ctx)
+    applySessionStatus(ctx)
     if (this.capture.readOnly) {
       const conversation = new UiConversation(ctx, this.sessions)
       ctx.uiSession.provide({ hooks: ['conversation'], resolve: binding => ({ hooks: { conversation: conversation.binding(binding).snapshot } }) })
     } else {
       // One physical child has no carrier replacement. Native InputHub owns its complete transient draft.
-      applyConversation(ctx, { maxConcurrentFileUploads: 2 })
+      applyConversation(ctx, {
+        maxConcurrentFileUploads: { get: () => 2, getSnapshot: () => 2, subscribe: () => () => {} },
+        busyEnter: { get: () => undefined, getSnapshot: () => undefined, subscribe: () => () => {} },
+      })
     }
     installProjectChat(ctx, { fileReader: options.fileReader, focusOwner: this.focusOwner,
       renderCommunicationMessage: options.renderCommunicationMessage })
@@ -176,7 +183,7 @@ export class ProjectSubagentDomain {
     // The Aside is the sole visible conversation of its own private renderer.
     // Native root-scoped pending-review/navigation services therefore select
     // this physical child as their main View, without creating any Project member.
-    this.reference = this.sessions.retain(this.capture.address, { source: 'mainView' })
+    this.reference = this.sessions.retain(this.capture.address, { source: 'mainView', facets: { conversation: true } })
     let previous = options.connection.generation.getSnapshot()
     ctx.effect(() => options.connection.generation.subscribe(() => {
       const next = options.connection.generation.getSnapshot(); if (next === previous) return; previous = next
@@ -193,17 +200,23 @@ export class ProjectSubagentDomain {
       this.capture.assertChild(id)
       return this.options.fileReader.openFile(this.capture.childSource, path, settings)
     }
-    const presentedFiles = this.options.presentedFiles === undefined ? undefined : {
+    const sourcePresentedFiles = this.options.presentedFiles
+    const readFileBytes = sourcePresentedFiles?.readFileBytes
+    const presentedFiles: ProjectNativeCapabilityPorts['presentedFiles'] = sourcePresentedFiles === undefined ? undefined : {
       openFile,
-      ...(this.options.presentedFiles.externalFiles === undefined ? {} : { externalFiles: this.options.presentedFiles.externalFiles }),
-      ...(this.options.presentedFiles.readFileBytes === undefined ? {} : { readFileBytes: ((id, path, settings, signal) => {
-        this.capture.assertChild(id); return this.options.presentedFiles!.readFileBytes!(id, path, settings, signal)
-      }) as NonNullable<ProjectNativeCapabilityPorts['presentedFiles']>['readFileBytes'] }),
+      ...(sourcePresentedFiles.externalFiles === undefined ? {} : { externalFiles: sourcePresentedFiles.externalFiles }),
+      ...(readFileBytes === undefined ? {} : {
+        readFileBytes: (id, path, settings, signal) => {
+          this.capture.assertChild(id)
+          return readFileBytes(id, path, settings, signal)
+        },
+      }),
     }
-    const changedFiles = this.options.changedFiles === undefined ? undefined : {
+    const sourceChangedFiles = this.options.changedFiles
+    const changedFiles: ProjectNativeCapabilityPorts['changedFiles'] = sourceChangedFiles === undefined ? undefined : {
       openFile,
-      summary: ((id, seq, signal) => { this.capture.assertChild(id); return this.options.changedFiles!.summary(id, seq, signal) }) as NonNullable<ProjectNativeCapabilityPorts['changedFiles']>['summary'],
-      diff: ((id, seq, index, signal) => { this.capture.assertChild(id); return this.options.changedFiles!.diff(id, seq, index, signal) }) as NonNullable<ProjectNativeCapabilityPorts['changedFiles']>['diff'],
+      summary: (id, seq, signal) => { this.capture.assertChild(id); return sourceChangedFiles.summary(id, seq, signal) },
+      diff: (id, seq, index, signal) => { this.capture.assertChild(id); return sourceChangedFiles.diff(id, seq, index, signal) },
     }
     if (this.capture.readOnly) {
       // Reader mode installs immutable Plan/tool views; it never installs writer controllers or shortcuts.

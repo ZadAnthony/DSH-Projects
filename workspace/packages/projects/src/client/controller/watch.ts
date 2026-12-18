@@ -1,5 +1,5 @@
 import type { RemoteStreamHandle } from "@deepseek-ai/dsh-typert-protocol";
-import type { HostObservable } from "@deepseek-ai/dsh-client-ui-slots";
+import type { HostObservable } from "@deepseek-ai/dsh-client-ui-slots/client";
 
 import type { ProjectMemoryNotice } from "../../memory/memory-types.ts";
 import type { ProjectDetail } from "../../public-types.ts";
@@ -50,11 +50,20 @@ export class ProjectWatchManager {
   private watchedProjectId: ProjectId | undefined;
   private watch: RemoteStreamHandle<ProjectDetail, never> | undefined;
   private watchEpoch = 0;
+  private lastPublished:
+    | {
+        readonly projectId: ProjectId;
+        readonly revision: number;
+        readonly updatedAt: string;
+        readonly fingerprint: string;
+      }
+    | undefined;
   private memoryWatch: RemoteStreamHandle<ProjectMemoryNotice, never> | undefined;
   private memoryWatchAbort: AbortController | undefined;
   private readonly detailSlot = createObservableSlot<ProjectDetail | undefined>(undefined);
   private readonly watchInterruptionSlot = createObservableSlot<ProjectWatchInterruption | undefined>(undefined);
   private readonly memoryNoticeSlot = createObservableSlot<ProjectMemoryNotice | undefined>(undefined);
+  private readonly memoryWatchDisconnectedSlot = createObservableSlot<boolean>(false);
   private readonly unsubscribeGeneration: (() => void) | undefined;
 
   constructor(
@@ -64,6 +73,7 @@ export class ProjectWatchManager {
   ) {
     this.unsubscribeGeneration = connectionGeneration?.subscribe(() => {
       if (connectionGeneration.getSnapshot() !== undefined && this.watchedProjectId !== undefined) {
+        this.lastPublished = undefined;
         this.startWatch(this.watchedProjectId);
       } else {
         this.stopMemoryWatching();
@@ -89,6 +99,14 @@ export class ProjectWatchManager {
 
   get memoryNoticeSource(): HostObservable<ProjectMemoryNotice | undefined> {
     return this.memoryNoticeSlot.observable;
+  }
+
+  get memoryWatchDisconnected(): boolean {
+    return this.memoryWatchDisconnectedSlot.get();
+  }
+
+  get memoryWatchDisconnectedSource(): HostObservable<boolean> {
+    return this.memoryWatchDisconnectedSlot.observable;
   }
 
   /** Publish the current snapshot and consume later commits for this Project only. */
@@ -140,21 +158,39 @@ export class ProjectWatchManager {
   private startMemoryWatch(projectId: ProjectId, epoch: number): void {
     const abort = new AbortController();
     this.memoryWatchAbort = abort;
+    this.memoryWatchDisconnectedSlot.set(false);
     try {
       const stream = this.remote.watchMemoryChanges({ projectId }, abort.signal);
       this.memoryWatch = stream;
       void (async () => {
-        for await (const notice of stream) {
-          if (this.memoryWatch !== stream || this.watchEpoch !== epoch ||
-            this.watchedProjectId !== projectId || abort.signal.aborted) return;
-          if (notice.projectId !== projectId) continue;
-          this.memoryNoticeSlot.set(notice);
+        try {
+          for await (const notice of stream) {
+            if (this.memoryWatch !== stream || this.watchEpoch !== epoch ||
+              this.watchedProjectId !== projectId || abort.signal.aborted) return;
+            if (notice.projectId !== projectId) continue;
+            this.memoryWatchDisconnectedSlot.set(false);
+            this.memoryNoticeSlot.set(notice);
+          }
+          if (this.memoryWatch === stream && this.watchEpoch === epoch &&
+            this.watchedProjectId === projectId && !abort.signal.aborted &&
+            this.detailSlot.get()?.project.sourceLifecycle === undefined) {
+            this.memoryWatchDisconnectedSlot.set(true);
+          }
+        } catch (error: unknown) {
+          if (this.memoryWatch === stream && this.watchEpoch === epoch &&
+            this.watchedProjectId === projectId && !abort.signal.aborted &&
+            this.detailSlot.get()?.project.sourceLifecycle === undefined) {
+            console.warn("[projects] Memory notice watch stopped:", error);
+            this.memoryWatchDisconnectedSlot.set(true);
+          }
         }
-      })().catch(() => {
-        // 通知不代表记忆数据；断流后只等现有连接换代重订阅，不重放成功。
-      });
+      })();
     } catch (error: unknown) {
       console.warn("[projects] could not start Memory notice watch:", error);
+      if (this.watchEpoch === epoch && this.watchedProjectId === projectId &&
+        !abort.signal.aborted && this.detailSlot.get()?.project.sourceLifecycle === undefined) {
+        this.memoryWatchDisconnectedSlot.set(true);
+      }
     }
   }
 
@@ -165,6 +201,7 @@ export class ProjectWatchManager {
     this.memoryWatchAbort = undefined;
     stream?.dispose();
     this.memoryNoticeSlot.set(undefined);
+    this.memoryWatchDisconnectedSlot.set(false);
   }
 
   private async consumeWatch(
@@ -182,7 +219,9 @@ export class ProjectWatchManager {
         )
           return;
         if (detail.project.id !== projectId) continue;
+        const wasInterrupted = this.watchInterruptionSlot.get() !== undefined;
         this.watchInterruptionSlot.set(undefined);
+        if (!wasInterrupted && this.sameAsLastPublished(detail)) continue;
         this.publishDetail(detail);
       }
     } catch (error: unknown) {
@@ -203,8 +242,30 @@ export class ProjectWatchManager {
     }
   }
 
+  private sameAsLastPublished(detail: ProjectDetail): boolean {
+    const last = this.lastPublished;
+    if (
+      last === undefined ||
+      last.projectId !== detail.project.id ||
+      last.revision !== detail.project.revision ||
+      last.updatedAt !== detail.project.updatedAt
+    )
+      return false;
+    return last.fingerprint === JSON.stringify(detail);
+  }
+
   private publishDetail(detail: ProjectDetail | undefined): void {
-    if (detail !== undefined) this.onDetailPublished(detail);
+    if (detail === undefined) {
+      this.lastPublished = undefined;
+    } else {
+      this.lastPublished = {
+        projectId: detail.project.id,
+        revision: detail.project.revision,
+        updatedAt: detail.project.updatedAt,
+        fingerprint: JSON.stringify(detail),
+      };
+      this.onDetailPublished(detail);
+    }
     if (detail?.project.sourceLifecycle !== undefined) this.stopMemoryWatching();
     this.detailSlot.set(detail);
   }

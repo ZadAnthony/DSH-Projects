@@ -3,10 +3,12 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { scopeChainOf, scopeOf } from '@deepseek-ai/dsh-scope'
 import * as NativeSubagentTool from '@deepseek-ai/dsh-tool-subagent'
+import { RUN_CODE_NAME, ToolRegistryUnavailableError } from '@deepseek-ai/dsh-tools'
 import { projectPresetTrees } from './preset-snapshot.ts'
 
 const mainAgents = new WeakSet<Agent>()
-const nativeControlNames = ['subagent', 'subagent_fork', 'list_subagent_models', 'send_message', 'list_agents', 'interrupt_agent', 'workflow']
+const nativeControlNames = ['subagent', 'subagent_fork', 'list_subagent_models', 'send_message', 'list_agents', 'wait_agent', 'interrupt_agent', 'workflow']
+const nativeControlContextNames = ['subagent:identity', 'subagent:delegation']
 
 /**
  * Native model-selection/preset-aware delegation installs Agent-owned tools,
@@ -57,11 +59,32 @@ export function installMainDelegationPolicy(agent: Agent): () => void {
   const names = new Set(nativeControlNames)
   const restricted = new Set<string>()
   const hiddenSections = new Set<string>()
+  const hiddenContexts = new Set<string>()
+  const hideSection = (sectionName: string): void => {
+    if (hiddenSections.has(sectionName)) return
+    hiddenSections.add(sectionName)
+    disposers.push(agent.ctx.systemPrompt.section({ name: sectionName, order: 0, text: '' }))
+  }
+  const hideContext = (contextName: string): void => {
+    if (hiddenContexts.has(contextName)) return
+    hiddenContexts.add(contextName)
+    disposers.push(agent.ctx.systemPrompt.context({
+      name: contextName,
+      order: agent.ctx.systemPrompt.getContextOrder('SUBAGENT_DELEGATION'),
+      text: '',
+    }))
+  }
   let refreshing = false, disposed = false
   const refresh = (): void => {
     if (refreshing || disposed) return
     refreshing = true
     try {
+      // Zero out residual native subagent runtime contexts (e.g. required
+      // `subagent:identity` from tool-subagent-control) and any same-named section.
+      for (const contextName of nativeControlContextNames) {
+        hideContext(contextName)
+        hideSection(contextName)
+      }
       // Read the actual selected native declarations, including custom tool
       // names and nested Includes, rather than matching business prose.
       for (const key of scopeChainOf(scopeOf(agent.ctx))) for (const tree of projectPresetTrees(agent.ctx, key)) {
@@ -74,16 +97,26 @@ export function installMainDelegationPolicy(agent: Agent): () => void {
           if (typeof name === 'string' && name.length > 0) names.add(name)
         }
       }
+      const toDeny: string[] = []
       for (const name of names) {
-        if (!hiddenSections.has(name)) {
-          hiddenSections.add(name)
-          disposers.push(agent.ctx.systemPrompt.section({ name: `tool:${name}`, order: 0, text: '' }))
+        hideSection(`tool:${name}`)
+        hideContext(`tool:${name}:depth`)
+        if (!restricted.has(name) && name !== RUN_CODE_NAME) {
+          toDeny.push(name)
         }
-        if (!restricted.has(name) && agent.ctx.tools.get(name, agent) !== undefined) {
-          // Reserve before restrict() emits tools/change synchronously. Missing
-          // optional tools are not named: native restrict rejects unknown names.
-          restricted.add(name)
-          disposers.push(agent.ctx.tools.restrict({ deny: [name] }))
+      }
+      if (toDeny.length > 0) {
+        // Reserve before restrict() emits tools/change synchronously.
+        // SDK 0.3.0-rc.3 deny accepts any tool name without requiring prior
+        // registration, and in PTC mode tools.get(name, agent) resolves only
+        // run_code rather than bound tools.
+        for (const name of toDeny) restricted.add(name)
+        try {
+          disposers.push(agent.ctx.tools.restrict({ deny: toDeny }))
+        } catch (error) {
+          for (const name of toDeny) restricted.delete(name)
+          if (error instanceof ToolRegistryUnavailableError) return
+          throw error
         }
       }
     } finally { refreshing = false }

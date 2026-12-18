@@ -1,10 +1,17 @@
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { AgentOptions, AgentSetup, ModelSelection as AgentModelSelection } from '@deepseek-ai/dsh-agent'
-import type { NewExecutionDefaults, SettingsModelPort } from './types.ts'
+import type { ModelCatalog, NewExecutionDefaults, SettingsModelPort } from './types.ts'
+
+export type SettingsModelPortSource = SettingsModelPort | { catalog(signal?: AbortSignal): Promise<ModelCatalog> }
 
 /** 只绑定目录读取方法；不取得 selectModel 或全局默认写能力。 */
-export function dshSettingsModelPort(controller: SettingsModelPort): SettingsModelPort {
-  return { modelCatalog: signal => { signal?.throwIfAborted(); return controller.modelCatalog(signal) } }
+export function dshSettingsModelPort(controller: SettingsModelPortSource): SettingsModelPort {
+  return {
+    modelCatalog: signal => {
+      signal?.throwIfAborted()
+      return 'modelCatalog' in controller ? controller.modelCatalog(signal) : controller.catalog(signal)
+    },
+  }
 }
 
 export interface DshNewExecutionConfiguration {

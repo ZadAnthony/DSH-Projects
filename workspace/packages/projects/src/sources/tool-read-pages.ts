@@ -45,7 +45,17 @@ export interface ToolReadPage {
   readonly verified_at: string
   readonly guidance: string
 }
+interface IndexedText {
+  readonly text: string
+  readonly total: number
+  readonly checkpoints?: readonly number[]
+}
+interface CachedSnapshotBody {
+  readonly indexed: IndexedText
+  readonly metadata?: Record<string, unknown>
+}
 interface Snapshot {
+  readonly owner: ToolReadPager
   readonly token: string
   readonly scope: string
   readonly version: string
@@ -53,7 +63,7 @@ interface Snapshot {
   readonly total: number
   /** A continuation keeps the transport selected by its first page. */
   readonly textField?: 'body' | 'text'
-  /** Only first-read observation clocks are retained; bodies are re-read from their owner. */
+  /** Retained only for metadata-only fallback when a single snapshot exceeds the cache byte cap. */
   readonly observations?: ObservationPatch
   readonly resource?: ToolReadMemoryResource
   /** Native retention may expose a smaller inline capacity than the fallback budget. */
@@ -61,6 +71,39 @@ interface Snapshot {
   readonly expiresAt: number
   /** 同页入口仅持有定位元数据，不捕获结果正文。 */
   readonly reread?: PreparedToolRead['reread']
+  /** Cached bounded snapshot body for O(1) continuation slicing without re-executing the tool. */
+  readonly cached?: CachedSnapshotBody
+  readonly bytes: number
+}
+interface SessionSnapshotStore {
+  readonly entries: Map<string, Snapshot>
+  totalBytes: number
+  maxSnapshots: number
+  maxBytes: number
+}
+export interface ToolReadPagerOptions {
+  readonly maxSnapshots?: number
+  readonly maxBytes?: number
+}
+export interface ToolReadSnapshotInfo {
+  readonly version: string
+  readonly identity: string
+  readonly textField?: 'body' | 'text'
+  readonly resource?: ToolReadMemoryResource
+  readonly cachedText?: string
+}
+export interface ToolReadWrapOptions {
+  readonly textField?: 'body' | 'text'
+  readonly cursorField?: 'cursor' | 'result_cursor'
+  readonly prepare?: (args: Record<string, JsonValue>, exec: ToolRunContext) => Promise<PreparedToolRead>
+  /** When true, re-executes and compares version on continuation pages (default true for mutable current-state tools). */
+  readonly revalidateOnPage?: boolean
+  /** Optional lightweight live freshness check invoked on continuation pages before serving a cached slice. */
+  readonly isSnapshotFresh?: (
+    args: Record<string, JsonValue>,
+    exec: ToolRunContext,
+    snapshot: ToolReadSnapshotInfo,
+  ) => Promise<boolean>
 }
 interface ObservationPatch {
   readonly clocks: ReadonlyMap<string, unknown>
@@ -69,8 +112,11 @@ interface ObservationPatch {
 interface ToolReadBudget extends CommunicationContentBudget { readonly maxInlineCodePoints?: number }
 interface Prepared { page: ToolReadPage; budget: ToolReadBudget; args: Record<string, JsonValue>; tool: string; cursorField: 'cursor' | 'result_cursor'; snapshotToken: string }
 const PAGE_POINTS = 4096
-const SNAPSHOTS_MAX = 8
+const SNAPSHOTS_MAX = 16
+const SNAPSHOT_BYTES_MAX = 2 * 1024 * 1024
 const SNAPSHOT_TTL_MS = 15 * 60_000
+const CHECKPOINT_STRIDE = 256
+const sessionStores = new WeakMap<Agent, SessionSnapshotStore>()
 export const TOOL_READ_PAGE_GUIDANCE = 'Long results use bounded canonical-JSON pages. Call this SAME tool with the SAME original arguments plus next_cursor as cursor; concatenate text in range order and JSON.parse only after end_of_content. A page is partial evidence, never a complete Memory body. On unavailable/restart_required restart without cursor; never mix snapshots. If retention changed a page, retry same_page_cursor instead of skipping forward. Cursors are temporary to this tool installation; they grant no file or write access.'
 export const TOOL_READ_TEXT_PAGE_GUIDANCE = 'Long bodies use bounded plain-text pages. metadata retains the original title, scope, source and version information; text contains only the stated text_field range in Unicode code points. Call this SAME tool with the SAME original arguments plus next_cursor as cursor for more; do not JSON.parse body text. A page is partial evidence, never proof that the whole body was read. On unavailable/restart_required restart without cursor; never mix snapshots. If retention changed a page, retry same_page_cursor instead of skipping forward. Cursors are temporary to this tool installation and grant no additional access.'
 
@@ -89,22 +135,56 @@ export function toolReadDigest(value: unknown): string {
   return hash.digest('hex')
 }
 
-/** One bounded cache per real Agent tool installation, cleared by its existing disposer. */
+/** One bounded cache per real Agent session, cleared by its existing disposer. */
 export class ToolReadPager {
-  private readonly snapshots = new Map<string, Snapshot>()
+  private readonly store: SessionSnapshotStore
   private disposed = false
   private readonly prepared = new WeakMap<Readonly<ToolExecution>, Prepared>()
-  constructor(private readonly agent: Agent, private readonly now: () => number = Date.now) {}
-  clear(): void { this.disposed = true; this.snapshots.clear() }
-  wrap(tool: ToolDefinition, options?: { readonly textField?: 'body' | 'text'; readonly cursorField?: 'cursor' | 'result_cursor'; readonly prepare?: (args: Record<string, JsonValue>, exec: ToolRunContext) => Promise<PreparedToolRead> }): ToolDefinition {
+  constructor(
+    private readonly agent: Agent,
+    private readonly now: () => number = Date.now,
+    options?: ToolReadPagerOptions,
+  ) {
+    const maxSnapshots = options?.maxSnapshots ?? SNAPSHOTS_MAX
+    const maxBytes = options?.maxBytes ?? SNAPSHOT_BYTES_MAX
+    let store = sessionStores.get(agent)
+    if (store === undefined) {
+      store = { entries: new Map(), totalBytes: 0, maxSnapshots, maxBytes }
+      sessionStores.set(agent, store)
+    } else if (options !== undefined) {
+      if (options.maxSnapshots !== undefined) store.maxSnapshots = options.maxSnapshots
+      if (options.maxBytes !== undefined) store.maxBytes = options.maxBytes
+    }
+    this.store = store
+  }
+  /** Per-pager view over live snapshots in the session store (preserves diagnostic/budget inspection). */
+  private get snapshots(): Map<string, Snapshot> {
+    const owned = new Map<string, Snapshot>()
+    for (const [token, entry] of this.store.entries) {
+      if (entry.owner === this) owned.set(token, entry)
+    }
+    return owned
+  }
+  clear(): void {
+    this.disposed = true
+    for (const [token, entry] of this.store.entries) {
+      if (entry.owner === this) {
+        this.store.entries.delete(token)
+        this.store.totalBytes = Math.max(0, this.store.totalBytes - entry.bytes)
+      }
+    }
+  }
+  wrap(tool: ToolDefinition, options?: ToolReadWrapOptions): ToolDefinition {
     const parameters = tool.parameters as unknown as ObjectJsonSchema
     const preferredTextField = options?.textField, cursorField = options?.cursorField ?? 'cursor'
+    const shouldRevalidateOnPage = options?.revalidateOnPage
+      ?? (options?.isSnapshotFresh === undefined && isMutableSnapshotTool(tool.name))
     const guidanceFor = (textField: 'body' | 'text' | undefined) => (textField === undefined ? TOOL_READ_PAGE_GUIDANCE : TOOL_READ_TEXT_PAGE_GUIDANCE)
       .replaceAll('as cursor', `as ${cursorField}`).replaceAll('without cursor', `without ${cursorField}`)
       + (cursorField === 'result_cursor' ? ' Only search/read use result_cursor to page the complete serialized tool RESULT. Preserve the original message-list cursor and query arguments unchanged; it is independent of any source/body cursor. These result pages do not expand the message query or prove whole-body delivery.' : '')
     const schemaGuidance = cursorField === 'result_cursor'
-      ? 'Long search/read results page via result_cursor (separate from list/body cursor): repeat the exact original arguments plus next_cursor; restart without result_cursor on unavailable/restart_required. A single page is partial evidence.'
-      : `Long ${preferredTextField === undefined ? 'results' : 'bodies'} page via cursor: repeat the exact original arguments plus next_cursor (follow returned guidance); restart without cursor on unavailable/restart_required. A single page is partial evidence.`
+      ? 'Long results page via result_cursor: repeat exact args + next_cursor; restart without it on unavailable.'
+      : 'Long output pages via cursor: repeat exact args + next_cursor; restart without it on unavailable.'
     // The Schema keeps the compact contract; paged responses still include
     // full executable recovery/decoding rules in their guidance field.
     const conciseMemoryProtocol = ['project_memory_read', 'project_memory_list', 'project_memory_source'].includes(tool.name)
@@ -115,7 +195,7 @@ export class ToolReadPager {
       + (cursorField === 'result_cursor' ? ' result_cursor pages the complete result; preserve original message-list and source/body cursors.' : '')
     return { ...tool, description: `${tool.description} ${schemaGuidance}`,
       parameters: { ...parameters, properties: { ...parameters.properties,
-        [cursorField]: { type: 'string', description: `Continuation cursor from a paged result of this tool; repeat all original arguments unchanged${cursorField === 'result_cursor' ? ' (including list cursor)' : ''}, or omit for a fresh read.` } } },
+        [cursorField]: { type: 'string', description: 'Paged result continuation cursor (repeat original args unchanged).' } } },
       execute: async (raw, exec) => {
         const input = record(raw)
         if (input === undefined) throw new Error('Read arguments must be an object.')
@@ -129,61 +209,111 @@ export class ToolReadPager {
         let found: Snapshot | undefined, start = 0
         if (cursor !== undefined) {
           const match = /^([a-f0-9-]{36}):(0|[1-9][0-9]*)$/.exec(cursor)
-          found = match === null ? undefined : this.snapshots.get(match[1]!)
+          found = match === null ? undefined : this.getSnapshot(match[1]!)
           start = match === null ? -1 : Number(match[2])
-          if (found === undefined || found.scope !== scope || !Number.isSafeInteger(start) || start < 0 || start > found.total) return unavailable('Cursor expired, belongs to another read, or is invalid.')
+          if (found === undefined || found.scope !== scope || !Number.isSafeInteger(start) || start < 0 || start > found.total) {
+            return unavailable('Cursor expired, evicted from pager cache, belongs to another read, or is invalid.')
+          }
         }
-        const prepared = found === undefined && options?.prepare !== undefined ? await options.prepare(args, exec) : undefined
-        const reread = found?.reread ?? prepared?.reread
-        // owner同页入口逐次重新授权；当前值工具仍执行原读取并比较版本。
-        let value = prepared === undefined
-          ? await (reread === undefined ? tool.execute(args, exec) : reread(exec)) : prepared.value
-        exec.signal.throwIfAborted()
-        if (this.disposed) return unavailable('This Bot read installation was disposed during reading.')
-        const versionOf = (input: unknown) => toolReadDigest(applyObservationTimes(input, undefined, tool.name))
+        const versionOf = (val: unknown) => toolReadDigest(applyObservationTimes(val, undefined, tool.name))
+        let value: unknown
         let snapshot: Snapshot, textField = preferredTextField
         if (found !== undefined) {
-          if (found.version !== versionOf(value)) { this.snapshots.delete(found.token); return unavailable('The current content, revision, source availability or scope changed; earlier pages remain only the old observation.') }
-          snapshot = found
-          textField = snapshot.textField
+          if (options?.isSnapshotFresh !== undefined) {
+            const fresh = await options.isSnapshotFresh(args, exec, {
+              version: found.version,
+              identity: found.identity,
+              ...(found.textField === undefined ? {} : { textField: found.textField }),
+              ...(found.resource === undefined ? {} : { resource: found.resource }),
+              ...(found.cached === undefined ? {} : { cachedText: found.cached.indexed.text }),
+            })
+            exec.signal.throwIfAborted()
+            if (this.disposed) return unavailable('This Bot read installation was disposed during reading.')
+            if (!fresh) {
+              this.deleteSnapshot(found.token)
+              return unavailable('The current content, revision, source availability or scope changed; earlier pages remain only the old observation.')
+            }
+          }
+          if (found.cached !== undefined && !shouldRevalidateOnPage) {
+            // Serve continuation directly from the bounded session cache in O(1) without re-executing the tool.
+            snapshot = found
+            textField = snapshot.textField
+          } else {
+            // Live revalidation for mutable tools or metadata-only fallback (> maxBytes single snapshot).
+            const reread = found.reread
+            value = await (reread === undefined ? tool.execute(args, exec) : reread(exec))
+            exec.signal.throwIfAborted()
+            if (this.disposed) return unavailable('This Bot read installation was disposed during reading.')
+            if (found.version !== versionOf(value)) {
+              this.deleteSnapshot(found.token)
+              return unavailable('The current content, revision, source availability or scope changed; earlier pages remain only the old observation.')
+            }
+            snapshot = found
+            textField = snapshot.textField
+          }
         } else {
+          // Execute the underlying tool ONCE on page 1 and cache the paged snapshot for O(1) continuations.
+          const prepared = options?.prepare !== undefined ? await options.prepare(args, exec) : undefined
+          const reread = prepared?.reread
+          value = prepared === undefined ? await tool.execute(args, exec) : prepared.value
+          exec.signal.throwIfAborted()
+          if (this.disposed) return unavailable('This Bot read installation was disposed during reading.')
           const body = textField === undefined ? undefined : record(value)?.[textField]
           // Explicit text fields only: unavailable/binary/directory results keep their existing DTO.
           if (textField !== undefined && typeof body !== 'string') return value
           const canonicalTotal = countCanonicalJsonPoints(value), budget = this.budget(exec)
           if (canonicalTotal <= PAGE_POINTS && fits([{ type: 'text', text: JSON.stringify(value) }], budget)) return value
-          const text = textField === undefined ? undefined : body as string
-          const total = text === undefined ? canonicalTotal : codePointLength(text)
-          const observations = text === undefined ? captureObservationTimes(value, tool.name) : undefined
-          // The second real owner read detects changes during preparation before any page is published.
-          const version = versionOf(value), identity = textField === undefined ? toolReadDigest(value) : version
-          const current = await (reread === undefined ? tool.execute(args, exec) : reread(exec))
-          exec.signal.throwIfAborted()
-          if (this.disposed) return unavailable('This Bot read installation was disposed during preparation.')
-          if (version !== versionOf(current)) return unavailable('The content changed while preparing the read; no mixed snapshot was published.')
-          value = current
           const memory = record(value)
           const resource: ToolReadMemoryResource | undefined = tool.name === 'project_memory_read' && typeof memory?.projectId === 'string'
             && typeof memory.id === 'string' && Number.isSafeInteger(memory.revision) && record(memory.scope) !== undefined
             ? { kind: 'project-memory', projectId: memory.projectId, id: memory.id, revision: memory.revision as number,
               ...(typeof memory.generation === 'string' ? { generation: memory.generation } : {}), scopeDigest: toolReadDigest(memory.scope) } : undefined
-          snapshot = { token: randomUUID(), scope, version, identity, total,
-            ...(reread === undefined ? {} : { reread }),
-            ...(textField === undefined ? {} : { textField }),
-            ...(observations === undefined ? {} : { observations }),
-            ...(resource === undefined ? {} : { resource }), expiresAt: this.now() + SNAPSHOT_TTL_MS }
-          while (this.snapshots.size >= SNAPSHOTS_MAX) this.snapshots.delete(this.snapshots.keys().next().value!)
-          this.snapshots.set(snapshot.token, snapshot)
+          const token = randomUUID()
+          if (textField === undefined) {
+            const canonicalText = canonicalJson(value)
+            const identity = sha256Text(canonicalText)
+            const version = hasObservationClockTool(tool.name) ? versionOf(value) : identity
+            const entryBytes = Buffer.byteLength(canonicalText, 'utf8')
+            const fitsCache = entryBytes <= this.store.maxBytes
+            const indexed = fitsCache ? indexText(canonicalText, canonicalTotal) : undefined
+            const observations = fitsCache ? undefined : captureObservationTimes(value, tool.name)
+            snapshot = { owner: this, token, scope, version, identity, total: canonicalTotal,
+              ...(reread === undefined ? {} : { reread }),
+              ...(observations === undefined ? {} : { observations }),
+              ...(resource === undefined ? {} : { resource }),
+              ...(indexed === undefined ? {} : { cached: { indexed } }),
+              bytes: fitsCache ? entryBytes : 0, expiresAt: this.now() + SNAPSHOT_TTL_MS }
+          } else {
+            const text = body as string
+            const metadata = withoutTextField(value, textField)
+            const version = versionOf(value), identity = version
+            const indexed = indexText(text)
+            const entryBytes = Buffer.byteLength(text, 'utf8') + Buffer.byteLength(JSON.stringify(metadata), 'utf8')
+            const fitsCache = entryBytes <= this.store.maxBytes
+            snapshot = { owner: this, token, scope, version, identity, total: indexed.total, textField,
+              ...(reread === undefined ? {} : { reread }),
+              ...(resource === undefined ? {} : { resource }),
+              ...(fitsCache ? { cached: { indexed, metadata } } : {}),
+              bytes: fitsCache ? entryBytes : 0, expiresAt: this.now() + SNAPSHOT_TTL_MS }
+          }
+          this.putSnapshot(snapshot)
         }
         const budget = this.budget(exec, snapshot), verifiedAt = new Date(this.now()).toISOString()
         const preparePage = (): ToolReadPage | undefined => {
           const pageEnd = Math.min(snapshot.total, start + PAGE_POINTS)
-          const window = textField === undefined ? canonicalJsonWindow(applyObservationTimes(value, snapshot.observations, tool.name), start, pageEnd).text
-            : sliceCodePoints(record(value)![textField] as string, start, pageEnd)
+          const windowText = snapshot.cached !== undefined
+            ? sliceIndexedText(snapshot.cached.indexed, start, pageEnd)
+            : textField === undefined
+              ? canonicalJsonWindow(applyObservationTimes(value, snapshot.observations, tool.name), start, pageEnd).text
+              : sliceCodePoints(record(value)![textField] as string, start, pageEnd)
+          const pageMetadata = textField === undefined
+            ? undefined
+            : (snapshot.cached?.metadata ?? withoutTextField(value, textField))
+          const indexedWindow = indexText(windowText, pageEnd - start)
           const page = (end: number): ToolReadPage => ({ format: 'projects-tool-read-page/v1', tool: tool.name, status: 'partial', encoding: textField === undefined ? 'canonical-json' : 'plain-text',
-            ...(textField === undefined ? {} : { text_field: textField, metadata: withoutTextField(value, textField) }),
+            ...(textField === undefined ? {} : { text_field: textField, metadata: pageMetadata }),
             snapshot_identity: snapshot.identity, ...(snapshot.resource === undefined ? {} : { resource: snapshot.resource }),
-            text: sliceCodePoints(window, 0, end - start), range: { unit: 'unicode-code-points', start, end, total: snapshot.total },
+            text: sliceIndexedText(indexedWindow, 0, end - start), range: { unit: 'unicode-code-points', start, end, total: snapshot.total },
             complete: start === 0 && end === snapshot.total, page_complete: true, end_of_content: end === snapshot.total,
             ...(cursorField === 'result_cursor' ? { cursor_parameter: cursorField } : {}),
             same_page_cursor: `${snapshot.token}:${start}`, ...(end === snapshot.total ? {} : { next_cursor: `${snapshot.token}:${end}` }),
@@ -199,9 +329,17 @@ export class ToolReadPager {
           // Metadata is also user data. Page the existing complete DTO rather than
           // repeating an oversized fixed envelope or making its body unreadable.
           textField = undefined
-          snapshot = { ...snapshot, textField: undefined, total: countCanonicalJsonPoints(value), identity: toolReadDigest(value),
-            observations: captureObservationTimes(value, tool.name) }
-          this.snapshots.set(snapshot.token, snapshot)
+          const canonicalText = canonicalJson(value)
+          const total = codePointLength(canonicalText)
+          const identity = sha256Text(canonicalText)
+          const entryBytes = Buffer.byteLength(canonicalText, 'utf8')
+          const fitsCache = entryBytes <= this.store.maxBytes
+          const observations = fitsCache ? undefined : captureObservationTimes(value, tool.name)
+          snapshot = { ...snapshot, textField: undefined, total, identity,
+            ...(observations === undefined ? {} : { observations }),
+            cached: fitsCache ? { indexed: indexText(canonicalText, total) } : undefined,
+            bytes: fitsCache ? entryBytes : 0 }
+          this.putSnapshot(snapshot)
           result = preparePage()
         }
         if (result === undefined) return unavailable('No inline capacity for a bounded page and its recovery manifest.')
@@ -225,8 +363,10 @@ export class ToolReadPager {
           const retainedInlineTokens = Math.floor(budget.estimate(result.content))
           if (!Number.isSafeInteger(retainedInlineTokens) || retainedInlineTokens < 0) throw new Error('Read retention budget is unavailable.')
           budget = { ...budget, maxInlineTokens: Math.min(budget.maxInlineTokens ?? retainedInlineTokens, retainedInlineTokens) }
-          const snapshot = this.snapshots.get(prepared.snapshotToken)
-          if (snapshot !== undefined) this.snapshots.set(snapshot.token, { ...snapshot, retainedInlineTokens: budget.maxInlineTokens })
+          const snapshot = this.store.entries.get(prepared.snapshotToken)
+          if (snapshot !== undefined && snapshot.owner === this) {
+            this.store.entries.set(snapshot.token, { ...snapshot, retainedInlineTokens: budget.maxInlineTokens })
+          }
         }
         const combined = [...result.content, notice]
         if (fits(combined, budget)) return combined
@@ -244,6 +384,32 @@ export class ToolReadPager {
       },
     }
   }
+  private getSnapshot(token: string): Snapshot | undefined {
+    const entry = this.store.entries.get(token)
+    if (entry === undefined || entry.owner !== this) return undefined
+    this.store.entries.delete(token)
+    this.store.entries.set(token, entry)
+    return entry
+  }
+  private putSnapshot(snapshot: Snapshot): void {
+    this.deleteSnapshot(snapshot.token)
+    while (
+      this.store.entries.size >= this.store.maxSnapshots
+      || (snapshot.bytes > 0 && this.store.totalBytes + snapshot.bytes > this.store.maxBytes)
+    ) {
+      const oldest = this.store.entries.keys().next().value
+      if (oldest === undefined) break
+      this.deleteSnapshot(oldest)
+    }
+    this.store.entries.set(snapshot.token, snapshot)
+    this.store.totalBytes += snapshot.bytes
+  }
+  private deleteSnapshot(token: string): void {
+    const existing = this.store.entries.get(token)
+    if (existing === undefined) return
+    this.store.entries.delete(token)
+    this.store.totalBytes = Math.max(0, this.store.totalBytes - existing.bytes)
+  }
   private budget(exec: ToolRunContext, snapshot?: Snapshot): ToolReadBudget {
     const budget: CommunicationContentBudget = this.agent.ctx.get?.('toolResultRetention')?.budget(exec) ?? { maxInlineTokens: 12_500, estimate: content => estimateContent(content) }
     // 原生 pruner 在工具 finalize 之后按字符裁剪；它与 token/spill 预算是两个独立的真实保留边界。
@@ -254,7 +420,67 @@ export class ToolReadPager {
       : { ...budget, maxInlineTokens: Math.min(budget.maxInlineTokens ?? snapshot.retainedInlineTokens, snapshot.retainedInlineTokens) }
     return maxInlineCodePoints === undefined ? retained : { ...retained, maxInlineCodePoints }
   }
-  private expire(): void { for (const [key, snapshot] of this.snapshots) if (snapshot.expiresAt <= this.now()) this.snapshots.delete(key) }
+  private expire(): void {
+    const now = this.now()
+    for (const [key, snapshot] of this.store.entries) {
+      if (snapshot.expiresAt <= now) this.deleteSnapshot(key)
+    }
+  }
+}
+function sha256Text(text: string): string {
+  return createHash('sha256').update(text).digest('hex')
+}
+function hasObservationClockTool(tool: string): boolean {
+  return tool === 'project_overview_read' || tool === 'project_library_open'
+}
+function isMutableSnapshotTool(tool: string): boolean {
+  return tool === 'project_memory_read'
+    || tool === 'project_memory_list'
+    || tool === 'project_overview_read'
+    || tool === 'project_library_open'
+}
+function indexText(text: string, knownTotal?: number): IndexedText {
+  if (knownTotal !== undefined && knownTotal === text.length) {
+    return { text, total: knownTotal }
+  }
+  const checkpoints: number[] = []
+  let cp = 0
+  let utf16 = 0
+  let hasAstral = false
+  while (utf16 < text.length) {
+    if (cp % CHECKPOINT_STRIDE === 0) checkpoints.push(utf16)
+    const code = text.codePointAt(utf16)!
+    if (code > 0xffff) {
+      hasAstral = true
+      utf16 += 2
+    } else {
+      utf16 += 1
+    }
+    cp += 1
+  }
+  if (!hasAstral) return { text, total: cp }
+  checkpoints.push(text.length)
+  return { text, total: cp, checkpoints }
+}
+function utf16OffsetAtCodePoint(indexed: IndexedText, target: number): number {
+  if (target <= 0) return 0
+  if (target >= indexed.total) return indexed.text.length
+  const checkpoints = indexed.checkpoints
+  if (checkpoints === undefined) return target
+  const bucket = Math.floor(target / CHECKPOINT_STRIDE)
+  let cp = bucket * CHECKPOINT_STRIDE
+  let utf16 = checkpoints[bucket] ?? 0
+  while (cp < target && utf16 < indexed.text.length) {
+    utf16 += indexed.text.codePointAt(utf16)! > 0xffff ? 2 : 1
+    cp += 1
+  }
+  return utf16
+}
+function sliceIndexedText(indexed: IndexedText, start: number, end: number): string {
+  if (end <= start) return ''
+  if (start === 0 && end >= indexed.total) return indexed.text
+  if (indexed.checkpoints === undefined) return indexed.text.slice(start, end)
+  return indexed.text.slice(utf16OffsetAtCodePoint(indexed, start), utf16OffsetAtCodePoint(indexed, end))
 }
 function unavailable(reason: string): JsonValue { return { status: 'unavailable', partial: true, restart_required: true, complete: false, reason } }
 function render(page: ToolReadPage): ContentBlock[] { return [{ type: 'text', text: JSON.stringify(page) }] }

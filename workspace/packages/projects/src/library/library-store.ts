@@ -1,8 +1,8 @@
-import { readFile, realpath, stat } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { decodeNativeProjectSource, nativeProjectSourceKey } from '../shared/native-source.ts'
-import { ensureDirectoryDurable, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../shared/metadata-files.ts'
+import { StatCachedJsonStore, ensureDirectoryDurable, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../shared/metadata-files.ts'
 
 import type { NativeProjectSource } from '../sources/source-reader.ts'
 import type { LibraryEntry } from './library-contract.ts'
@@ -31,6 +31,8 @@ const persistedEntry = z.object({ ...fields, target: persistedTarget, sources: z
 const catalogSchema = z.object({ version: z.union([z.literal(1), z.literal(2)]), entries: z.array(persistedEntry) }).passthrough()
 type Catalog = z.infer<typeof catalogSchema>
 type PersistedEntry = z.infer<typeof persistedEntry>
+
+const libraryCache = new StatCachedJsonStore<{ readonly catalog: Catalog; readonly entries: readonly LibraryEntry[] }>()
 
 /** 引用 owner 的完整读改写共用 Core 的跨进程元数据事务；不保存原件正文。 */
 export class LibraryStore {
@@ -83,17 +85,18 @@ export class LibraryStore {
   }
 
   async #read(projectId: string): Promise<{ readonly catalog: Catalog; readonly entries: readonly LibraryEntry[] }> {
-    let raw: string
-    try { raw = await readFile(this.#path(projectId), 'utf8') } catch (error) {
-      if (hasCode(error, 'ENOENT')) return { catalog: { version: 2, entries: [] }, entries: [] }
-      throw error
-    }
-    const catalog = catalogSchema.parse(JSON.parse(raw))
-    if (catalog.entries.some(entry => entry.projectId !== projectId)) throw new Error('Library reference belongs to another project')
-    if (new Set(catalog.entries.map(entry => entry.id)).size !== catalog.entries.length) throw new Error('Duplicate Library reference id')
-    // 损坏的 native locator 不能伪装成有效来源；退休间接来源只保留限制说明。
-    const entries = catalog.entries.map(projectEntry)
-    return { catalog, entries }
+    const path = this.#path(projectId)
+    const cacheKey = `${path}\0${projectId}`
+    const cached = await libraryCache.read(path, raw => {
+      const catalog = catalogSchema.parse(raw)
+      if (catalog.entries.some(entry => entry.projectId !== projectId)) throw new Error('Library reference belongs to another project')
+      if (new Set(catalog.entries.map(entry => entry.id)).size !== catalog.entries.length) throw new Error('Duplicate Library reference id')
+      // 损坏的 native locator 不能伪装成有效来源；退休间接来源只保留限制说明。
+      const entries = catalog.entries.map(projectEntry)
+      return { catalog, entries }
+    }, cacheKey)
+    if (cached === undefined) return { catalog: { version: 2, entries: [] }, entries: [] }
+    return structuredClone(cached)
   }
 
   async #write(scope: RootWriteScope, projectId: string, catalog: Catalog, assertWritable: () => void): Promise<void> {
@@ -104,7 +107,21 @@ export class LibraryStore {
     await ensureDirectoryDurable(join(projectDirectory, 'library'))
     await this.#assertScope(scope)
     assertWritable()
-    await writeFileDurable(this.#path(projectId), `${JSON.stringify(catalog, null, 2)}\n`, { beforePublish: assertWritable })
+    const path = this.#path(projectId)
+    const cacheKey = `${path}\0${projectId}`
+    let written = false
+    try {
+      await writeFileDurable(path, `${JSON.stringify(catalog, null, 2)}\n`, { beforePublish: assertWritable })
+      written = true
+    } finally {
+      if (!written) libraryCache.invalidate(cacheKey)
+    }
+    try {
+      const entries = catalog.entries.map(projectEntry)
+      await libraryCache.prime(path, structuredClone({ catalog, entries }), cacheKey)
+    } catch {
+      libraryCache.invalidate(cacheKey)
+    }
   }
 
   async #assertScope(scope: RootWriteScope): Promise<void> {
@@ -155,7 +172,6 @@ function uniqueSources(sources: readonly unknown[]): unknown[] {
   }
   return [...unique.values()]
 }
-function hasCode(error: unknown, code: string): boolean { return typeof error === 'object' && error !== null && 'code' in error && error.code === code }
 
 /** Legacy envelopes retain unknown fields on disk; their public locator projects only its historical contract. */
 function readPersistedNativeSource(value: unknown): NativeProjectSource {

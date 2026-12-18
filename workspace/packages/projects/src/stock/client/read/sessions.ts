@@ -28,7 +28,7 @@ const rejected = async (operation: string) => ({ ok: false as const, error: proj
 class ProjectReadRemote implements SessionRemotes {
   readonly session: SessionRemote
   readonly commands: SessionRemotes['commands'] = { execute: () => rejected('command'), list: () => rejected('command.list') }
-  readonly subagents: SessionRemotes['subagents'] = { prompt: () => rejected('subagent.prompt'), interruptByUser: () => rejected('subagent.interrupt') }
+  readonly subagents: SessionRemotes['subagents'] = { prompt: () => rejected('subagent.prompt'), interruptByUser: () => rejected('subagent.interrupt'), selectModelByUser: () => rejected('subagent.selectModelByUser') }
   constructor(port: ProjectReadRemotePort, exact: ProjectFileBinding,
     private readonly connection: Pick<ConnectionHandle, 'generation'>, readonly $host: RemoteHostFacts) {
     this.session = {
@@ -63,16 +63,14 @@ class ProjectReadRemote implements SessionRemotes {
       state: () => rejected('state'), wait: () => rejected('wait'),
       control: () => { throw projectReadOnlyError('control') },
       prompt: () => rejected('prompt'), cancel: () => rejected('cancel'), updateQueue: () => rejected('updateQueue'),
-      modelCatalog: () => rejected('modelCatalog'), selectModel: () => rejected('selectModel'),
+      selectModel: () => rejected('selectModel'),
       rename: () => rejected('rename'), fork: () => rejected('fork'),
       list: () => rejected('list'), create: () => rejected('create'),
       projections: (request, signal) => {
         if (request.sessionId !== exact.hostSessionId) throw projectReadOnlyError('foreign projections')
         return port.uiProjections({ sessionId: request.sessionId, expectedCreatedAt: exact.sessionCreatedAt }, signal)
       },
-      search: () => rejected('search'), initializeDefaultModel: () => rejected('initializeDefaultModel'),
-      canOpenWorkspacePath: () => rejected('canOpenWorkspacePath'), openWorkspacePath: () => rejected('openWorkspacePath'),
-      workspacePathApplications: () => rejected('workspacePathApplications'),
+      search: () => rejected('search'),
     }
   }
   $stream<Item>(options: RemoteStreamOptions<Item>): RemoteStream<Item> { return new RemoteStream(this.connection, options) }
@@ -98,6 +96,7 @@ interface Record {
   readonly ready: Promise<void>
   readonly stopProjections: () => void
   readonly sources: Map<SessionRetainOptions['source'], number>
+  readonly facets: Map<string, number>
   references: number
   ended: boolean
 }
@@ -159,11 +158,13 @@ export class ProjectReadSessions implements ISessions {
         this.publishProjectionValues(target, native.projections.values())
       })
       const binding: SessionBinding = { sessionId: target, session: native, ctx: scope.ctx, eventSource: native.eventSource }
-      record = { exact, scope, remote, native, binding, ready: native.open(), stopProjections, sources: new Map(), references: 0, ended: false }
+      record = { exact, scope, remote, native, binding, ready: native.open(), stopProjections, sources: new Map(), facets: new Map(), references: 0, ended: false }
       this.records.set(target, record)
     }
     const owned = record
+    const heldFacets = options.facets === undefined ? [] : Object.entries(options.facets).filter(([, value]) => value === true).map(([key]) => key)
     owned.references++; owned.sources.set(options.source, (owned.sources.get(options.source) ?? 0) + 1)
+    for (const facet of heldFacets) owned.facets.set(facet, (owned.facets.get(facet) ?? 0) + 1)
     this.publish(target, owned)
     let released = false
     let rejectReady: ((reason: unknown) => void) | undefined
@@ -181,6 +182,10 @@ export class ProjectReadSessions implements ISessions {
       rejectReady?.(new DOMException('Project Reader released', 'AbortError'))
       owned.references--; const count = (owned.sources.get(options.source) ?? 0) - 1
       if (count <= 0) owned.sources.delete(options.source); else owned.sources.set(options.source, count)
+      for (const facet of heldFacets) {
+        const next = (owned.facets.get(facet) ?? 0) - 1
+        if (next <= 0) owned.facets.delete(facet); else owned.facets.set(facet, next)
+      }
       this.publish(target, owned)
       if (owned.references !== 0 || owned.ended) return
       owned.ended = true; this.records.delete(target)
@@ -201,7 +206,12 @@ export class ProjectReadSessions implements ISessions {
     return store
   }
   private publish(id: SessionId, record: Record): void {
-    const info = { referenceCount: record.references, retainedBy: Object.fromEntries(record.sources) }
+    const retainedFacets = record.facets.size === 0 ? undefined : Object.freeze(Object.assign(Object.create(null) as object, Object.fromEntries(record.facets))) as NonNullable<SessionRetainInfo['retainedFacets']>
+    const info: SessionRetainInfo = {
+      referenceCount: record.references,
+      retainedBy: Object.fromEntries(record.sources),
+      ...(retainedFacets === undefined ? {} : { retainedFacets }),
+    }
     this.retainInfo(id).set(info)
     const current = this.list.getSnapshot(), row = current.byId[id]
     if (row !== undefined) this.list.set({ ...current, byId: { ...current.byId, [id]: { ...row, retainedBy: info.retainedBy } } })
@@ -238,7 +248,7 @@ export class ProjectReadSessions implements ISessions {
   scope: ISessions['scope'] = id => this.records.get(id)?.binding.ctx
   scopeOf: ISessions['scopeOf'] = context => {
     const id = scopeOf(context)
-    if (id === undefined || context.root !== this.ctx.root) return undefined
+    if (id === undefined || context[Context.root] !== this.ctx[Context.root]) return undefined
     const binding = this.records.get(id)?.binding
     const filter = (context as Context & { readonly [Context.filter]?: unknown })[Context.filter]
     return binding !== undefined && typeof filter === 'function'

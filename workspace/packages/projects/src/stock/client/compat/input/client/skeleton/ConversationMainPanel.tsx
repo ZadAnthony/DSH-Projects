@@ -43,6 +43,7 @@ export function ConversationMainPanel(props: ConversationSlotProps) {
         variant: 'main',
         phase,
         hero,
+        onWorkspaceSelected: (workspaceId, adopt) => props.openWorkspace(workspaceId, adopt),
       }, {
         slots: CONTENT_SLOTS,
       })}

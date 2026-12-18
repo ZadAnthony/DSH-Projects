@@ -30,10 +30,28 @@ export interface ManagerMessage {
   readonly complete: boolean
   readonly limitations: readonly string[]
 }
+export interface ManagerLastHandoff {
+  readonly fromHostSessionId: string
+  readonly fromSequence: number
+  readonly toHostSessionId: string
+  readonly toSequence: number
+  readonly at?: string
+  readonly continuation?: 'same_work' | 'other_work'
+  readonly reason?: string
+}
 export interface MainManagerInput {
   readonly requestedTurns: 3
+  readonly currentCarrierCompletedTurns: number
+  readonly lastHandoff?: ManagerLastHandoff
   readonly currentInputs: readonly ManagerMessage[]
-  readonly replies: readonly { readonly key: SettledTurnKey; readonly reply?: ManagerMessage; readonly status: 'available' | 'no-outward-reply'; readonly complete: boolean }[]
+  readonly replies: readonly {
+    readonly key: SettledTurnKey
+    readonly belongsToCurrentCarrier: boolean
+    readonly carrierSequence: number
+    readonly reply?: ManagerMessage
+    readonly status: 'available' | 'no-outward-reply'
+    readonly complete: boolean
+  }[]
   readonly directory: MainHistoryDirectory
   readonly carrierCount: number
   readonly directoryComplete: boolean
@@ -44,15 +62,16 @@ export interface MainManagerInput {
 
 // These are transport/resource budgets, independent of the model's actual token capacity.
 export const MANAGER_INPUT_POINTS = 65_536
-const BODY_POINTS = 16_384, RECORD_POINTS = 4096, MAX_INPUTS = 32, MAX_BLOCKS = 16, DIRECTORY_CARRIERS = 12
+const BODY_POINTS = 16_384, RECORD_POINTS = 4096, MAX_INPUTS = 32, MAX_BLOCKS = 16, DIRECTORY_CARRIERS = 12, LAST_HANDOFF_REASON_POINTS = 512
 
 /** Read only turn boundaries, actual consumed inputs and the last settled reply in each selected turn. */
 export async function selectMainManagerInput(options: MainContinuityHistoryOptions, directory: MainHistoryDirectory,
   through: SettledTurnKey, signal?: AbortSignal): Promise<MainManagerInput> {
   const target = directory.carriers.find(carrier => carrier.hostSessionId === through.hostSessionId)
   if (target === undefined) throw new Error('Manager cut is outside this stable main.')
-  const limitations: string[] = [], selected: Array<{ prefix: Prefix; turn: Turn }> = []
-  let currentInputs: readonly ManagerMessage[] | undefined, remaining = BODY_POINTS, selectionComplete = true
+  const limitations: string[] = [], selected: Array<{ prefix: Prefix; turn: Turn; carrierSequence: number }> = []
+  const openedPrefixes = new Map<string, Prefix>()
+  let currentInputs: readonly ManagerMessage[] | undefined, currentCarrierCompletedTurns = 0, remaining = BODY_POINTS, selectionComplete = true
   for (const carrier of directory.carriers.toReversed()) {
     if (carrier.sequence > target.sequence) continue
     signal?.throwIfAborted()
@@ -64,6 +83,7 @@ export async function selectMainManagerInput(options: MainContinuityHistoryOptio
       selectionComplete = false; limitations.push(`${carrier.hostSessionId}: durable source unavailable or creation identity changed`); continue
     }
     const prefix = managerPrefix(native, signal)
+    openedPrefixes.set(carrier.hostSessionId, prefix)
     let end = prefix.endSeq
     if (carrier.hostSessionId === through.hostSessionId) {
       const start = prefix.directory.records[through.turnStartSeq], last = prefix.directory.records[through.turnEndSeq]
@@ -71,7 +91,8 @@ export async function selectMainManagerInput(options: MainContinuityHistoryOptio
         || start.facts.turn !== last.facts.turn || last.facts.reasonKind !== 'completed') throw new Error('Manager cut is not an exact normally completed durable turn.')
       end = through.turnEndSeq
     }
-    const turns = completedTurns(prefix, end, signal)
+    const { turns, totalCount } = completedTurns(prefix, end, signal)
+    if (carrier.hostSessionId === through.hostSessionId) currentCarrierCompletedTurns = totalCount
     const current = carrier.hostSessionId === through.hostSessionId ? turns.find(turn => turn.start === through.turnStartSeq && turn.end === through.turnEndSeq) : undefined
     if (carrier.hostSessionId === through.hostSessionId && current === undefined) throw new Error('Manager cut has no real consumed business input.')
     if (current !== undefined) {
@@ -81,7 +102,7 @@ export async function selectMainManagerInput(options: MainContinuityHistoryOptio
       for (const seq of current.inputs) { const event = prefix.events.get(seq) as Input; const result = await projectMessage(prefix, event, Math.min(RECORD_POINTS, remaining), signal); remaining -= bodyPoints(result); inputs.push(result) }
       currentInputs = inputs
     }
-    for (const turn of turns.toReversed()) { selected.unshift({ prefix, turn }); if (selected.length === 3) break }
+    for (const turn of turns.toReversed()) { selected.unshift({ prefix, turn, carrierSequence: carrier.sequence }); if (selected.length === 3) break }
     const live = await options.core.readSessionSource(carrier.hostSessionId)
     signal?.throwIfAborted()
     if (live?.projectId !== directory.projectId || live.id !== directory.mainSessionId || live.role !== 'main'
@@ -96,19 +117,22 @@ export async function selectMainManagerInput(options: MainContinuityHistoryOptio
       || live.sourceLifecycle.kind !== 'available' || live.revision !== prefix.sourceRevision) throw new Error('Manager source changed before bounded input delivery.')
   }
   const replies: MainManagerInput['replies'][number][] = []
-  for (const { prefix, turn } of selected) {
+  for (const { prefix, turn, carrierSequence } of selected) {
     const key = { hostSessionId: prefix.hostSessionId, sessionCreatedAt: prefix.sessionCreatedAt, turnStartSeq: turn.start, turnEndSeq: turn.end }
     if (turn.reply !== undefined) await loadManagerPositions(prefix, [turn.reply], signal)
     const reply = turn.reply === undefined ? undefined : await projectMessage(prefix, prefix.events.get(turn.reply) as Reply, Math.min(RECORD_POINTS, remaining), signal)
     if (reply !== undefined) remaining -= bodyPoints(reply)
-    replies.push({ key, ...(reply === undefined ? {} : { reply }), status: reply === undefined || reply.content.length === 0 ? 'no-outward-reply' as const : 'available' as const,
+    replies.push({ key, belongsToCurrentCarrier: prefix.hostSessionId === through.hostSessionId, carrierSequence,
+      ...(reply === undefined ? {} : { reply }), status: reply === undefined || reply.content.length === 0 ? 'no-outward-reply' as const : 'available' as const,
       complete: reply?.complete ?? false })
   }
   for (const prefix of new Set(selected.map(value => value.prefix))) await prefix.revalidate()
+  const lastHandoff = await resolveLastHandoff(options, directory, target, openedPrefixes, signal)
   if (replies.length < 3) limitations.push(`Only ${replies.length} completed normal turn(s) are available; requested 3.`)
   limitations.push('This is a partial historical window. Entries and unshown body ranges are not delivered evidence.')
   const carriers = directory.carriers.slice(-DIRECTORY_CARRIERS).map(({ header: _header, ...entry }) => entry)
-  const result: MainManagerInput = { requestedTurns: 3, currentInputs, replies,
+  const result: MainManagerInput = { requestedTurns: 3, currentCarrierCompletedTurns,
+    ...(lastHandoff === undefined ? {} : { lastHandoff }), currentInputs, replies,
     directory: { ...directory, carriers, previousCarrier: directory.previousCarrier === undefined ? undefined : carriers.find(carrier => carrier.hostSessionId === directory.previousCarrier!.hostSessionId), limitations: directory.limitations.slice(0, DIRECTORY_CARRIERS) },
     carrierCount: directory.carriers.length, directoryComplete: carriers.length === directory.carriers.length,
     selectionComplete, complete: selectionComplete && currentInputs.every(input => input.complete) && replies.every(reply => reply.complete), limitations }
@@ -138,9 +162,9 @@ async function loadManagerPositions(prefix: Prefix, seqs: Iterable<number>, sign
   }
 }
 
-function completedTurns(prefix: Prefix, through: number, signal?: AbortSignal): Turn[] {
+function completedTurns(prefix: Prefix, through: number, signal?: AbortSignal): { readonly turns: Turn[]; readonly totalCount: number } {
   const turns: Turn[] = []
-  let start: ProjectRecordLocator | undefined, inputs: number[] = [], reply: number | undefined
+  let start: ProjectRecordLocator | undefined, inputs: number[] = [], reply: number | undefined, totalCount = 0
   // Preserve forward reset/first-matching-end semantics, including failed and reused turn ids.
   for (let index = prefix.inheritedEventCount; index <= through; index++) {
     signal?.throwIfAborted()
@@ -151,13 +175,94 @@ function completedTurns(prefix: Prefix, through: number, signal?: AbortSignal): 
     else if (start !== undefined && event.type === 'assistant/message' && facts.turn === start.facts.turn && facts.interrupted !== true && append) reply = event.seq
     else if (start !== undefined && event.type === 'turn/end' && facts.turn === start.facts.turn) {
       if (facts.reasonKind === 'completed' && inputs.length > 0) {
+        totalCount += 1
         turns.push({ start: start.seq, end: event.seq, inputs, ...(reply === undefined ? {} : { reply }) })
         if (turns.length > 3) turns.shift()
       }
       start = undefined; inputs = []; reply = undefined
     }
   }
-  return turns
+  return { turns, totalCount }
+}
+
+/** Collect bounded prior-handoff facts from Store carriers/preparations and the prior carrier's continuity decision event. */
+async function resolveLastHandoff(
+  options: MainContinuityHistoryOptions,
+  directory: MainHistoryDirectory,
+  target: MainHistoryDirectory['carriers'][number],
+  openedPrefixes: ReadonlyMap<string, Prefix>,
+  signal?: AbortSignal,
+): Promise<ManagerLastHandoff | undefined> {
+  const previousCarrier = directory.carriers.findLast(carrier => carrier.sequence < target.sequence)
+  if (previousCarrier === undefined) return undefined
+  const session = await options.store.getSession(directory.projectId, directory.mainSessionId)
+  signal?.throwIfAborted()
+  const committedPrep = session?.mainPreparations?.findLast(prep =>
+    prep.state === 'committed' && (prep.toHostSessionId === target.hostSessionId || String(prep.toHeader?.id ?? '') === target.hostSessionId))
+  const targetMeta = session?.carriers?.find(carrier => carrier.hostSessionId === target.hostSessionId)
+  const prevMeta = session?.carriers?.find(carrier => carrier.hostSessionId === previousCarrier.hostSessionId)
+  const targetPrefix = openedPrefixes.get(target.hostSessionId)
+  const importRecord = targetPrefix?.directory.records.find(record => record.type === 'projects/history-import' && typeof record.facts.attemptId === 'string')
+  const expectedAttemptId = committedPrep?.attemptId ?? (typeof importRecord?.facts.attemptId === 'string' ? importRecord.facts.attemptId : undefined)
+  let at = committedPrep?.updatedAt ?? targetMeta?.boundAt ?? prevMeta?.closed?.confirmedAt
+    ?? (target.header?.createdAt !== undefined ? new Date(target.header.createdAt).toISOString() : undefined)
+  let continuation: 'same_work' | 'other_work' | undefined
+  let reason: string | undefined
+  try {
+    let prevPrefix = openedPrefixes.get(previousCarrier.hostSessionId)
+    if (prevPrefix === undefined && previousCarrier.status === 'available') {
+      const native = await readContinuitySource(options.core, directory.projectId, previousCarrier.hostSessionId, signal)
+      signal?.throwIfAborted()
+      if (native.readable && native.sessionId === directory.mainSessionId
+        && (previousCarrier.header === undefined || (previousCarrier.header.createdAt === native.sessionCreatedAt && previousCarrier.header.version === native.formatVersion))) {
+        prevPrefix = managerPrefix(native, signal)
+      }
+    }
+    if (prevPrefix !== undefined) {
+      const decisionRecords = prevPrefix.directory.records
+        .filter(record => record.type === 'projects/main-continuity' && record.facts.phase === 'decision')
+        .toReversed()
+      let fallback: { at: string; continuation?: 'same_work' | 'other_work'; reason?: string } | undefined
+      for (const locator of decisionRecords) {
+        signal?.throwIfAborted()
+        await loadManagerPositions(prevPrefix, [locator.seq], signal)
+        const event = prevPrefix.events.get(locator.seq)
+        if (event?.type !== 'projects/main-continuity' || event.data.phase !== 'decision' || event.data.decision?.decision !== 'switch') continue
+        const decision = event.data.decision
+        const entry = {
+          at: new Date(event.time).toISOString(),
+          ...(decision.continuation === 'same_work' || decision.continuation === 'other_work' ? { continuation: decision.continuation } : {}),
+          ...(decision.reason.trim().length > 0 ? { reason: takePoints(decision.reason.trim(), LAST_HANDOFF_REASON_POINTS) } : {}),
+        }
+        if (expectedAttemptId !== undefined && event.data.envelope.attemptId === expectedAttemptId) {
+          continuation = entry.continuation
+          reason = entry.reason
+          at ??= entry.at
+          break
+        }
+        fallback ??= entry
+        if (expectedAttemptId === undefined) break
+      }
+      if (continuation === undefined && reason === undefined && fallback !== undefined) {
+        continuation = fallback.continuation
+        reason = fallback.reason
+        at ??= fallback.at
+      }
+    }
+  } catch (error) {
+    signal?.throwIfAborted()
+    // Prior carrier details are optional enrichment; base handoff identity still holds.
+    void error
+  }
+  return {
+    fromHostSessionId: previousCarrier.hostSessionId,
+    fromSequence: previousCarrier.sequence,
+    toHostSessionId: target.hostSessionId,
+    toSequence: target.sequence,
+    ...(at === undefined ? {} : { at }),
+    ...(continuation === undefined ? {} : { continuation }),
+    ...(reason === undefined ? {} : { reason }),
+  }
 }
 
 async function projectMessage(prefix: Prefix, event: Input | Reply, budget: number, signal?: AbortSignal): Promise<ManagerMessage> {
@@ -246,8 +351,17 @@ export interface RenderedManagerMessage {
 
 export interface RenderedMainManagerInput {
   readonly requestedTurns: 3
+  readonly currentCarrierCompletedTurns: number
+  readonly lastHandoff?: ManagerLastHandoff
   readonly currentInputs: readonly RenderedManagerMessage[]
-  readonly replies: readonly { readonly key: SettledTurnKey; readonly reply?: RenderedManagerMessage; readonly status: 'available' | 'no-outward-reply'; readonly complete: boolean }[]
+  readonly replies: readonly {
+    readonly key: SettledTurnKey
+    readonly belongsToCurrentCarrier: boolean
+    readonly carrierSequence: number
+    readonly reply?: RenderedManagerMessage
+    readonly status: 'available' | 'no-outward-reply'
+    readonly complete: boolean
+  }[]
   readonly directory: Omit<MainHistoryDirectory, 'limitations'> & { readonly limitations?: readonly string[] }
   readonly carrierCount: number
   readonly directoryComplete: boolean
@@ -287,6 +401,8 @@ export function renderManagerHistory(input: MainManagerInput): RenderedMainManag
   const currentInputs = input.currentInputs.map(renderMessage)
   const replies = input.replies.map(turn => ({
     key: turn.key,
+    belongsToCurrentCarrier: turn.belongsToCurrentCarrier,
+    carrierSequence: turn.carrierSequence,
     ...(turn.reply === undefined ? {} : { reply: renderMessage(turn.reply) }),
     status: turn.status,
     complete: turn.complete,
@@ -294,6 +410,8 @@ export function renderManagerHistory(input: MainManagerInput): RenderedMainManag
   const { limitations: dirLimitations, ...dirRest } = input.directory
   return {
     requestedTurns: input.requestedTurns,
+    currentCarrierCompletedTurns: input.currentCarrierCompletedTurns,
+    ...(input.lastHandoff === undefined ? {} : { lastHandoff: input.lastHandoff }),
     currentInputs,
     replies,
     directory: { ...dirRest, ...(dirLimitations.length === 0 ? {} : { limitations: dirLimitations }) },

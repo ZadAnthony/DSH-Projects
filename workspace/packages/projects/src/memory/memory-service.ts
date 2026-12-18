@@ -68,9 +68,11 @@ interface ContextData {
   memory?: ProjectMemory
 }
 
+const STORES_CACHE_MAX = 64
+
 export class ProjectMemoryService {
-  // 只复用存储层的有界元数据缓存；每次请求独立读取当前快照。
-  private readonly stores = new Map<string, WeakRef<ProjectMemoryStore>>()
+  // 有界 LRU 复用存储层的元数据缓存；每次请求独立核实当前快照。
+  private readonly stores = new Map<string, ProjectMemoryStore>()
   constructor(private readonly core: MemoryCorePort) {}
 
   async list(request: MemoryAccessRequest): Promise<MemorySnapshot> {
@@ -81,6 +83,8 @@ export class ProjectMemoryService {
 
   async read(request: MemoryAccessRequest, id: string): Promise<ProjectMemory | undefined> {
     const access = await this.resolve(request)
+    const direct = await this.store(access).readDirect(id, request.signal)
+    if (direct.hit) return direct.memory
     const data = await this.loadContext(access, id, request.signal)
     const memory = data.memory
     if (memory === undefined && data.snapshot.issues.length > 0) throw new Error(data.snapshot.issues.map(item => item.message).join('; '))
@@ -282,9 +286,17 @@ export class ProjectMemoryService {
 
   private store(access: MemoryProjectAccess): ProjectMemoryStore {
     const key = `${access.projectId}\n${access.projectDirectory}`
-    for (const [key, reference] of this.stores) if (reference.deref() === undefined) this.stores.delete(key)
-    let store = this.stores.get(key)?.deref()
-    if (store === undefined) { store = new ProjectMemoryStore(access.projectId, access.projectDirectory); this.stores.set(key, new WeakRef(store)) }
+    let store = this.stores.get(key)
+    if (store !== undefined) {
+      this.stores.delete(key)
+      this.stores.set(key, store)
+      return store
+    }
+    store = new ProjectMemoryStore(access.projectId, access.projectDirectory)
+    this.stores.set(key, store)
+    while (this.stores.size > STORES_CACHE_MAX) {
+      this.stores.delete(this.stores.keys().next().value!)
+    }
     return store
   }
 

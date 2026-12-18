@@ -25,13 +25,14 @@ Adapted from stock DSH 1f81c047fc48fa190a683e469daa699857e9afe8 packages/llm/llm
 */
 /** Credential-scoped native catalog policy over one immutable Projects configuration generation. */
 import type { Context } from '@deepseek-ai/cordis'
-import { APP_IDENTITY, assertUsableApiKey, LlmError, QUOTA_EXCEEDED_CODE, ACCOUNT_QUOTA_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
+import { APP_IDENTITY, LlmError, QUOTA_EXCEEDED_CODE, ACCOUNT_QUOTA_EXCEEDED_CODE, type LlmModelBadge } from '@deepseek-ai/dsh-llm'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import {
   catalogModelInfo, ModelListingCache, refuseListedModel, requestModelListing, resolveListedCatalog,
 } from '@deepseek-ai/dsh-llm-deepseek'
 import type { CatalogRefusal, ListingView, ModelListing } from '@deepseek-ai/dsh-llm-deepseek'
 import type { ProjectsProviderSnapshot } from '../../host-ports.ts'
+import { assertUsableApiKey } from '../adapters.ts'
 import { resolveAdapterOptions as resolveApiKeyOptions, type Options as ApiKeyOptions } from './api-key-config.ts'
 import { resolveAccountOptions, type AccountOptions } from './account-config.ts'
 import { resolveAdapterOptions } from './config.ts'
@@ -40,6 +41,7 @@ import type { DeepSeekAdapterOptions, DeepSeekCatalogModel, DeepSeekConnectionOp
 interface ProjectsDeepSeekConnection extends DeepSeekConnectionOptions {
   readonly offered: readonly DeepSeekCatalogModel[]
   readonly refusals: ReadonlyMap<string, CatalogRefusal>
+  readonly badges: ReadonlyMap<string, LlmModelBadge>
 }
 type ConnectionHooks = Pick<DeepSeekAdapterOptions<ProjectsDeepSeekConnection>, 'options' | 'connect' | 'admit' | 'discoverModels' | 'resolveAuth'>
 
@@ -59,14 +61,14 @@ export function createDeepSeekConnectionHooks(ctx: Context, snapshot: ProjectsPr
   }
   let reportedListing: ModelListing | undefined
   const catalogOf = (connection: DeepSeekConnectionOptions, view: ListingView | undefined, overrides = {}) => {
-    if (view === undefined) return { ...connection, offered: connection.models, refusals: new Map<string, CatalogRefusal>() }
+    if (view === undefined) return { ...connection, offered: connection.models, refusals: new Map<string, CatalogRefusal>(), badges: new Map<string, LlmModelBadge>() }
     const catalog = resolveListedCatalog({ listing: view.listing?.entries, supported: connection.models,
       overrides, routeMaxTokens: connection.maxTokens, clientVersion: APP_IDENTITY.version })
     if (view.listing !== reportedListing) {
       reportedListing = view.listing
       for (const problem of catalog.problems) diagnostics.warn(problem)
     }
-    return { ...connection, models: catalog.resolution, offered: catalog.offered, refusals: catalog.refusals }
+    return { ...connection, models: catalog.resolution, offered: catalog.offered, refusals: catalog.refusals, badges: catalog.badges }
   }
   const admit = (connection: ProjectsDeepSeekConnection, model: string) => { refuseListedModel(model, connection.refusals.get(model)) }
 
@@ -74,21 +76,32 @@ export function createDeepSeekConnectionHooks(ctx: Context, snapshot: ProjectsPr
     const settings = resolveAccountOptions(configuration as AccountOptions, environment)
     const protocol = { ...settings.protocol, models: resolveAdapterOptions({}).models }
     const account = () => ctx.get('deepseekAccount')
-    const resolveAuth = async (connection: DeepSeekConnectionOptions): Promise<DeepSeekRequestAuth> => {
-      const token = await account()?.resolveToken(connection.baseURL)
-      if (token === undefined) throw new LlmError('Sign in to DeepSeek to use the account provider. The request destination must allow account authentication.', 'ACCOUNT_SIGN_IN_REQUIRED')
-      return { headers: { 'x-dsh-auth-token': token }, onRequestError: async error => {
-        if (!(error instanceof LlmError)) return error
-        if (error.code === QUOTA_EXCEEDED_CODE) return new LlmError(error.message, ACCOUNT_QUOTA_EXCEEDED_CODE, { ...error.failure, cause: error })
-        if (error.failure.status !== 401) return error
-        try { await account()?.rejectToken(token) } catch (_rejectionPersistenceFailed) { /* Inference failure remains authoritative. */ }
-        return new LlmError(error.message, 'ACCOUNT_TOKEN_INVALID', { ...error.failure, cause: error })
-      } }
+    const resolveAuth = async (connection: DeepSeekConnectionOptions, endpoint = connection.baseURL): Promise<DeepSeekRequestAuth> => {
+      const credential = await account()?.resolveRequestCredential(endpoint)
+      if (credential === undefined) throw new LlmError('Sign in to DeepSeek to use the account provider. The request destination must allow account authentication.', 'ACCOUNT_SIGN_IN_REQUIRED')
+      return {
+        ...credential,
+        onRequestError: async error => {
+          if (credential.revoked.aborted) {
+            return new LlmError(
+              'The DeepSeek account signed out before this request finished. Sign in to DeepSeek to use the account provider.',
+              'ACCOUNT_SIGN_IN_REQUIRED',
+              { cause: error },
+            )
+          }
+          if (!(error instanceof LlmError)) return error
+          if (error.code === QUOTA_EXCEEDED_CODE) return new LlmError(error.message, ACCOUNT_QUOTA_EXCEEDED_CODE, { ...error.failure, cause: error })
+          if (error.failure.status !== 401) return error
+          const rejected = new LlmError(error.message, 'ACCOUNT_TOKEN_INVALID', { ...error.failure, cause: error })
+          try { await credential.reject() } catch (_rejectionPersistenceFailed) { /* Inference failure remains authoritative. */ }
+          return rejected
+        },
+      }
     }
     const listings = new ModelListingCache({ ...diagnostics, settings: () => isCurrent() ? settings.catalog : undefined,
       changed: () => ctx.emit('llm/models-updated', snapshot.route),
-      credential: async url => account()?.resolveToken(url),
-      load: (url, token, signal) => requestModelListing(url, { 'x-dsh-auth-token': token }, signal) })
+      credential: async url => account()?.resolveRequestCredential(url),
+      load: (url, headers, signal) => requestModelListing(url, headers, signal) })
     ctx.effect(() => () => listings.dispose(), 'projects.deepseek-account-model-listing')
     const connectionOf = (view: ListingView) => catalogOf(protocol, view, settings.modelOverrides)
     return {
@@ -96,7 +109,9 @@ export function createDeepSeekConnectionHooks(ctx: Context, snapshot: ProjectsPr
       admit, resolveAuth,
       discoverModels: async provider => {
         const view = await listings.view(settings.catalog)
-        return view.authenticated ? connectionOf(view).offered.map(model => catalogModelInfo(provider, model)) : []
+        if (!view.authenticated) return []
+        const { offered, badges } = connectionOf(view)
+        return offered.map(model => catalogModelInfo(provider, model, badges.get(model.id)))
       },
     }
   }
@@ -113,8 +128,12 @@ export function createDeepSeekConnectionHooks(ctx: Context, snapshot: ProjectsPr
     catch (error) { if (error instanceof LlmError && error.code === 'MISSING_CREDENTIAL') return undefined; throw error }
   }
   const listings = new ModelListingCache({ ...diagnostics, settings: () => isCurrent() ? connection.listing : undefined,
-    changed: () => ctx.emit('llm/models-updated', snapshot.route), credential: presentApiKey,
-    load: (url, apiKey, signal) => requestModelListing(url, { 'x-api-key': apiKey }, signal) })
+    changed: () => ctx.emit('llm/models-updated', snapshot.route),
+    credential: async () => {
+      const apiKey = await presentApiKey()
+      return apiKey === undefined ? undefined : { 'x-api-key': apiKey }
+    },
+    load: (url, headers, signal) => requestModelListing(url, headers, signal) })
   ctx.effect(() => () => listings.dispose(), 'projects.deepseek-api-key-model-listing')
   const connectionOf = (view?: ListingView) => catalogOf(connection, view)
   return {
@@ -129,7 +148,9 @@ export function createDeepSeekConnectionHooks(ctx: Context, snapshot: ProjectsPr
     discoverModels: async provider => {
       if (connection.listing === undefined) return await presentApiKey() === undefined ? [] : connection.models.map(model => catalogModelInfo(provider, model))
       const view = await listings.view(connection.listing)
-      return view.authenticated ? connectionOf(view).offered.map(model => catalogModelInfo(provider, model)) : []
+      if (!view.authenticated) return []
+      const { offered, badges } = connectionOf(view)
+      return offered.map(model => catalogModelInfo(provider, model, badges.get(model.id)))
     },
   }
 }

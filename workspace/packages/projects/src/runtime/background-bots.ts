@@ -9,6 +9,8 @@ import type {} from '@deepseek-ai/dsh-session-title'
 
 import type { ProjectExecutionLifecycle } from '../core/lifecycle-runtime.ts'
 import type { ProjectMemoryNotice } from '../memory/memory-types.ts'
+import type { ProjectMemoryBatchOwner } from '../memory-bot/owner.ts'
+import type { ProjectBackgroundBotStatus } from '../public-types.ts'
 import type { ProjectStore } from '../records/records.ts'
 import type { Project, ProjectMembership } from '../records/records-types.ts'
 import type { ProjectsRuntimeComposition } from '../stock/project-ports.ts'
@@ -40,6 +42,13 @@ export interface BackgroundBotManagerDeps {
   readonly assertInitializing: () => void
   readonly requireProject: (projectId: string) => Promise<Project>
   readonly installProjectAgentScope: (agent: Agent, membership: ProjectMembership) => Promise<void>
+}
+
+export interface BackgroundBotStatusSources {
+  readonly memoryBatches: Pick<ProjectMemoryBatchOwner, 'readStatus' | 'retryQuarantined'>
+  readonly continuity?: {
+    readonly readProjectStatus?: (projectId: string) => ProjectBackgroundBotStatus['sessionManager']
+  }
 }
 
 /** Manages background Memory Bot and Session Manager bot lifecycles and memory change notices. */
@@ -99,6 +108,43 @@ export class BackgroundBotManager {
 
   ensureMemoryBot(projectId: string): Promise<Agent> {
     return this.ensureBackgroundBot(projectId, 'memory')
+  }
+
+  async readBackgroundBotStatus(
+    projectId: string,
+    sources: Pick<BackgroundBotStatusSources, 'memoryBatches' | 'continuity'>,
+    signal?: AbortSignal,
+  ): Promise<ProjectBackgroundBotStatus> {
+    this.deps.assertReady()
+    signal?.throwIfAborted()
+    await this.deps.requireProject(projectId)
+    signal?.throwIfAborted()
+    const memoryBot = await sources.memoryBatches.readStatus(projectId, signal)
+    signal?.throwIfAborted()
+    return {
+      projectId,
+      memoryBot,
+      sessionManager: normalizeSessionManagerStatus(sources.continuity?.readProjectStatus?.(projectId)),
+    }
+  }
+
+  async retryBackgroundMemoryBot(
+    projectId: string,
+    sources: BackgroundBotStatusSources,
+    signal?: AbortSignal,
+  ): Promise<ProjectBackgroundBotStatus> {
+    this.deps.assertReady()
+    signal?.throwIfAborted()
+    const project = await this.deps.requireProject(projectId)
+    if (project.archived) throw new Error('项目已归档，未重试记忆批次。')
+    signal?.throwIfAborted()
+    const memoryBot = await sources.memoryBatches.retryQuarantined(projectId, signal)
+    signal?.throwIfAborted()
+    return {
+      projectId,
+      memoryBot,
+      sessionManager: normalizeSessionManagerStatus(sources.continuity?.readProjectStatus?.(projectId)),
+    }
   }
 
   ensureBackgroundBot(projectId: string, role: 'memory' | 'session-manager'): Promise<Agent> {
@@ -201,5 +247,17 @@ export class BackgroundBotManager {
       cwd: selectedWorkspace === null ? artifacts : selectedWorkspace ?? project.workspace?.path ?? artifacts,
       ...(created === undefined ? {} : { freshDefaultArtifactsPath: artifacts }),
     }
+  }
+}
+
+function normalizeSessionManagerStatus(
+  status: ProjectBackgroundBotStatus['sessionManager'] | undefined,
+): ProjectBackgroundBotStatus['sessionManager'] {
+  if (status === undefined) return {}
+  return {
+    ...(status.lastOutcome === undefined ? {} : { lastOutcome: status.lastOutcome }),
+    ...(status.lastAction === undefined ? {} : { lastAction: status.lastAction }),
+    ...(status.lastError === undefined ? {} : { lastError: status.lastError }),
+    ...(status.updatedAt === undefined ? {} : { updatedAt: status.updatedAt }),
   }
 }

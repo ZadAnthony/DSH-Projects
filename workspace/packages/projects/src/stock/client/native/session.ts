@@ -9,8 +9,7 @@ import type { InboxState, InboxTarget } from '@deepseek-ai/dsh-agent/types'
 import { randomUUID } from '@deepseek-ai/dsh-util-crypto'
 import type { FileAttachmentRef, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
-import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
-import type { UserMessage } from '@deepseek-ai/dsh-llm/types'
+import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm/types'
 import { SessionLogOffset, SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types'
 import { SessionEventStream } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionJournalChange } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -336,7 +335,7 @@ export class Session implements SessionFace {
    */
   async readAttachment(
     attachment: ImageAttachmentRef,
-  ): Promise<RemoteResult<{ attachment: ImageAttachmentRef; data: Uint8Array }>> {
+  ): Promise<RemoteResult<{ attachment: ImageAttachmentRef; data: Uint8Array<ArrayBuffer> }>> {
     const result = await this.remote.session.attachment({
       sessionId: this.sessionId,
       attachment,

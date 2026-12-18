@@ -1,6 +1,6 @@
 /** Running Turn clock isolated from the transcript's render cycle. */
 import { memo, useEffect, useState, useSyncExternalStore } from 'react'
-import { TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives'
+import { TextShimmer } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionPendingInteraction } from '@deepseek-ai/dsh-client-ui-session/client'
 import type { PendingQuestion } from '@deepseek-ai/dsh-client-ui-user-questions/client'
 import type {} from '@deepseek-ai/dsh-client-ui-approval/client'

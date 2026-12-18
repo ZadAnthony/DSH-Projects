@@ -70,6 +70,16 @@ export interface FrozenMemoryBatch {
   coverage?: MemoryBatchCoverage
 }
 
+export interface QuarantinedMemoryBatch {
+  batchId: string
+  kind: 'ordinary' | 'explicit'
+  cuts: readonly MemoryBotCut[]
+  requestIds: readonly string[]
+  quarantinedAt: string
+  failures: number
+  error?: string
+}
+
 /** 这里只存定位与结果事实，不能存原消息、模型摘要或可重放write列表。 */
 export interface MemoryBotState {
   version: 2
@@ -79,6 +89,10 @@ export interface MemoryBotState {
   frozen?: FrozenMemoryBatch
   /** Incomplete ordinary and explicit batches may coexist; no write commands are stored. */
   pendingBatches?: FrozenMemoryBatch[]
+  /** High-water cuts of quarantined ordinary batches so future turns are never deadlocked. */
+  skippedCuts?: MemoryBotCut[]
+  /** Bounded diagnostic history of parked/quarantined batches. */
+  quarantinedBatches?: QuarantinedMemoryBatch[]
   lastResult?: {
     batchId: string
     status: MemoryBatchSettlement['status']

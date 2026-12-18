@@ -17,8 +17,8 @@ export function hasMemoryAuthorityKeeper(projectId: string, history: readonly Re
     || value.content.length !== 1 || block?.type !== 'text' || !block.text.includes(MEMORY_CURRENT_AUTHORITY)) return false
   const candidates = history.filter(({ message }) => message.role === 'user' && 'currentBlock' in message
     && message.currentBlock?.producer === expected.producer && message.currentBlock.key === expected.key)
-  const item = candidates[0]
-  return candidates.length === 1 && item !== undefined && !(item.origin.kind === 'literal' && item.origin.history !== undefined)
+  const item = candidates.at(-1)
+  return item !== undefined && !(item.origin.kind === 'literal' && item.origin.history !== undefined)
     && item.message.role === 'user' && isDeepStrictEqual(item.message.source, value.source) && isDeepStrictEqual(item.message.content, value.content)
 }
 

@@ -3,7 +3,7 @@ import type { RenderMessageImages } from '../contract/slots.ts'
 // An enclosing `[data-conversation-scroll]` owns scrolling when present;
 // otherwise this view owns it. Each row subscribes to one stable node key.
 
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from 'react'
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from 'react'
 import type {
   NodeKey, RenderEntry,
 } from '@deepseek-ai/dsh-client-ui-conversation/client'
@@ -11,7 +11,7 @@ import type { InboxState } from '@deepseek-ai/dsh-agent/types'
 import type { PendingSubmission } from '@deepseek-ai/dsh-api-session-controller/client'
 import {
   Button, IconChevronDownOutlineRegular, MarkdownDelegateProvider, Modal,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ChatViewSlotProps, OpenFileOptions } from '../contract/slots.ts'
 import type { ChatSnapshot } from '../contract/snapshot.ts'
 import { PendingSteeringBubble, PendingSubmissionBubble } from './MessageItem.tsx'
@@ -23,6 +23,7 @@ import { TurnNavigator } from './TurnNavigator.tsx'
 import { RunningStatus } from './RunningStatus.tsx'
 import { mergeTurnRailItems } from './turn-rail-items.ts'
 import { useChatScroll } from './use-chat-scroll.ts'
+import { ProjectContinuityPrefixContext } from '../../../../ProjectContinuityContext.ts'
 import css from './ChatView.module.css'
 
 /** Host/OS refusal text for the file-open dialog; empty throws keep a locale fallback. */
@@ -99,11 +100,17 @@ const ChatNodeList = memo(function ChatNodeList({ entries, useChatGroup, pending
  * The chat view slot entry: pure component over the composed props; each
  * ordered business Node crosses the keyed renderer seat.
  */
-export function ChatView({
-  useSession, useSessionStatus, useChat, useChatNode, useChatNodeProcess, useChatGroup, useConversation, useSessions, useStore, actions, renderSlot,
-  sessionId, openFile, openSkill, openExternalLink, loadOlder, loadThrough, loadImage, inspectCall, chatScroll, forkAt, fileMentions,
-  usePresentation, useProjection, projectFocus, projectFileImageRevision, projectResolveFileImage, projectFileDrag, projectStatusText, t,
-}: ChatViewSlotProps) {
+export function ChatView(props: ChatViewSlotProps) {
+  if (props.projectFlowOnly) return <ChatFlowOnlyView {...props} />
+  return <ChatFullView {...props} />
+}
+
+function useChatViewShared(props: ChatViewSlotProps) {
+  const {
+    useSession, useChat, useConversation, useSessions, actions, renderSlot,
+    sessionId, openFile, loadImage,
+    useProjection, projectFocus, projectFileImageRevision, projectResolveFileImage, projectFileDrag, t,
+  } = props
   const projectRoot = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const root = projectRoot.current
@@ -114,24 +121,6 @@ export function ChatView({
   const entries = useMemo<readonly RenderEntry[]>(() => groupedEntries
     ?? order.map(key => ({ kind: 'node', key: key as NodeKey })), [groupedEntries, order])
   const nodeStore = useChat(s => s.nodes)
-  // The rail's items are accumulated in the Chat snapshot, so this selector is
-  // both the data and its change signal: the array identity moves only when a
-  // Turn enters, leaves, or changes its preview.
-  const turnNavigationItems = useChat(s => s.navigation.items())
-  const latestTurnAnchor = turnNavigationItems.at(-1)?.anchorKey
-  const runningStartTime = useChatNode(latestTurnAnchor ?? '', (node) => {
-    const location = node?.location
-    return location?.kind === 'turn' || location?.kind === 'step'
-      ? location.turn.status === 'open' ? location.turn.start?.time : undefined
-      : undefined
-  })
-  // Host-computed whole-log outline; the merge is view-layer only (the
-  // conversation snapshot never carries projection values).
-  const turnOutline = useProjection('turnOutline')
-  const railItems = useMemo(
-    () => mergeTurnRailItems(turnNavigationItems, turnOutline),
-    [turnNavigationItems, turnOutline],
-  )
   const inbox = useProjection('inbox') as unknown as InboxState | undefined
   // Workspace root off the session list row: path summaries display relative to it.
   const cwd = useSessions(s => s.byId[sessionId]?.cwd)
@@ -144,8 +133,6 @@ export function ChatView({
       dialog: t('image.dialog'), close: t('image.close'),
     },
   }), [projectResolveFileImage, projectFileDrag, fileImageRevision, t])
-  const running = useSession(s => s.running)
-  const pendingInteraction = useSessionStatus(status => status.get(sessionId)?.pendingInteraction)
   const openState = useSession(s => s.openState)
   const openError = useSession(s => s.openError)
   const hasMore = useSession(s => s.hasMore)
@@ -222,6 +209,129 @@ export function ChatView({
     owner => renderSlot('conversation.chat.message.images', { ...owner, loadImage }),
     [loadImage, renderSlot],
   )
+  return {
+    projectRoot, order, entries, nodeStore, cwd, fileImages, openState, openError, hasMore, loadingOlder,
+    fileOpenError, fileOpenBusy, requestOpenFile, closeFileOpenError,
+    visibleSubmissions, lastInputTurn, pendingInputs, renderMessageImages,
+  }
+}
+
+/** Flow-only Chat rendering for read-only prior Main Session carriers embedded inline. */
+function ChatFlowOnlyView(props: ChatViewSlotProps) {
+  const {
+    useChatNode, useChatNodeProcess, useChatGroup, useStore, actions, renderSlot,
+    sessionId, openSkill, openExternalLink, loadOlder, loadImage, inspectCall, inspectRequest, forkAt, fileMentions,
+    usePresentation, projectBeforeLoadOlder, projectOnHasMoreChange, projectOnContentCommit, t,
+  } = props
+  const {
+    projectRoot, order, entries, nodeStore, cwd, fileImages, openState, openError, hasMore, loadingOlder,
+    fileOpenError, fileOpenBusy, requestOpenFile, closeFileOpenError,
+    lastInputTurn, pendingInputs, renderMessageImages,
+  } = useChatViewShared(props)
+
+  useEffect(() => {
+    projectOnHasMoreChange?.(openState === 'open' && hasMore)
+  }, [projectOnHasMoreChange, openState, hasMore])
+  useEffect(() => () => { projectOnHasMoreChange?.(false) }, [projectOnHasMoreChange])
+
+  useLayoutEffect(() => {
+    if (openState === 'open') projectOnContentCommit?.()
+  }, [projectOnContentCommit, openState, order, entries.length])
+
+  const anchorPrefix = `continuity:${sessionId}:`
+  return (
+    <div ref={projectRoot} className={css.flowColumn} data-chat-continuity-flow={sessionId}>
+      {openState === 'loading' && <div className={css.hint}>{t('chat.loadingHistory')}</div>}
+      {openState === 'error' && openError !== null && (
+        <div className={css.openError}>
+          {t('chat.loadError', { message: openError.message, code: openError.code })}
+        </div>
+      )}
+      {hasMore && (
+        <div className={css.older}>
+          <button
+            type="button"
+            disabled={loadingOlder}
+            onClick={() => {
+              projectBeforeLoadOlder?.()
+              loadOlder()
+            }}
+          >
+            {loadingOlder ? t('loading') : t('chat.loadOlder')}
+          </button>
+        </div>
+      )}
+      <MarkdownDelegateProvider openExternalLink={openExternalLink} openFile={requestOpenFile} fileImages={fileImages}>
+        <ChatNodeList
+          entries={entries}
+          pendingInputs={pendingInputs}
+          lastInputTurn={lastInputTurn}
+          nodeStore={nodeStore}
+          anchorPrefix={anchorPrefix}
+          useChatGroup={useChatGroup}
+          useChatNode={useChatNode}
+          useChatNodeProcess={useChatNodeProcess}
+          usePresentation={usePresentation}
+          useStore={useStore}
+          actions={actions}
+          cwd={cwd}
+          openFile={requestOpenFile}
+          openSkill={openSkill}
+          inspectCall={inspectCall}
+          inspectRequest={inspectRequest}
+          forkAt={forkAt}
+          loadImage={loadImage}
+          renderMessageImages={renderMessageImages}
+          fileMentions={fileMentions}
+          renderSlot={renderSlot}
+          t={t}
+        />
+      </MarkdownDelegateProvider>
+      {fileOpenError !== null && (
+        <FileOpenErrorDialog
+          message={fileOpenError.message}
+          busy={fileOpenBusy}
+          onClose={closeFileOpenError}
+          onRetry={() => { requestOpenFile(fileOpenError.path) }}
+          t={t}
+        />
+      )}
+    </div>
+  )
+}
+
+function ChatFullView(props: ChatViewSlotProps) {
+  const {
+    useSession, useSessionStatus, useChat, useChatNode, useChatNodeProcess, useChatGroup, useStore, actions, renderSlot,
+    sessionId, openSkill, openExternalLink, loadOlder, loadThrough, loadImage, inspectCall, inspectRequest, chatScroll, forkAt, fileMentions,
+    usePresentation, useProjection, projectStatusText, t,
+  } = props
+  const continuityPrefix = useContext(ProjectContinuityPrefixContext)
+  const {
+    projectRoot, order, entries, nodeStore, cwd, fileImages, openState, openError, hasMore, loadingOlder,
+    fileOpenError, fileOpenBusy, requestOpenFile, closeFileOpenError,
+    visibleSubmissions, lastInputTurn, pendingInputs, renderMessageImages,
+  } = useChatViewShared(props)
+  // The rail's items are accumulated in the Chat snapshot, so this selector is
+  // both the data and its change signal: the array identity moves only when a
+  // Turn enters, leaves, or changes its preview.
+  const turnNavigationItems = useChat(s => s.navigation.items())
+  const latestTurnAnchor = turnNavigationItems.at(-1)?.anchorKey
+  const runningStartTime = useChatNode(latestTurnAnchor ?? '', (node) => {
+    const location = node?.location
+    return location?.kind === 'turn' || location?.kind === 'step'
+      ? location.turn.status === 'open' ? location.turn.start?.time : undefined
+      : undefined
+  })
+  // Host-computed whole-log outline; the merge is view-layer only (the
+  // conversation snapshot never carries projection values).
+  const turnOutline = useProjection('turnOutline')
+  const railItems = useMemo(
+    () => mergeTurnRailItems(turnNavigationItems, turnOutline),
+    [turnNavigationItems, turnOutline],
+  )
+  const running = useSession(s => s.running)
+  const pendingInteraction = useSessionStatus(status => status.get(sessionId)?.pendingInteraction)
 
   const firstKey = order[0]
   const firstSeq = firstKey === undefined ? null : nodeStore.get(firstKey)?.anchorSeq ?? null
@@ -249,6 +359,7 @@ export function ChatView({
           t={t}
         />
       )}
+      <div className={css.asideSlot} data-chat-aside="">{renderSlot('conversation.chat.aside', {})}</div>
       <div className={css.root} data-chat-following-tail={scroll.followingTail ? '' : undefined}>
         <div ref={scroll.listRef} className={css.scroll}>
           <div ref={scroll.columnRef} className={css.column} data-chat-flow="">
@@ -265,6 +376,11 @@ export function ChatView({
                 </button>
               </div>
             )}
+            {openState === 'open' && !hasMore && continuityPrefix?.render({
+              loadOlderLabel: t('chat.loadOlder'),
+              preparePrepend: scroll.preparePrepend,
+              reconcilePrefix: scroll.reconcilePrefix,
+            })}
             <MarkdownDelegateProvider openExternalLink={openExternalLink} openFile={requestOpenFile} fileImages={fileImages}>
               <ChatNodeList
                 entries={entries}
@@ -281,6 +397,7 @@ export function ChatView({
                 openFile={requestOpenFile}
                 openSkill={openSkill}
                 inspectCall={inspectCall}
+                inspectRequest={inspectRequest}
                 forkAt={forkAt}
                 loadImage={loadImage}
                 renderMessageImages={renderMessageImages}

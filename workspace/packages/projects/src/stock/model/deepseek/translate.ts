@@ -119,6 +119,27 @@ function deltaChunk(block: Block, raw: unknown): StreamChunk | undefined {
   return malformed(`unsupported delta ${String(delta.type)} for ${content.type}`)
 }
 
+/** Reject completed model-generated tool arguments that are not one JSON object.
+ * @param call - a closed tool-call block.
+ * @throws LlmError `INVALID_TOOL_ARGUMENTS` naming the tool, why the arguments were rejected, and the received text.
+ */
+function checkToolArguments(call: Extract<ContentBlock, { type: 'tool-call' }>): void {
+  let problem = 'Tool arguments must be a JSON object'
+  try {
+    const parsed: unknown = JSON.parse(call.arguments)
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) return
+  } catch (error) {
+    problem = (error as Error).message
+  }
+  throw new LlmError(`Tool call "${call.name}": ${problem}\n\nReceived arguments:\n${call.arguments}`, 'INVALID_TOOL_ARGUMENTS')
+}
+
+/** Build the failure for a `refusal` stop, keeping the provider's explanation such as blocked images. */
+function refusal(details: unknown): LlmError {
+  const explanation = typeof details === 'object' && details !== null && 'explanation' in details ? details.explanation : undefined
+  return new LlmError(`DeepSeek refused to answer under its content safety review${typeof explanation === 'string' && explanation ? `: ${explanation}` : ''}`, 'CONTENT_REFUSED')
+}
+
 function stopReason(raw: unknown): FinishReason {
   switch (raw) {
     case 'end_turn': case 'stop_sequence': return { kind: 'stop' }
@@ -140,6 +161,7 @@ export async function* translate(events: AsyncIterable<Record<string, unknown>>,
   const report = (raw?: unknown, protocol = 'deepseek-messages-usage') => captureProjectUsage({ counters: { ...usage }, incomplete: usage.outputTokens === undefined || finalOutput ? [] : ['outputTokens'], reporter: 'provider', ...raw === undefined ? {} : { raw: rawProviderUsage(protocol, raw) } })
   let started = false
   let reason: FinishReason | undefined
+  let refused: LlmError | undefined
   for await (const event of events) {
     if (event.type === 'message_start') {
       if (started) return malformed('duplicate message_start')
@@ -176,18 +198,34 @@ export async function* translate(events: AsyncIterable<Record<string, unknown>>,
       }
     } else if (event.type === 'message_delta') {
       const delta = object(event.delta)
-      if (delta.stop_reason != null) reason = stopReason(delta.stop_reason)
-      if (event.usage !== undefined) { updateUsage(usage, event.usage); finalOutput ||= reason !== undefined && object(event.usage).output_tokens !== undefined; report(event.usage, 'deepseek-message-delta-usage') }
+      if (delta.stop_reason === 'refusal') refused = refusal(delta.stop_details)
+      else if (delta.stop_reason != null) reason = stopReason(delta.stop_reason)
+      if (event.usage !== undefined) {
+        updateUsage(usage, event.usage)
+        finalOutput ||= (reason !== undefined || refused !== undefined) && object(event.usage).output_tokens !== undefined
+        report(event.usage, 'deepseek-message-delta-usage')
+      }
     } else {
+      if (refused !== undefined) {
+        // Tokens consumed before a refusal are billed, so report them before failing.
+        if (usage.inputTokens !== undefined || usage.outputTokens !== undefined) {
+          const billed: TokenUsage = {
+            ...usage,
+            inputTokens: usage.inputTokens ?? 0,
+            outputTokens: usage.outputTokens ?? 0,
+          }
+          billed.totalTokens = billed.inputTokens + billed.outputTokens + (billed.cacheReadTokens ?? 0) + (billed.cacheWriteTokens ?? 0)
+          report()
+          yield { type: 'usage', usage: billed }
+        }
+        throw refused
+      }
       if (reason === undefined || [...blocks.values()].some(block => !block.closed)) return malformed('message_stop without settled blocks and stop reason')
       if (blocks.size === 0 && reason.kind === 'stop') throw new LlmError('DeepSeek Messages returned no content', 'EMPTY_RESPONSE')
       // Truncated tool JSON is retained in the stream, then pruned by the shared assembler.
       if (reason.kind !== 'max-tokens') {
         for (const { content } of blocks.values()) {
-          if (content.type !== 'tool-call') continue
-          let parsed: unknown
-          try { parsed = JSON.parse(content.arguments) } catch (_invalidProviderToolJson) { return malformed('tool input is invalid JSON') }
-          object(parsed)
+          if (content.type === 'tool-call') checkToolArguments(content)
         }
       }
       if (usage.inputTokens !== undefined && usage.outputTokens !== undefined && finalOutput) {

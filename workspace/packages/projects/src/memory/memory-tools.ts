@@ -1,12 +1,14 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import type { ProjectMemoryService, MemoryAccessRequest } from './memory-service.ts'
-import type { MemoryScope, MemorySource, SaveMemoryInput } from './memory-types.ts'
+import type { MemoryIndexEntry, MemoryScope, MemorySource, SaveMemoryInput, StoredMemoryScope } from './memory-types.ts'
 import { MEMORY_CURRENT_AUTHORITY, memoryMutationFailure, type MemoryRequestInput, type MemoryRequestPort } from './memory-types.ts'
 import { memorySourceForModel } from './memory-source-model.ts'
 import { projectMemoryRepresentation } from './memory-result-representation.ts'
-import { ToolReadPager } from '../sources/tool-read-pages.ts'
+import { decodeNativeEventSource } from '../shared/native-source.ts'
+import { resolveSourceHandleInput, sessionSourceHandles, type SessionSourceHandleRegistry } from '../sources/source-handles.ts'
+import { ToolReadPager, toolReadDigest } from '../sources/tool-read-pages.ts'
 import { jsonOutputSpec, jsonValue, retainCompletedToolResult } from '../sources/tool-result-retention.ts'
 import { PROJECT_HISTORY_CONTEXT_MAX } from '../sources/project-history.ts'
 
@@ -61,9 +63,25 @@ export function installMemoryBotTools(agent: Agent, port: MemoryBotToolPort): ()
 
 function installMemoryToolSet(agent: Agent, installation: { kind: 'work'; port: MemoryToolPort } | { kind: 'bot'; port: MemoryBotToolPort }): () => void {
   const port = installation.port
+  const sourceHandles = sessionSourceHandles(agent)
   const pager = new ToolReadPager(agent)
   const readTool = (tool: ToolDefinition) => tool.name === 'project_memory_read'
-    ? pager.wrap(tool, { textField: 'body' })
+    ? pager.wrap(tool, {
+      textField: 'body',
+      isSnapshotFresh: async (args, exec, snapshot) => {
+        const current = await port.service.read(await request(exec), String(args.memory_id))
+        if (current === undefined) return false
+        if (snapshot.textField === 'body' && snapshot.resource !== undefined) {
+          return current.projectId === snapshot.resource.projectId
+            && current.id === snapshot.resource.id
+            && current.revision === snapshot.resource.revision
+            && current.generation === snapshot.resource.generation
+            && toolReadDigest(current.scope) === snapshot.resource.scopeDigest
+            && (snapshot.cachedText === undefined || current.body === snapshot.cachedText)
+        }
+        return toolReadDigest(json({ ...current, guidance: MEMORY_CURRENT_AUTHORITY })) === snapshot.version
+      },
+    })
     : installation.kind === 'bot' ? pager.wrap(tool) : tool
   const disposers: Array<() => unknown> = [() => pager.clear()]
   const output = jsonOutputSpec
@@ -77,13 +95,18 @@ function installMemoryToolSet(agent: Agent, installation: { kind: 'work'; port: 
   try {
     disposers.push(agent.ctx.tools.register(readTool(defineTool({
       name: 'project_memory_list',
-      description: 'Read this Project’s shared-memory directory of summaries (conventions, background, verified findings, choices, event recollections). Bodies are read on demand via `project_memory_read`; withdrawn entries are excluded from current use.',
-      parameters: {}, output: output(),
-      execute: async (_args, exec) => {
+      description: 'Read or search this Project’s shared-memory directory of summaries (sorted newest-first). Optional `query`/`scope`/`limit`/`offset` filter and paginate; bodies are read via `project_memory_read`.',
+      parameters: MEMORY_LIST_PARAMETERS, output: output(),
+      isConcurrencySafe: () => true,
+      execute: async (args, exec) => {
         const access = await request(exec)
         const value = await port.service.list(access)
-        // Both roles share the same lossless model view before long-result paging.
-        return json(projectMemoryRepresentation(access.projectId, 'project_memory_list', value, false))
+        const hasFilter = args.query !== undefined || args.scope !== undefined || args.limit !== undefined || args.offset !== undefined
+        if (!hasFilter || !Array.isArray(value?.entries)) {
+          // Both roles share the same lossless model view before long-result paging.
+          return json(projectMemoryRepresentation(access.projectId, 'project_memory_list', value, false))
+        }
+        return json(filterMemoryListSnapshot(value, args))
       },
     }))))
     disposers.push(agent.ctx.tools.register(readTool(defineTool({
@@ -91,6 +114,7 @@ function installMemoryToolSet(agent: Agent, installation: { kind: 'work'; port: 
       description: 'Read one shared-memory body, scope, nature, and sources from the current Project (`memory_id` from index). Absent/withdrawn bodies cannot be recovered from summaries.',
       parameters: { memory_id: { type: 'string', required: true, description: 'Memory id from the current Project index.' } },
       output: output(),
+      isConcurrencySafe: () => true,
       execute: async (args, exec) => {
         const memory = await port.service.read(await request(exec), args.memory_id)
         return json(memory === undefined ? { unavailable: true, guidance: MEMORY_CURRENT_AUTHORITY } : { ...memory, guidance: MEMORY_CURRENT_AUTHORITY })
@@ -100,38 +124,56 @@ function installMemoryToolSet(agent: Agent, installation: { kind: 'work'; port: 
       const requests = installation.port.requests
       disposers.push(agent.ctx.tools.register(defineTool({
         name: 'project_memory_request',
-        description: 'Forward an explicit user request to remember, correct, or withdraw shared memory with the original USER message locator and needed `context_sources` (no fabricated quotes). `accepted` means queued for Memory Bot, not saved; does not pause ongoing work.',
+        description: 'Forward an explicit user request to remember, correct, or withdraw shared memory with the original USER message locator (short handle "H1" or full source object) and needed `context_sources` (no fabricated quotes). `accepted` means queued for Memory Bot, not saved; does not pause ongoing work.',
         parameters: {
           operation: { type: 'string', required: true, enum: ['remember', 'correct', 'withdraw'], description: 'Action explicitly requested in the original user message.' },
           source: {
-            type: 'object',
             required: true,
-            additionalProperties: true,
-            description: 'Copy the exact original human-user event source object returned by project_history or this turn input unchanged (do not fabricate or edit fields). Legacy message locator accepted only if uniquely resolvable. Put referenced material in context_sources.',
-            properties: {
-              kind: { type: 'string', required: true, enum: ['native-event', 'message'] },
-            },
+            description: 'Short handle ("H1"/{source_handle}) or exact original human-user event source object returned by project_history/project_read unchanged (legacy message locator accepted if uniquely resolvable). Put referenced material in context_sources.',
+            oneOf: [
+              { type: 'string' },
+              {
+                type: 'object',
+                additionalProperties: true,
+                properties: {
+                  kind: { type: 'string', enum: ['native-event', 'message'] },
+                  source_handle: { type: 'string' },
+                },
+              },
+            ],
           },
           memory_id: { type: 'string', description: 'Optional current memory id to correct or withdraw.' },
-          context_sources: { type: 'array', items: sourceParameter(), description: 'Necessary original messages, tool observations or file locators; no copied chat body.' },
+          context_sources: { type: 'array', items: sourceParameter(), description: 'Necessary original messages, tool observations or file locators ("H1"/{source_handle} or full source object); no copied chat body.' },
         }, output: output(),
-        execute: async (args, exec) => json(await port.service.requestChange(await request(exec), {
-          operation: args.operation, source: args.source,
-          ...(args.memory_id === undefined ? {} : { memoryId: args.memory_id }),
-          ...(args.context_sources === undefined ? {} : { contextSources: args.context_sources }),
-        } as MemoryRequestInput, requests)),
+        execute: async (args, exec) => {
+          const resolvedSource = resolveSourceHandleInput(args.source, sourceHandles, 'source')
+          const resolvedContext = args.context_sources === undefined
+            ? undefined
+            : (args.context_sources as unknown[]).map((entry, idx) => resolveSourceHandleInput(entry, sourceHandles, `context_sources[${idx}]`))
+          return json(await port.service.requestChange(await request(exec), {
+            operation: args.operation,
+            source: resolvedSource,
+            ...(args.memory_id === undefined ? {} : { memoryId: args.memory_id }),
+            ...(resolvedContext === undefined ? {} : { contextSources: resolvedContext }),
+          } as MemoryRequestInput, requests))
+        },
       })))
     } else {
       disposers.push(agent.ctx.tools.register(readTool(defineTool({
         name: 'project_memory_source',
         description: 'Read an exact Project event, saved communication part, or current file source before maintaining memory. ' + MEMORY_SOURCE_RECORD_VERSIONS + ' Continue long native/communication bodies via common history `read_content` using the returned stable body source. `isUserOrigin` indicates human-user origin only, not adoption or current validity.',
-        parameters: { source: { ...sourceParameter(), required: true, description: 'Real original Project source locator.' },
+        parameters: { source: { ...sourceParameter('Short handle ("H1"/{source_handle}) or real original Project source locator.'), required: true },
           before: { type: 'integer', enum: Array.from({ length: PROJECT_HISTORY_CONTEXT_MAX + 1 }, (_, index) => index), description: `0–${PROJECT_HISTORY_CONTEXT_MAX} visible entries before a native target; default 1. Not used for files.` },
           after: { type: 'integer', enum: Array.from({ length: PROJECT_HISTORY_CONTEXT_MAX + 1 }, (_, index) => index), description: `0–${PROJECT_HISTORY_CONTEXT_MAX} visible entries after a native target; default 1. Not used for files.` },
         },
         output: output(),
-        execute: async (args, exec) => json(memorySourceForModel(await port.service.readSource(await request(exec), args.source as MemorySource,
-          { ...(args.before === undefined ? {} : { before: args.before }), ...(args.after === undefined ? {} : { after: args.after }) }))),
+        isConcurrencySafe: () => true,
+        execute: async (args, exec) => {
+          const resolvedSource = resolveSourceHandleInput(args.source, sourceHandles, 'source') as MemorySource
+          const evidence = memorySourceForModel(await port.service.readSource(await request(exec), resolvedSource,
+            { ...(args.before === undefined ? {} : { before: args.before }), ...(args.after === undefined ? {} : { after: args.after }) }))
+          return json(annotateMemorySourceEvidence(evidence, sourceHandles))
+        },
       }))))
       disposers.push(agent.ctx.tools.register(retainCompletedToolResult(defineTool({
         name: 'project_memory_save',
@@ -149,11 +191,22 @@ function installMemoryToolSet(agent: Agent, installation: { kind: 'work'; port: 
           nature: { type: 'string', required: true, enum: ['confirmed', 'verified'], description: 'Confirmed for the parts the user actually expressed or adopted; verified for findings with evidence and conditions. A user-message locator alone does not confirm the theme.' },
           scope_kind: { type: 'string', required: true, enum: ['project', 'session', 'file', 'topic'], description: 'Actual current scope from the source; never broaden a local preference or retired work scope automatically.' },
           scope_targets: { type: 'array', items: { type: 'string' }, description: 'Session ids, canonical file paths or exact topics for the chosen scope; omit for project.' },
-          sources: { type: 'array', required: true, items: sourceParameter(), description: 'Real original source locators in this Project; no fabricated source ids.' },
-          reconfirmed_by: { ...sourceParameter(), description: 'Only for explicit restoration: a NEW user decision locator also included in sources.' },
+          sources: { type: 'array', required: true, items: sourceParameter(), description: 'Real original source handles ("H1"/{source_handle}) or locators in this Project; no fabricated source ids.' },
+          reconfirmed_by: sourceParameter('Only for explicit restoration: a NEW user decision handle ("H1"/{source_handle}) or locator also included in sources.'),
         },
         output: output(),
-        execute: async (args, exec) => memoryWriteOutput(async () => port.service.save(await request(exec), memoryToolInput(args as MemorySaveToolArgs))),
+        execute: async (args, exec) => {
+          const resolvedSources = (args.sources as unknown[]).map((entry, idx) => resolveSourceHandleInput(entry, sourceHandles, `sources[${idx}]`)) as MemorySource[]
+          const resolvedReconfirmed = args.reconfirmed_by === undefined
+            ? undefined
+            : resolveSourceHandleInput(args.reconfirmed_by, sourceHandles, 'reconfirmed_by') as MemorySource
+          const input = memoryToolInput({
+            ...(args as unknown as MemorySaveToolArgs),
+            sources: resolvedSources,
+            ...(resolvedReconfirmed === undefined ? {} : { reconfirmed_by: resolvedReconfirmed }),
+          })
+          return memoryWriteOutput(async () => port.service.save(await request(exec), input))
+        },
       }))))
       disposers.push(agent.ctx.tools.register(retainCompletedToolResult(defineTool({
         name: 'project_memory_withdraw',
@@ -174,8 +227,17 @@ function installMemoryToolSet(agent: Agent, installation: { kind: 'work'; port: 
   return () => { for (const dispose of disposers.toReversed()) dispose() }
 }
 
+export const MEMORY_LIST_PARAMETERS = {
+  query: { type: 'string', description: 'Case-insensitive space-separated terms (AND match across title/summary/id/scope).' },
+  scope: { type: 'string', description: 'Scope kind (project|session|file|topic) or target substring.' },
+  limit: { type: 'integer', description: 'Max entries to return (>= 1).' },
+  offset: { type: 'integer', description: '0-based start offset (>= 0).' },
+} as const
+
 export function memoryToolInput(args: MemorySaveToolArgs): SaveMemoryInput {
-  if (!['project', 'session', 'file', 'topic'].includes(args.scope_kind)) throw new Error('该旧范围已退出当前适用，不能作为新保存范围。')
+  if (!['project', 'session', 'file', 'topic'].includes(args.scope_kind)) {
+    throw new ToolArgsError([`scope_kind "${String(args.scope_kind)}" 无效（该旧范围已退出当前适用，不能作为新保存范围）；请使用 "project"、"session"、"file" 或 "topic"。`])
+  }
   const targets = args.scope_targets ?? []
   const scope: MemoryScope = args.scope_kind === 'project' ? { kind: 'project' }
     : args.scope_kind === 'session' ? { kind: 'session', sessionIds: targets }
@@ -192,15 +254,44 @@ export function memoryToolInput(args: MemorySaveToolArgs): SaveMemoryInput {
   }
 }
 
-function sourceParameter(): ParameterPropertySpec {
+function sourceParameter(description?: string): ParameterPropertySpec {
   return {
-    type: 'object',
-    additionalProperties: true,
-    description: 'Copy a complete source object returned by project_history, project_read, or this turn input unchanged (or { kind: "file", path, locator? }); do not fabricate or edit fields.',
-    properties: {
-      kind: { type: 'string', required: true, enum: ['native-event', 'message', 'tool', 'communication-part', 'file'] },
-    },
+    description: description ?? 'Short handle ("H1"/{source_handle}) or full source object returned by project_history/project_read (or { kind: "file", path, locator? }).',
+    oneOf: [
+      { type: 'string' },
+      {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          kind: { type: 'string', enum: ['native-event', 'message', 'tool', 'communication-part', 'file'] },
+          source_handle: { type: 'string' },
+        },
+      },
+    ],
   }
+}
+
+function annotateMemorySourceEvidence(value: unknown, sourceHandles: SessionSourceHandleRegistry): unknown {
+  const annotated = sourceHandles.annotateResult(value)
+  if (annotated === null || typeof annotated !== 'object' || Array.isArray(annotated)) return annotated
+  const root = annotated as Record<string, unknown>
+  if (!Array.isArray(root.nativeItems)) return annotated
+  let itemsChanged = false
+  const nativeItems = root.nativeItems.map(entry => {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) return entry
+    const item = entry as Record<string, unknown>
+    if (item.nativeSource === null || typeof item.nativeSource !== 'object' || Array.isArray(item.nativeSource)
+      || (item.nativeSource as Record<string, unknown>).kind !== 'native-event') return entry
+    try {
+      const handle = sourceHandles.register(decodeNativeEventSource(item.nativeSource))
+      if (item.source_handle === handle) return entry
+      itemsChanged = true
+      return { ...item, source_handle: handle }
+    } catch {
+      return entry
+    }
+  })
+  return itemsChanged ? { ...root, nativeItems } : annotated
 }
 
 function requestIdsParameter() {
@@ -209,6 +300,88 @@ function requestIdsParameter() {
 }
 
 const json = jsonValue
+
+export interface MemoryListFilterArgs {
+  readonly query?: string
+  readonly scope?: string
+  readonly limit?: number
+  readonly offset?: number
+}
+
+export function filterMemoryListSnapshot(
+  value: { projectId: string; entries: MemoryIndexEntry[]; indexSynchronized: boolean; issues: unknown[] },
+  args: MemoryListFilterArgs,
+) {
+  const offset = args.offset ?? 0
+  if (!Number.isSafeInteger(offset) || offset < 0) {
+    throw new ToolArgsError(['offset 必须为非负整数（>= 0），请修正后重试。'])
+  }
+  const limit = args.limit
+  if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1)) {
+    throw new ToolArgsError(['limit 必须为正整数（>= 1），请修正后重试。'])
+  }
+  let filtered = value.entries
+  if (typeof args.scope === 'string' && args.scope.trim() !== '') {
+    const scopeFilter = args.scope.trim().toLowerCase()
+    filtered = filtered.filter(entry => matchesMemoryScopeFilter(entry.scope, scopeFilter))
+  }
+  if (typeof args.query === 'string' && args.query.trim() !== '') {
+    const terms = args.query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+    filtered = filtered.filter(entry => {
+      const haystack = [
+        entry.id,
+        entry.title,
+        entry.summary,
+        entry.type,
+        entry.nature,
+        entry.scope.kind,
+        ...scopeTargets(entry.scope),
+      ].join('\n').toLowerCase()
+      return terms.every(term => haystack.includes(term))
+    })
+  }
+  const total = value.entries.length
+  const matched = filtered.length
+  const page = limit === undefined ? filtered.slice(offset) : filtered.slice(offset, offset + limit)
+  return {
+    projectId: value.projectId,
+    entries: page,
+    total,
+    matched,
+    offset,
+    ...(limit === undefined ? {} : { limit }),
+    hasMore: offset + page.length < matched,
+    indexSynchronized: value.indexSynchronized,
+    issues: value.issues,
+    indexNotice: '已按筛选/分页返回当前有效记忆条目；摘要不代表已读原文，正文请按需调用 project_memory_read。',
+  }
+}
+
+function scopeTargets(scope: StoredMemoryScope): readonly string[] {
+  switch (scope.kind) {
+    case 'project': return []
+    case 'session': return scope.sessionIds
+    case 'file': return scope.paths
+    case 'topic': return scope.topics
+  }
+}
+
+function matchesMemoryScopeFilter(scope: StoredMemoryScope, filter: string): boolean {
+  if (filter === 'project' || filter === 'session' || filter === 'file' || filter === 'topic') {
+    return scope.kind === filter
+  }
+  const colon = filter.indexOf(':')
+  if (colon > 0) {
+    const kind = filter.slice(0, colon)
+    const target = filter.slice(colon + 1).trim()
+    if (kind === 'project') return scope.kind === 'project'
+    if (kind === 'session' || kind === 'file' || kind === 'topic') {
+      if (scope.kind !== kind) return false
+      return target === '' || scopeTargets(scope).some(value => value.toLowerCase().includes(target))
+    }
+  }
+  return scopeTargets(scope).some(value => value.toLowerCase().includes(filter))
+}
 
 /** Mutations with a visible but unconfirmed commit remain explicit tool outcomes. */
 async function memoryWriteOutput(action: () => Promise<unknown>): Promise<JsonValue> {

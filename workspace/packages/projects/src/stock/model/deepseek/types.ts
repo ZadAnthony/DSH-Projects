@@ -27,7 +27,9 @@ Adapted from stock DSH 1f81c047fc48fa190a683e469daa699857e9afe8 packages/llm/llm
 import type { LlmModelInfo, ModelModality, SystemPromptUpdate, ToolUpdate, ResolvedRetryPolicy, ImageAttachmentAccess } from '@deepseek-ai/dsh-llm'
 import type { AttachmentStore, ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { AnonymousUserId } from '@deepseek-ai/dsh-anonymous-user-id'
-import type { DeepSeekLlmApiExtensionRequest, PreparedDeepSeekLlmApiExtensions } from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
+import type {
+  DeepSeekLlmApiExtensionRequest, DeepSeekLlmApiHeaderRequest, PreparedDeepSeekLlmApiExtensions,
+} from '@deepseek-ai/dsh-deepseek-llm-api-extensions'
 import type { DeepSeekFileStore, DeepSeekFilePolicy } from './file-store.ts'
 
 /** One optional model entry advertised by the direct-fetch adapter. */
@@ -51,7 +53,7 @@ export interface DeepSeekCatalogModel {
    */
   imagePixelBudget?: number | 'low'
   /** Encoded-byte target for one deterministic request preview; the smallest quality-ladder output is used when no quality fits. */
-  imageMaxBytes?: number
+  imageTargetBytes?: number
   /**
    * `'in-history'` declares that the endpoint reads the latest `system`
    * message at any position of the conversation as the complete effective
@@ -109,7 +111,11 @@ export interface DeepSeekConnectionOptions {
 /** Authentication captured by the provider for one request and its file operations. */
 export interface DeepSeekRequestAuth {
   /** Credential headers sent unchanged to the resolved endpoint. */
-  headers: Readonly<Record<string, string>>
+  readonly headers: Readonly<Record<string, string>>
+  /** Headers to use for credential scopes, when {@link headers} includes more than credentials. */
+  readonly credentialHeaders?: Readonly<Record<string, string>> | undefined
+  /** Aborts when the owner withdraws the credential while the request may carry it. */
+  readonly revoked?: AbortSignal
   /** Classify a failure using the captured credential; callback failure preserves the original error. */
   onRequestError?: (error: unknown) => Promise<unknown>
 }
@@ -137,7 +143,7 @@ export interface DeepSeekAdapterOptions<Connection extends DeepSeekConnectionOpt
   /** Refuse a model before any network I/O by throwing an `LlmError`; omission admits every model. */
   admit?: (connection: Connection, model: string) => void
   /** Resolve authentication from this request's connection snapshot; never re-read the endpoint. */
-  resolveAuth: (connection: Connection) => Promise<DeepSeekRequestAuth>
+  resolveAuth: (connection: Connection, endpoint?: string) => Promise<DeepSeekRequestAuth>
   /** Resolve the harness-home anonymous id shared with telemetry and feedback. */
   resolveUserId: () => AnonymousUserId
   /** Resolve the current durable attachment service; absence rejects image input. */
@@ -148,6 +154,8 @@ export interface DeepSeekAdapterOptions<Connection extends DeepSeekConnectionOpt
   resolveFiles?: () => DeepSeekFileStore
   /** Prepare the official API's plugin-contributed top-level fields for one exact wire request. */
   prepareExtensions: (request: DeepSeekLlmApiExtensionRequest) => Promise<PreparedDeepSeekLlmApiExtensions>
+  /** Resolve plugin-registered `x-deepseek-harness-` headers for one model request; omission sends none. */
+  resolveHeaders?: (request: DeepSeekLlmApiHeaderRequest) => Readonly<Record<string, string>>
 }
 
 

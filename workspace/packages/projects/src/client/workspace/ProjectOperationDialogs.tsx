@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots";
+import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots/client";
 import type { ProjectDetail } from "../../public-types.ts";
 import {
   Button,
@@ -27,47 +27,47 @@ export function ProjectOperationDialogs({
   readonly lifecycle: LifecycleDialogs;
   readonly t: Translate;
 }): ReactNode {
+  const { deletionConfirmation, archiveConfirmation, renameDraft } = lifecycle;
   return (
     <>
-      {lifecycle.deletionConfirmation !== undefined && (
+      {deletionConfirmation !== undefined && (
         <Modal
           open
           className="dsp-theme dsh-projects__confirmation"
           title={t("deletion.confirm.title", {
-            name: lifecycle.deletionConfirmation.name,
+            name: deletionConfirmation.name,
           })}
           closeLabel={t("deletion.cancel")}
           onClose={() => lifecycle.setDeletionConfirmation(undefined)}
         >
           <DeletionConfirmation
-            target={lifecycle.deletionConfirmation}
+            target={deletionConfirmation}
             t={t}
             onCancel={() => lifecycle.setDeletionConfirmation(undefined)}
-            onConfirm={() =>
-              lifecycle.beginDeletion(lifecycle.deletionConfirmation!)
-            }
+            onConfirm={() => lifecycle.beginDeletion(deletionConfirmation)}
           />
         </Modal>
       )}
-      {lifecycle.archiveConfirmation !== undefined &&
-        lifecycle.archiveConfirmation.projectId === projectDetail?.project.id &&
-        (lifecycle.archiveConfirmation.kind === "project" ||
+      {archiveConfirmation !== undefined &&
+        projectDetail !== undefined &&
+        archiveConfirmation.projectId === projectDetail.project.id &&
+        (archiveConfirmation.kind === "project" ||
           projectDetail.sessions.some(
             (session) =>
-              session.id === lifecycle.archiveConfirmation?.sessionId &&
+              session.id === archiveConfirmation.sessionId &&
               session.role === "execution",
           )) && (
           <Modal
             open
             className="dsh-projects__confirmation"
             title={t(
-              lifecycle.archiveConfirmation.kind === "project"
+              archiveConfirmation.kind === "project"
                 ? "project.archive.confirm.title"
                 : "sessions.archive.confirm.title",
-              { name: lifecycle.archiveConfirmation.name },
+              { name: archiveConfirmation.name },
             )}
             description={t(
-              lifecycle.archiveConfirmation.kind === "project"
+              archiveConfirmation.kind === "project"
                 ? "project.archive.confirm.description"
                 : "sessions.archive.confirm.description",
             )}
@@ -90,9 +90,8 @@ export function ProjectOperationDialogs({
                   type="button"
                   disabled={lifecycle.lifecycleBusy}
                   onClick={() => {
-                    const target = lifecycle.archiveConfirmation!;
                     lifecycle.setArchiveConfirmation(undefined);
-                    if (target.kind === "project")
+                    if (archiveConfirmation.kind === "project")
                       void lifecycle.changeProjectLifecycle(
                         "archive",
                         projectDetail,
@@ -100,7 +99,7 @@ export function ProjectOperationDialogs({
                     else
                       void lifecycle.changeLifecycle(
                         "archive",
-                        target.sessionId,
+                        archiveConfirmation.sessionId,
                       );
                   }}
                 >
@@ -110,11 +109,12 @@ export function ProjectOperationDialogs({
             }
           />
         )}
-      {lifecycle.renameDraft !== undefined &&
-        lifecycle.renameDraft.projectId === projectDetail?.project.id &&
+      {renameDraft !== undefined &&
+        projectDetail !== undefined &&
+        renameDraft.projectId === projectDetail.project.id &&
         projectDetail.sessions.some(
           (session) =>
-            session.id === lifecycle.renameDraft?.sessionId &&
+            session.id === renameDraft.sessionId &&
             session.role === "execution",
         ) && (
           <Modal
@@ -140,7 +140,7 @@ export function ProjectOperationDialogs({
                 <Input
                   aria-label={t("p5.panel.executionSessionName")}
                   data-modal-autofocus
-                  value={lifecycle.renameDraft.title}
+                  value={renameDraft.title}
                   disabled={lifecycle.renameBusy}
                   onChange={(event) =>
                     lifecycle.setRenameDraft((previous) =>

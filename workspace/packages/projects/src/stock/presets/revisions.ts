@@ -61,7 +61,7 @@ export class ProjectsAgentPresetRegistry extends AgentPresetRegistry {
     if (result.status === 'failed') throw new Error(`PROJECT_PRESET_NOT_READY: ${result.error}`)
   }
 
-  override get defaultId(): string { return this.currentRevision?.snapshot.presetId ?? super.defaultId }
+  override get defaultId(): string | undefined { return this.currentRevision?.snapshot.presetId ?? super.defaultId }
   get generation(): string | undefined { return this.currentRevision?.generation }
   get snapshot(): ProjectsPresetSnapshot | undefined { return this.currentRevision?.snapshot }
   hasSource(id: string): boolean { return this.selections.has(id) }
@@ -202,7 +202,11 @@ export class ProjectsAgentPresetRegistry extends AgentPresetRegistry {
     if (scope === undefined) throw new Error('Project request requires a real Agent scope')
     // Native recompose also emits tools/change, which reconciles Agent-owned
     // delegation definitions when an old child still retains the former tree.
-    if (!this.fixedChildren.has(scope)) await this.recompose(agent.ctx, selectedId ?? this.defaultId)
+    if (!this.fixedChildren.has(scope)) {
+      const targetId = selectedId ?? this.defaultId
+      if (targetId === undefined) throw new Error('PROJECT_PRESET_REVISION_UNAVAILABLE: no default preset revision is available')
+      await this.recompose(agent.ctx, targetId)
+    }
     const mounted = super.composedPreset(agent.ctx)
     const revision = mounted === undefined ? undefined : this.revisions.get(mounted)
     if (revision === undefined || scopeParentOf(scope) !== revision.key) throw new Error('PROJECT_PRESET_REVISION_UNAVAILABLE: request has no exact bound revision')
@@ -240,7 +244,11 @@ export class ProjectsAgentPresetRegistry extends AgentPresetRegistry {
   installed(): InstalledProjectsPreset {
     const self = this
     return {
-      get id() { return self.defaultId },
+      get id() {
+        const id = self.defaultId
+        if (id === undefined) throw new Error('PROJECT_NOT_READY')
+        return id
+      },
       get snapshot() { if (self.snapshot === undefined) throw new Error('PROJECT_NOT_READY'); return self.snapshot },
       close: () => self.closeRevisions(),
     }

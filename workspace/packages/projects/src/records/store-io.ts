@@ -4,6 +4,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import {
   DurableMutationError,
   durableMutationDetails,
+  fileStatStamp,
   removeFileDurable,
   syncDirectory,
   withRootWriteLock,
@@ -44,8 +45,15 @@ export interface LifecyclePublication {
   displayed: boolean;
 }
 
+const READ_ALL_CONCURRENCY = 16;
+
+const EMPTY_COMMUNICATIONS = Object.freeze({
+  format: "projects-communication-operations/v1" as const,
+  operations: Object.freeze([] as readonly never[]),
+});
+
 function recordFileStamp(value: BigIntStats): string {
-  return [value.dev, value.ino, value.mode, value.size, value.mtimeNs, value.ctimeNs, value.birthtimeNs].join(":");
+  return fileStatStamp(value);
 }
 
 /** Only the parsed file boundary is shared; mutations build new record envelopes. */
@@ -69,6 +77,7 @@ export class ProjectStoreIO {
   readonly #sourceDispositionListeners = new Set<ProjectRecordListener>();
   readonly #observerFailure: (error: unknown) => void;
   #serial: Promise<void> = Promise.resolve();
+  #rootDirEnsured = false;
   readonly #writeLifetime = new AbortController();
   readonly #recordReads = new Map<string, { readonly stamp: string; readonly read: ProjectRecordRead }>();
 
@@ -91,7 +100,9 @@ export class ProjectStoreIO {
   }
 
   async ensureRootDirectory(): Promise<void> {
+    if (this.#rootDirEnsured) return;
     await mkdir(this.#rootDirectory, { recursive: true });
+    this.#rootDirEnsured = true;
   }
 
   projectDirectory(projectId: ProjectId): string {
@@ -104,7 +115,18 @@ export class ProjectStoreIO {
 
   async readAllRecords(): Promise<PersistedProjectRecord[]> {
     await this.ensureRootDirectory();
-    const entries = await readdir(this.#rootDirectory, { withFileTypes: true });
+    let entries;
+    try {
+      entries = await readdir(this.#rootDirectory, { withFileTypes: true });
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") {
+        this.#rootDirEnsured = false;
+        await this.ensureRootDirectory();
+        entries = await readdir(this.#rootDirectory, { withFileTypes: true });
+      } else {
+        throw error;
+      }
+    }
     const projectIds = entries
       .filter((entry) => entry.isDirectory())
       .map((entry) => safeIdentifier(entry.name, "project id"))
@@ -112,9 +134,29 @@ export class ProjectStoreIO {
     const records: PersistedProjectRecord[] = [];
     const present = new Set(projectIds);
     for (const id of this.#recordReads.keys()) if (!present.has(id)) this.#recordReads.delete(id);
+    if (projectIds.length === 0) return records;
+    const loaded = new Array<
+      | { readonly ok: true; readonly record: PersistedProjectRecord }
+      | { readonly ok: false; readonly error: unknown }
+    >(projectIds.length);
+    let cursor = 0;
+    const workerCount = Math.min(READ_ALL_CONCURRENCY, projectIds.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        const index = cursor++;
+        if (index >= projectIds.length) return;
+        try {
+          loaded[index] = { ok: true, record: await this.requireProjectRecord(projectIds[index]!) };
+        } catch (error) {
+          loaded[index] = { ok: false, error };
+        }
+      }
+    }));
     const hostSessionIds = new Set<string>();
-    for (const projectId of projectIds) {
-      const record = await this.requireProjectRecord(projectId);
+    for (let index = 0; index < loaded.length; index++) {
+      const item = loaded[index]!;
+      if (!item.ok) throw item.error;
+      const record = item.record;
       for (const session of record.sessions) {
         for (const carrier of sessionCarriers(session)) {
           if (hostSessionIds.has(carrier.hostSessionId)) {
@@ -132,6 +174,114 @@ export class ProjectStoreIO {
       records.push(record);
     }
     return records;
+  }
+
+  /**
+   * Resilient full-catalog read: isolates corrupt/missing/duplicate project records
+   * instead of failing the entire catalog, so healthy projects can still initialize.
+   */
+  async readAllRecordsResilient(): Promise<{
+    records: PersistedProjectRecord[];
+    corrupted: readonly { projectId: string; path: string; error: string }[];
+  }> {
+    await this.ensureRootDirectory();
+    let entries;
+    try {
+      entries = await readdir(this.#rootDirectory, { withFileTypes: true });
+    } catch (error) {
+      if (errorCode(error) === "ENOENT") {
+        this.#rootDirEnsured = false;
+        await this.ensureRootDirectory();
+        entries = await readdir(this.#rootDirectory, { withFileTypes: true });
+      } else {
+        throw error;
+      }
+    }
+    const corrupted: { projectId: string; path: string; error: string }[] = [];
+    const projectIds: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      try {
+        projectIds.push(safeIdentifier(entry.name, "project id"));
+      } catch (error) {
+        corrupted.push({
+          projectId: entry.name,
+          path: join(this.#rootDirectory, entry.name, RECORD_FILE_NAME),
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    projectIds.sort();
+    const records: PersistedProjectRecord[] = [];
+    const present = new Set(projectIds);
+    for (const id of this.#recordReads.keys()) if (!present.has(id)) this.#recordReads.delete(id);
+    if (projectIds.length === 0) return { records, corrupted };
+    const loaded = new Array<
+      | { readonly ok: true; readonly record: PersistedProjectRecord }
+      | { readonly ok: false; readonly projectId: string; readonly error: unknown }
+    >(projectIds.length);
+    let cursor = 0;
+    const workerCount = Math.min(READ_ALL_CONCURRENCY, projectIds.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        const index = cursor++;
+        if (index >= projectIds.length) return;
+        const id = projectIds[index]!;
+        try {
+          loaded[index] = { ok: true, record: await this.requireProjectRecord(id) };
+        } catch (error) {
+          loaded[index] = { ok: false, projectId: id, error };
+        }
+      }
+    }));
+    const hostSessionIds = new Set<string>();
+    for (let index = 0; index < loaded.length; index++) {
+      const item = loaded[index]!;
+      if (!item.ok) {
+        corrupted.push({
+          projectId: item.projectId,
+          path: this.recordPath(item.projectId),
+          error: item.error instanceof Error ? item.error.message : String(item.error),
+        });
+        continue;
+      }
+      const record = item.record;
+      let duplicateError: string | undefined;
+      const claimed = new Set<string>();
+      for (const session of record.sessions) {
+        for (const carrier of sessionCarriers(session)) {
+          if (hostSessionIds.has(carrier.hostSessionId) || claimed.has(carrier.hostSessionId)) {
+            duplicateError = "Duplicate host session binding in local records: " + carrier.hostSessionId;
+            break;
+          }
+          claimed.add(carrier.hostSessionId);
+        }
+        if (duplicateError !== undefined) break;
+      }
+      if (duplicateError === undefined) {
+        for (const session of record.sessions) {
+          for (const memberId of ownedMemberIds(session)) {
+            if (hostSessionIds.has(memberId) || claimed.has(memberId)) {
+              duplicateError = "Duplicate owned source identity in local records: " + memberId;
+              break;
+            }
+            claimed.add(memberId);
+          }
+          if (duplicateError !== undefined) break;
+        }
+      }
+      if (duplicateError !== undefined) {
+        corrupted.push({
+          projectId: record.project.id,
+          path: this.recordPath(record.project.id),
+          error: duplicateError,
+        });
+        continue;
+      }
+      for (const id of claimed) hostSessionIds.add(id);
+      records.push(record);
+    }
+    return { records, corrupted };
   }
 
   async readProjectRecord(projectId: ProjectId): Promise<ProjectRecordRead | undefined> {
@@ -190,10 +340,43 @@ export class ProjectStoreIO {
   }
 
   async writeProjectRecord(record: PersistedProjectRecord, beforeCommit?: () => void): Promise<void> {
+    const id = record.project.id;
+    const path = this.recordPath(id);
+    let written = false;
     try {
-      await writeFileDurable(this.recordPath(record.project.id), JSON.stringify(recordToRaw(record), undefined, 2) + "\n",
+      await writeFileDurable(path, JSON.stringify(recordToRaw(record), undefined, 2) + "\n",
         beforeCommit === undefined ? undefined : { beforePublish: beforeCommit });
-    } finally { this.#recordReads.delete(record.project.id); }
+      written = true;
+    } finally {
+      if (!written) this.#recordReads.delete(id);
+    }
+    await this.#primeRecordCache(record, path);
+  }
+
+  async #primeRecordCache(record: PersistedProjectRecord, path: string): Promise<void> {
+    const id = record.project.id;
+    // Deletion lifecycle records rely on exact canonical codec key order in mergeOwnedDeletion;
+    // let the next read parse from disk cleanly while caching all normal hot-path writes.
+    if (
+      record.terminal === true
+      || record.project.sourceLifecycle !== undefined
+      || record.sessions.some(session =>
+        session.sourceLifecycle.kind !== "available"
+        || (session.carriers?.some(carrier => carrier.sourceLifecycle.kind !== "available") ?? false))
+    ) {
+      this.#recordReads.delete(id);
+      return;
+    }
+    try {
+      const stamp = recordFileStamp(await stat(path, { bigint: true }));
+      const cloned = structuredClone(record);
+      const read: ProjectRecordRead = cloned.terminal === true
+        ? { record: cloned }
+        : { record: cloned, communications: cloned.communicationOperations ?? EMPTY_COMMUNICATIONS };
+      this.#recordReads.set(id, { stamp, read: immutableRecordRead(read) });
+    } catch {
+      this.#recordReads.delete(id);
+    }
   }
 
   /** Publish only a complete new directory; incomplete staging never enters the record catalog. */
@@ -237,6 +420,7 @@ export class ProjectStoreIO {
       throw new DurableMutationError(stage === "write" ? details?.stage ?? stage : stage, effect,
         error instanceof DurableMutationError ? error.cause ?? error : error);
     }
+    await this.#primeRecordCache(record, this.recordPath(record.project.id));
   }
 
   async removeEmptyProjectDirectory(projectId: ProjectId): Promise<boolean> {
@@ -277,7 +461,7 @@ export class ProjectStoreIO {
       write: <T>(action: (scope: RootWriteScope, fresh: ProjectSnapshot) => Promise<T>, signal?: AbortSignal): Promise<T> => {
         if (used) return Promise.reject(new Error("Metadata settlement writer is already released"));
         used = true;
-        return this.enqueue(() => withRootWriteLock({ root: this.#rootDirectory, anchor: ".metadata.lock", signal }, async scope => {
+        return this.#enqueueWrite(() => withRootWriteLock({ root: this.#rootDirectory, anchor: ".metadata.lock", signal }, async scope => {
           const fresh = recordSnapshot(await this.requireProjectRecord(projectId));
           authorize(fresh);
           return action(scope, fresh);
@@ -294,13 +478,13 @@ export class ProjectStoreIO {
 
   mutate<T>(operation: (scope: RootWriteScope) => Promise<T>, signal?: AbortSignal): Promise<T> {
     const lifetime = signal === undefined ? this.#writeLifetime.signal : AbortSignal.any([signal, this.#writeLifetime.signal]);
-    return this.enqueue(() => withRootWriteLock({ root: this.#rootDirectory, anchor: ".metadata.lock", signal: lifetime }, operation));
+    return this.#enqueueWrite(() => withRootWriteLock({ root: this.#rootDirectory, anchor: ".metadata.lock", signal: lifetime }, operation));
   }
 
   lifecyclePublication(record: PersistedProjectRecord, committed?: (commit: LifecycleStoreCommit) => void): LifecyclePublication | undefined {
     if (committed === undefined) return undefined;
     const publication: LifecyclePublication = { sources: [...this.#sourceDispositionListeners], confirmed: new Set(), displayed: false };
-    try { committed({ snapshot: recordSnapshot(record), confirmSource: () => this.enqueue(async () => {
+    try { committed({ snapshot: recordSnapshot(record), confirmSource: () => this.#enqueueWrite(async () => {
       const current = await this.requireProjectRecord(record.project.id);
       this.publish(current, publication);
       return recordSnapshot(current);
@@ -328,7 +512,12 @@ export class ProjectStoreIO {
     }
   }
 
+  /** Read-only queries wait for queued writes without serializing against each other. */
   enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    return this.#serial.then(operation, operation);
+  }
+
+  #enqueueWrite<T>(operation: () => Promise<T>): Promise<T> {
     const result = this.#serial.then(operation, operation);
     this.#serial = result.then(
       () => undefined,

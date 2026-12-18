@@ -10,7 +10,6 @@ const openOriginalLocationCopy = ["在原位置打开","Open original location"]
 const unsavedChangesTitleCopy = ["还有未保存的修改","Unsaved changes"] as const;
 const ownedProjectFilesCopy = ["项目自有文件","Owned project files"] as const;
 const confirmedAbsentCopy = ["已确认不存在","Confirmed absent"] as const;
-const workspacePathCopy = ["工作区路径","Workspace path"] as const;
 const projectSettingsCopy = ["项目设置","Project settings"] as const;
 const backToSessionsCopy = ["返回会话","Back to sessions"] as const;
 const searchProjectsCopy = ["搜索项目","Search projects"] as const;
@@ -91,17 +90,8 @@ const catalog = {
       "details": ["查看中断详情", "View interruption details"]
     },
     "ready": {
-      "label": ["项目运行提示", "Projects runtime notices"],
       "viewFailure": ["项目界面挂载失败", "The Projects view could not be mounted"],
       "viewRecovery": ["请先保留未保存的输入，再重新打开项目面板；仍无法打开时，可重新加载应用。", "Keep any unsaved input before reopening the Projects panel. If it still cannot open, reload the app."],
-      "interactionFailure": ["项目交互曾发生错误", "A Projects interaction reported an error"],
-      "controlFailure": ["会话状态控制流失败", "The session-state control stream failed"],
-      "configurationFailure": ["配置更新有错误记录", "A configuration update reported an error"],
-      "configurationWarnings": ["项目配置提示", "Projects configuration notices"],
-      "multipleFailures": ["项目运行中有错误记录", "Projects has reported runtime errors"],
-      "details": ["查看来源与完整详情（{count}）", "View sources and full details ({count})"],
-      "detailsRegion": ["运行提示原始详情", "Original runtime notice details"],
-      "scope": ["历史运行提示可能与当前页面无关；是否恢复，以对应对象的最新结果为准。","Retained runtime notices may not concern this page. Check the relevant object's latest result for recovery status."]
     },
     "library": {
       "retained": ["显示 {at} 读取的目录与引用；当前内容未确认。","Showing directories and references read at {at}; current contents are unconfirmed."],
@@ -222,17 +212,11 @@ const catalog = {
     },
     "overview": {
       "panelTitle": ["项目概览", "Project overview"],
-      "back": ["返回会话", "Back to conversation"],
       "title": ["会话", "Sessions"],
       "open": ["打开概览", "Open overview"],
       "close": ["关闭概览", "Close overview"],
       "resize": ["调整项目概览宽度", "Resize project overview"],
       "width": ["{width} 像素", "{width} pixels"],
-      "widthOptions": ["调整概览宽度", "Adjust overview width"],
-      "narrower": ["收窄", "Narrower"],
-      "wider": ["加宽", "Wider"],
-      "defaultWidth": ["恢复默认", "Restore default width"],
-      "action": ["概览", "Overview"]
     },
     "settings": {
       "open": projectSettingsCopy
@@ -251,6 +235,7 @@ const catalog = {
       "deleting": ["项目删除处理中，尚未确认全部完成。", "Project deletion is in progress; completion is not confirmed."],
       "partial": ["项目删除部分完成，不可恢复已删除内容。", "Project deletion is partial. Removed content cannot be recovered."],
       "deleted": ["项目已永久删除。", "Project permanently deleted."],
+      "autoReturn": ["正在逐项清理项目与会话数据，完成后会自动返回项目列表。", "Cleaning up project and session data; you will return to projects automatically once complete."],
       "readonly": ["此处仅显示实际清理结果，不能继续项目工作或恢复已删除聊天。未确认项不代表已删除。", "Only actual cleanup results are shown. Project work and deleted chats cannot be resumed. Unconfirmed items are not treated as removed."],
       "files": ownedProjectFilesCopy,
       "continue": ["继续删除整个项目", "Continue deleting entire project"]
@@ -271,7 +256,6 @@ const catalog = {
       "back": ["返回资料", "Back to materials"],
       "title": ["资料", "Files"],
       "sessionUnavailable": ["当前没有可用于读取资料的项目会话。", "No Project session is currently available to read files."],
-      "openOriginal": openOriginalLocationCopy
     },
     "board": {
       "back": ["返回看板", "Back to board"]
@@ -283,7 +267,6 @@ const catalog = {
       "label": mainSessionCopy
     },
     "workspace": {
-      "label": ["工作区", "Workspace"],
       "empty": ["未关联工作区。", "No workspace linked."]
     },
     "history": {
@@ -342,25 +325,14 @@ const catalog = {
         "system": ["系统通知", "System notice"]
       },
       "allSpeakers": ["全部发言者", "All speakers"],
-      "phaseAccepted": ["已接纳", "Accepted"],
-      "phaseEdited": ["队列记录更新", "Queue record updated"],
-      "phaseConsumed": ["已进入会话处理", "Entered conversation processing"],
-      "phaseClaimed": ["已出队", "Dequeued"],
-      "phaseCanceled": ["已撤销", "Canceled"],
-      "phaseOther": ["{phase}", "{phase}"],
       "earlierVersionMatch": ["编辑前的内容", "Content before editing"],
-      "lastRecorded": ["最后记录：{time}", "Last recorded: {time}"],
       "showVersions": ["版本记录（{count}）", "Version history ({count})"],
-      "hideVersions": ["收起版本记录", "Hide version history"],
       "versions": ["消息版本", "Message versions"],
       "versionMatches": ["命中本次查询", "Matches this search"],
       "sessionLink": PROJECT_HISTORY_SESSION_LINK_COPY,
       "partialPreview": PROJECT_HISTORY_PARTIAL_PREVIEW_COPY,
       "savedReplyFragment": ["这是保存时的回复片段，仅展示截至当时已保存的内容；后续内容未知。", "This saved reply fragment shows only the content recorded at that time. Later content is unknown."],
-      "recordDetails": ["记录详情与前后文", "Record details and context"],
-      "surroundingRecords": ["相邻记录", "Surrounding records"],
       "incompleteReference": ["会话引用未完整保存", "Session reference was not fully saved"],
-      "originalRecord": ["原始记录", "Original record"],
       "imageAlternative": ["图片（原文无替代文字）", "Image (no alternative text in the original)"],
       "openVersion": ["查看此版本原文，{time}", "View this version at {time}"],
       "nextVersions": ["继续读取版本记录", "Load more version records"],
@@ -369,9 +341,7 @@ const catalog = {
       "searching": ["正在查找聊天记录…", "Searching Project chats…"],
       "empty": ["当前查询范围没有可显示的聊天记录。", "No displayable chat was found in this query range."],
       "error": ["聊天记录当前无法读取。", "Project chat history is currently unavailable."],
-      "next": ["继续读取", "Load more"],
       "partial": ["本次只返回部分可读范围。", "Only part of the readable range was returned."],
-      "openSource": ["查看原位置与前后文", "View original context"],
       "limitations": ["查询限制：{value}", "Query limitation: {value}"]
     },
     "memory": {
@@ -416,9 +386,6 @@ const catalog = {
       "usage": ["用量", "Usage"]
     },
     "close": ["关闭", "Close"],
-    "sectionSave": {
-      "note": ["各项分别保存", "Save each section separately"]
-    }
   },
   "tool": {
     "card": {
@@ -545,30 +512,19 @@ const catalog = {
       "partial": ["创建未完整完成，部分内容可能已保存。请先核对现有会话，避免重复创建。","Creation did not fully complete. Some content may have been saved. Check the existing session before creating again."],
       "checked": ["已核对到会话「{name}」。","Found session “{name}”."],
       "unresolved": ["尚未确认可打开的会话；这不表示没有创建。","An openable session has not been confirmed. This does not mean no session was created."],
-      "inputRetained": ["你的名称输入已保留。","Your title has been kept."],
       "recheck": ["重新核对创建结果","Check creation result again"],
       "checking": ["正在核对创建结果…","Checking creation result…"],
       "viewList": ["查看会话列表","View session list"],
       "openExisting": ["打开已核对的会话","Open confirmed session"],
       "details": ["创建结果详情","Creation details"],
       "readFailure": ["未能核对创建结果，请稍后重试。", "The creation result could not be checked. Try again later."],
-      "location": {
-        "": ["新会话工作位置", "New session location"],
-        "default": ["使用项目当前默认", "Use current project default"],
-        "project": ["使用项目内部工作位置", "Use project internal location"],
-        "other": ["指定其它工作区", "Choose another workspace"],
-        "path": ["本会话工作区路径", "Session workspace path"],
-        "note": ["创建空会话不会启动模型；新文件归属仍按项目文件规则处理。", "Creating an empty session does not start a model. File ownership follows the project file rules."]
-      },
       "": ["新建执行会话", "New execution session"],
       "label": ["会话名称", "Session name"],
       "placeholder": ["例如：资料整理", "For example: Research notes"],
       "submit": ["创建","Create"],
       "cancel": cancelCopy,
-      "error": ["无法新建执行会话。请稍后重试。", "Could not create the execution session. Try again shortly."]
     },
     "title": ["执行会话", "Execution sessions"],
-    "description": ["打开后，主会话会保留在中间区域。", "The main session remains in the center while one execution session is open."],
     "empty": ["还没有执行会话", "No execution conversations yet"],
     "open": ["打开执行会话 {name}", "Open execution session {name}"],
     "chat": {
@@ -607,7 +563,6 @@ const catalog = {
     "userMessages": ["用户原话", "Original user messages"],
     "context": ["相关上下文（{count}）", "Related context ({count})"],
     "id": ["消息 {id}", "Message {id}"],
-    "expand": ["展开完整发送内容", "Expand complete sent content"],
     "readError": ["保存记录读取失败。", "The saved record could not be read."],
     "unsupported": ["不支持此通信格式；无法展示完整记录。", "This communication format is unsupported."],
     "unavailable": ["该保存记录当前不可读取。", "This saved record is currently unavailable."],
@@ -648,7 +603,6 @@ const catalog = {
       "unknown": ["原说话者未知", "Unknown original speaker"]
     }
   },
-  "panel": ["Projects", "Projects"],
   "deletion": {
     "confirm": {
       "title": ["永久删除「{name}」？", "Permanently delete “{name}”?"],
@@ -662,9 +616,6 @@ const catalog = {
     },
     "cancel": cancelCopy,
     "refresh": ["刷新删除结果", "Refresh deletion results"],
-    "main": {
-      "options": ["主会话更多", "Main conversation options"]
-    },
     "processing": ["正在确认停止、保存与实际删除结果…", "Confirming stop, save and actual deletion results…"],
     "error": ["尚未确认删除完成，请查看当前结果；不会自动重试。", "Deletion is not confirmed complete. Check the current results; no automatic retry will occur."],
     "project": {
@@ -673,9 +624,6 @@ const catalog = {
     "execution": {
       "open": ["删除执行会话", "Delete execution conversation"]
     }
-  },
-  "icon": {
-    "label": ["打开 Projects", "Open Projects"]
   },
   "p3": {
     "cards": {
@@ -709,9 +657,6 @@ const catalog = {
         "tab": ["看板", "Overview"]
       },
       "bodyRange": ["第 {start}–{end} 字 / 共 {total} 字。","Characters {start}–{end} of {total}."],
-      "deletion": {
-        "summary": ["删除后不可恢复。将删除本项目会话、记忆和项目自有数据；外部工作区与引用原件保留。", "Deletion cannot be undone. This project’s conversations, Memory and owned data will be deleted. External workspaces and referenced originals will be kept."]
-      },
       "draftKept": ["保留原会话草稿", "Original conversation draft is kept"],
       "emptyHint": ["试试放宽查询条件。", "Try broadening your search."],
       "error": ["无法读取聊天记录，请重试。", "Unable to read chat history. Try again."],
@@ -770,7 +715,6 @@ const catalog = {
       "changedBetweenReads": ["文件已变化；当前段落为本次读取，其余段落需重读。","The file changed. This page is from the current read; reread other pages."],
       "clearSearch": ["清除查找", "Clear search"],
       "conversationNotRead": ["尚未取得文件正文。", "File content is not available yet."],
-      "conversationOrigin": ["打开入口：{session}；不表示作者或完成状态。","Opened from {session}; this does not identify authorship or completion."],
       "conversationReadFailed": ["未能读取这份文件", "Could not read this file"],
       "conversationReadFailedHelp": ["未取得正文；文件位置来自原会话。","No content was read. The file location comes from the original conversation."],
       "count": ["{count} 项", "{count} items"],
@@ -923,11 +867,9 @@ const catalog = {
       "help": ["共享记忆的提供与纠正规则", "How shared memories are supplied and corrected"],
       "helpDescription": ["类型只用于组织，不限制手动填写。记忆索引自动提供，正文由工作模型按需读取；项目说明与要求、单会话指令完整提供，分别保存。", "Types organize content and do not restrict manual entries. The memory index is supplied automatically; the working model reads content as needed. Project description and requirements and individual conversation instructions are supplied in full and saved separately."],
       "label": ["背景与记忆", "Background and memory"],
-      "legacyTargets": [" 原范围：{targets}", " Original scope: {targets}"],
       "listError": ["记忆列表暂未取得", "The memory list could not be loaded"],
       "loadingBody": ["正在读取已保存正文…", "Reading saved content…"],
       "loadingList": ["正在读取记忆…", "Reading memories…"],
-      "more": ["更多信息：类型与内容性质", "More: type and content status"],
       "nature": {
         "": ["内容性质", "Content status"],
         "confirmed": ["用户已确认", "User confirmed"],
@@ -988,7 +930,6 @@ const catalog = {
           "file": ["资料 · {path}{locator}", "Material · {path}{locator}"],
           "message": ["旧消息定位（未指定事件版本） · {hostSessionId} / {messageId}", "Legacy message locator (event version unspecified) · {hostSessionId} / {messageId}"],
           "native": ["原会话事件 · {sessionId} / {hostSessionId} · {eventType} #{eventSeq}{body}", "Original conversation event · {sessionId} / {hostSessionId} · {eventType} #{eventSeq}{body}"],
-          "record": ["历史业务来源（已退出） · {recordKind} / {recordId}（旧修订 {revision}，仅可按真实原生定位查原话）", "Historical business source (retired) · {recordKind} / {recordId} (legacy revision {revision}; original text requires its actual native locator)"],
           "settings": ["设置中的明确修改记录 · {changeId}（可能由后续修订保留）", "Explicit settings change record · {changeId} (may be retained by later revisions)"],
           "tool": ["旧工具定位（未指定事件版本） · {hostSessionId} / {toolCallId}", "Legacy tool locator (event version unspecified) · {hostSessionId} / {toolCallId}"]
         },
@@ -1047,12 +988,8 @@ const catalog = {
       "sourcesHeading": ["依据与原件", "Sources and originals"],
       "runtimeUnknown": ["部分会话运行状态未知", "Some session runtime states are unknown"],
       "runtimeUnknownReason": ["尚未取得运行状态", "Runtime state has not been observed"],
-      "collapse": ["收起", "Collapse"],
-      "expandItems": ["展开全部 {count} 项", "Show all {count} items"],
-      "expandRows": ["展开全部 {count} 行", "Show all {count} rows"],
       "empty": ["看板还是空的", "The board is still empty"],
       "emptyHelp": ["在主会话说说目标，它会自动整理", "Tell the main session about your goal so it can organize the board"],
-      "emptyNoStart": ["查看与刷新不会启动任务。", "Viewing or refreshing does not start a task."],
       "entry": ["条目", "Entry"],
       "loading": ["正在读取看板与来源…", "Reading the board and sources…"],
       "navigationUnavailable": ["{label}（查看入口未接入）", "{label} (view entry not connected)"],
@@ -1065,7 +1002,6 @@ const catalog = {
       "readFailed": ["看板读取失败", "Could not read the board"],
       "readRecovery": ["未取得本次看板内容，请刷新后重试。", "The current board content was not obtained. Refresh to try again."],
       "factsRecovery": ["未取得当前项目的信息，可刷新看板重试。", "Current project information was not obtained. Refresh the board to try again."],
-      "runtimeRecovery": ["当前无法确认会话是否正在运行，可刷新看板重试。", "Whether sessions are running is currently unconfirmed. Refresh the board to try again."],
       "readHelp": ["读取于 {time}。各来源分别读取，可能来自不同时刻；看板调整请在主会话讨论。","Read at {time}. Sources are read separately and may be from different times. Discuss board changes in the main conversation."],
       "readHelpLabel": ["看板读取说明", "About reading the board"],
       "readOnly": ["主会话维护 · 只读", "Maintained by main session · Read only"],
@@ -1073,7 +1009,6 @@ const catalog = {
       "refreshingPrevious": ["正在刷新；暂时显示 {time} 读取的内容。", "Refreshing; showing content read at {time}."],
       "refreshFailedPrevious": ["刷新未完成；以下仍为 {time} 读取的内容。", "Refresh did not complete; the content below was read at {time}."],
       "runtimeUnavailable": ["运行来源不可用", "Runtime source unavailable"],
-      "sourceDetails": ["来源内容与读取详情", "Source content and read details"],
       "sourceLabel": ["依据：{label}", "Source: {label}"],
       "sourceNotRead": ["未取得来源内容", "Source content was not obtained"],
       "sourceReadAt": ["来源读取于", "Source read at"],
@@ -1098,7 +1033,6 @@ const catalog = {
       "plannedAt": ["计划时间：", "Planned time: "],
       "manualRequestedAt": ["手动请求时间：", "Manual request time: "],
       "processingStartedAt": ["开始处理时间：", "Processing started at: "],
-      "readOnly": ["在定时管理中修改启停设置。", "Change enabled status in schedule management."],
       "remove": ["移除设置", "Remove settings"],
       "run": ["现在运行", "Run now"],
       "save": saveCopy,
@@ -1108,80 +1042,43 @@ const catalog = {
     "settings": {
       "cancel": cancelCopy,
       "draft": {
-        "cancel": cancelEditingCopy,
         "description": ["还有未保存的修改。放弃这些修改并继续？", "Discard unsaved changes and continue?"],
         "discard": discardChangesCopy,
-        "editing": editingCopy,
         "title": unsavedChangesTitleCopy,
-        "unsaved": unsavedCopy
       },
       "execution": {
-        "back": ["返回该会话的聊天与模型入口", "Return to this conversation and model control"],
         "description": ["位置与指令", "Location and instructions"],
         "loading": ["正在读取所选会话实际位置…", "Loading the selected conversation location…"],
-        "location": ["这个已创建会话的实际工作位置", "Actual location of this existing conversation"],
-        "scope": ["下面的位置、模型入口和持续指令都属于所选会话。", "The location, model control and persistent instructions below belong to the selected conversation."],
         "select": ["正在查看哪个会话", "Conversation to view"],
         "selectLabel": ["会话指令目标", "Conversation instruction target"],
-        "title": ["指定执行会话", "Selected execution conversation"],
-        "unavailable": ["会话不可用", "Conversation unavailable"],
         "unreadable": ["当前不可读", "Currently unreadable"],
-        "viewOnly": ["切换上方对象只查看，不切换工作位置。", "Changing the selection only changes this view, not the working location."]
       },
       "general": {
         "description": ["模型与默认工作区", "Model and default workspace"]
       },
-      "locations": {
-        "default": ["以后新建会话的默认位置", "Default location for new conversations"],
-        "description": ["默认位置在“常规”中维护。修改默认不会移动现有文件或切换已有会话；如需在其它位置工作，可在新建会话时选择位置。", "Manage the default in General. Changing it does not move files or change existing conversations. Choose another location when creating a conversation to work elsewhere."],
-        "owned": ["项目自有目录", "Owned project directory"],
-        "title": ["项目目录与新建默认（对照）", "Project directory and new conversation default"]
-      },
       "main": {
-        "current": ["当前对象", "Current selection"],
-        "description": ["「{name}」的主会话，与聊天输入区使用同一份模型配置。", "The main conversation for “{name}” uses the same model configuration as the chat input."],
-        "environment": ["查看主会话位置与指令", "View main conversation location and instructions"],
         "openModel": ["进入主会话模型入口", "Open main conversation model control"],
-        "title": ["当前主会话", "Current main conversation"]
       },
       "memory": {
         "description": ["项目说明与要求、共享记忆", "Project description and requirements, and shared memory"]
       },
       "model": {
-        "help": {
-          "description": ["选择时也会更新 DSH 默认模型；已创建的项目主会话和执行会话各自保留选择。新执行会话优先使用项目的新建默认，未设置时使用创建当时的 DSH 默认模型。", "Selection also updates the DSH default model. Existing main and execution conversations keep their own selections. New execution conversations use the project default, or the DSH default at creation when none is set."],
-          "title": ["当前会话与新建默认", "Current conversation and new conversation defaults"]
-        },
         "unknown": ["模型未知，尚未就绪。", "Model unknown; not ready."]
       },
       "name": {
-        "description": ["在项目列表与主会话中辨认这个项目。", "Identify this project in the list and main conversation."],
-        "edit": ["编辑项目名称", "Edit project name"],
         "label": ["项目名称", "Project name"],
-        "save": ["保存项目名称", "Save project name"]
-      },
-      "overview": {
-        "help": {
-          "description": ["整体目标、规划、进展和重要问题由主会话维护在项目看板。这里不保存另一份目标。", "The main conversation maintains goals, plans, progress and key issues on the project board. This page does not save a second set of goals."],
-          "title": ["项目整体说明在哪里维护？", "Where is the project overview maintained?"]
-        }
       },
       "requirements": {
         "open": ["查看项目说明与要求", "View project description and requirements"],
-        "related": ["同时使用项目说明与要求，二者分别保存。", "Project description and requirements also apply. Save each separately."]
       },
       "saving": ["保存中…", "Saving…"],
       "usage": {
         "description": ["Token 用量与范围", "Token usage and scope"]
       },
       "workspace": {
-        "description": ["只影响之后新建会话；已有会话与文件保留原位置。", "Applies to new conversations only. Existing conversations and files stay in place."],
-        "edit": ["编辑默认工作区", "Edit default workspace"],
         "internal": ["项目内部工作位置", "Internal project location"],
-        "path": workspacePathCopy,
         "pathLabel": ["默认工作区路径", "Default workspace path"],
         "placeholder": ["留空使用项目内部工作位置", "Leave blank to use the internal project location"],
-        "save": ["保存默认工作区", "Save default workspace"],
         "title": ["默认工作区", "Default workspace"]
       }
     },
@@ -1239,13 +1136,11 @@ const catalog = {
     "common": {
       "currentlyUnavailable": ["（当前不可用）"," (currently unavailable)"],
       "hide": ["收起","Hide"],
-      "temporarilyUnreadableSuffix": [" · 暂时无法读取"," · Cannot read right now"],
       "rename": ["改名","Rename"],
       "refresh": ["刷新","Refresh"],
       "unknown": ["未知","Unknown"],
       "punctuationTemplate1": ["（{value}）"," ({value})"],
       "colon": ["：",": "],
-      "punctuationTemplate2": ["{value}：{value1}","{value}: {value1}"],
       "listSeparator": ["、",", "],
       "punctuationTemplate3": ["）。",")."],
       "period": ["。","."],
@@ -1253,7 +1148,6 @@ const catalog = {
       "semicolon": ["；","; "],
       "punctuationTemplate4": ["{value}（{value1}{value2}）","{value} ({value1}{value2})"],
       "punctuationTemplate5": ["Cron：{value}（{value1}）","Cron: {value} ({value1})"],
-      "punctuationTemplate6": ["{value}{value1}。{value2}","{value} {value1}. {value2}"],
       "sentenceBoundary": [""," "]
     },
     "settings": {
@@ -1268,7 +1162,6 @@ const catalog = {
         "executionModel": ["新执行会话","New execution sessions"],
         "executionModelScope": ["仅用于新执行会话","Applies to new execution sessions"],
         "workspaceHelp": ["留空使用项目目录；仅用于新会话。","Leave blank to use the project directory. Applies to new conversations."],
-        "autosave": ["修改后自动保存","Changes save automatically"],
         "saved": ["已保存","Saved"],
         "retry": ["重试保存","Retry save"],
         "location": ["实际工作位置","Working directory"],
@@ -1280,7 +1173,6 @@ const catalog = {
       },
       "workspace": {
         "checked": ["当前已保存工作区：{value}；输入内容仍未保存。","Saved workspace: {value}. Your current input is still unsaved."],
-        "saved": ["默认工作区已保存；只供之后新建会话采用。本次没有启动了解或工作，已有会话与文件保留原位置。","Default workspace saved for conversations created from now on. This did not start any exploration or work. Existing conversations and files remain in their original locations."],
         "conflict": ["项目已被其它窗口修改。当前默认工作区：{value}；你的输入已保留，请核对后重新保存。","Another window has modified this project. Current default workspace: {value}. Your input has been kept. Please review it and save again."],
         "saveUnconfirmed": ["默认工作区保存结果未确认，内容可能已更新；你的输入已保留，请刷新核对。","The default workspace save result is unconfirmed; it may have been updated. Your input has been kept. Refresh to check."],
         "saveFailed": ["默认工作区保存失败，未报告成功。","Failed to save the default workspace. Success was not reported."]
@@ -1288,7 +1180,6 @@ const catalog = {
       "name": {
         "checked": ["当前已保存名称：{value}；输入内容仍未保存。","Saved name: {value}. Your current input is still unsaved."],
         "required": ["项目名称不能为空。","Project name cannot be empty."],
-        "saved": ["项目名称已保存。","Project name saved."],
         "submittedSaved": ["提交的项目名称已保存；之后输入的名称仍未保存。","The submitted project name was saved. Changes entered afterward are still unsaved."],
         "conflict": ["项目已被其它窗口修改。当前名称：「{value}」；你的输入已保留，请核对后重新保存。","Another window has modified this project. Current name: “{value}”. Your input has been kept. Please review it and save again."],
         "saveUnconfirmed": ["项目名称保存结果未确认，内容可能已更新；你的输入已保留，请刷新核对。","The project name save result is unconfirmed; it may have been updated. Your input has been kept. Refresh to check."],
@@ -1306,13 +1197,9 @@ const catalog = {
         "saveFailed": ["本次保存未完成，当前选择已保留。请先刷新核对已保存配置。", "This save did not complete. Your selection is retained. Refresh and check the saved configuration first."],
         "inheritDsh": ["沿用 DSH 默认","Use DSH defaults"],
         "resultWrongProject": ["返回配置不属于当前项目。","The returned configuration does not belong to the current project."],
-        "saved": ["已保存新执行会话默认；之后新建时采用，已有会话继续使用各自配置。","Defaults for new execution conversations saved. They apply to conversations created from now on. Existing conversations keep their own configurations."],
         "submittedSaved": ["提交的默认配置已保存；之后的选择仍未保存。","The submitted default configuration was saved. Selections made afterward are still unsaved."],
         "conflict": ["默认配置已被修改；当前已保存值在下方，你的选择已保留，请核对后重新保存。","The default configuration has changed. The current saved values are shown below. Your selections have been kept. Please review them and save again."],
-        "title": ["新执行会话默认模型","Default model for new execution conversations"],
-        "scope": ["只作用于本项目之后新建的执行会话；已有会话保留各自配置。","Applies only to execution conversations created in this project from now on. Existing conversations keep their own configurations."],
         "edit": ["编辑新建默认模型","Edit default model for new conversations"],
-        "inheritHelp": ["未设置时沿用 DSH 的既有默认；保存和刷新不会启动模型。","When unset, the existing DSH defaults apply. Saving and refreshing do not start a model."],
         "catalogUnavailable": ["模型目录当前不可用","Model catalog is currently unavailable"],
         "savedUnavailable": ["已保存默认当前不可用","Saved defaults are currently unavailable"],
         "savedLabel": ["当前已保存的新建默认","Currently saved defaults for new conversations"],
@@ -1322,7 +1209,6 @@ const catalog = {
         "reasoning": ["思考强度","Reasoning effort"],
         "inheritModel": ["沿模型自身默认","Use model defaults"],
         "unsupportedSuffix": ["（当前不支持）"," (currently unsupported)"],
-        "save": ["保存执行默认","Save execution defaults"],
         "refresh": ["刷新模型目录与配置","Refresh model catalog and configuration"]
       },
       "savedRevisionPrefix": ["当前已保存（修订","Currently saved (revision "],
@@ -1331,27 +1217,20 @@ const catalog = {
         "saveUnconfirmed": ["本次{value}指令保存结果尚未确认，当前输入已保留。请重新读取并核对已保存内容。", "The result of saving {value} instructions is unconfirmed. Your input is retained. Reload and check the saved content."],
         "timing": ["之后准备的请求会带上已保存要求；已经发出的请求不改写。","Requests prepared from now on will include the saved requirements. Requests already sent will not be rewritten."],
         "wrongScope": ["指令不属于当前项目或会话。","The instructions do not belong to the current project or conversation."],
-        "readFailed": ["{value}指令读取失败：","Failed to load {value} instructions: "],
         "notSaved": ["未保存{value}指令：","{value} instructions were not saved: "],
         "conflict": ["{value}指令已被修改；当前已保存正文在下方，你的输入已保留，请核对后重新保存。","{value} instructions have changed. The current saved text is shown below. Your input has been kept. Please review it and save again."],
-        "clearedPrefix": ["已清空","Cleared"],
-        "conversationPersistent": ["本会话持续指令","persistent instructions for this conversation"],
         "submittedSaved": ["提交的{value}指令已保存；之后输入的正文仍未保存。","The submitted {value} instructions were saved. Text entered afterward is still unsaved."],
         "conversationTitle": ["会话指令","Conversation instructions"],
         "conversationLabel": ["单会话持续指令","Instructions for a single conversation"],
         "projectDescription": ["介绍项目用途、目标，以及主会话与执行会话共同遵守的要求。","Describe the project’s purpose, goals, and requirements shared by its main and execution conversations."],
         "conversationDescription": ["补充「{value}」的具体分工和要求。","Add specific responsibilities and requirements for “{value}”."],
-        "editShared": ["编辑项目说明与要求","Edit project description and requirements"],
-        "editConversation": ["编辑会话指令","Edit conversation instructions"],
         "savedLabel": ["当前已保存的{value}指令","Currently saved {value} instructions"],
         "projectEmpty": ["当前没有保存项目说明与要求。","No project description and requirements are currently saved."],
         "conversationEmpty": ["这个会话当前没有保存单独指令。","No separate instructions are currently saved for this conversation."],
-        "textNotLoaded": ["当前正文尚未取得。","The current text has not been retrieved yet."],
         "projectField": projectInstructionsCopy,
         "conversationField": ["本会话指令","Instructions for this conversation"],
         "saveProject": ["保存项目说明与要求","Save project description and requirements"],
         "saveConversation": ["保存会话指令","Save conversation instructions"],
-        "clearSave": ["清空并保存","Clear and save"],
         "reloadProject": ["重新读取项目说明与要求","Reload project description and requirements"],
         "reloadConversation": ["重新读取会话指令","Reload conversation instructions"],
         "scopeTitle": ["作用范围与生效方式","Scope and when changes apply"],
@@ -1367,7 +1246,6 @@ const catalog = {
       "conversationConnectionUnavailable": ["当前无法接入项目会话","The project conversation is unavailable"],
       "conversationConnectionRecovery": ["此处暂时无法输入。请保留未发送的内容，再返回项目列表重新打开；这不会自动重放或续跑任务。","Input is unavailable here. Keep any unsent content, then return to the project list and reopen the project. Tasks will not be replayed or resumed automatically."],
       "errorDetails": ["查看完整错误详情","View full error details"],
-      "conversationConnectionFailed": ["项目会话接入失败：{value}","Could not connect the project session: {value}"],
       "lifecycleResults": ["项目生命周期实际结果","Actual project lifecycle results"],
       "lifecycleOperationPrefix": ["本次处理：","This operation: "],
       "lifecycleCheckSchedules": ["检查定时设置","Check schedule settings"],
@@ -1407,7 +1285,6 @@ const catalog = {
       "archiveExecution": ["归档执行会话","Archive execution session"],
       "executionModelUnknownReadOnly": ["执行会话模型未知，尚未就绪；当前聊天只读。","The execution session model is unknown and not ready; this chat is read-only."],
       "processingExecution": ["正在处理该执行会话，请等待实际结果…","Processing this execution session. Please wait for the actual result…"],
-      "originalPanelLeft": ["原项目面板已离开。","The original project panel is no longer active."]
     },
     "schedule": {
       "oneTimeDelayDurationSummary": ["延后一次：{amount} {unit}（{timeZone}）","One-time delay: {amount} {unit} ({timeZone})"],
@@ -1524,7 +1401,6 @@ const catalog = {
       "unstartedInputCancelled": ["尚未开始的输入已取消","Input that had not started was cancelled"],
       "turnEnded": ["本轮已结束；任务结果请查看原会话","This turn has ended; check the original session for the task outcome"],
       "originalTargetUnavailable": ["原目标当前不可用","The original target is currently unavailable"],
-      "targetAndSaveExplanation": ["目标来自当前可管理会话。保存不会立即调用模型。","Targets come from the sessions you can currently manage. Saving does not immediately call the model."],
       "sessionPrefix": ["所属会话：","Session: "],
       "sessionUnchangedSuffix": ["。编辑不会更换所属会话。",". Editing does not change the associated session."],
       "name": ["计划名称","Schedule name"],
@@ -1590,8 +1466,6 @@ const catalog = {
       "updatedElsewhere": ["计划已在其他位置更新，请刷新后再编辑。","The schedule was updated elsewhere. Refresh before editing again."],
       "archivedFragment": ["，已归档",", archived"],
       "specificDateTimeSummary": ["指定日期和时间：{value} {value1}（{value2}）","Specific date and time: {value} {value1} ({value2})"],
-      "oneTimeDelaySummary": ["延后一次：{value} 秒（{value1}）","One-time delay: {value} seconds ({value1})"],
-      "fixedIntervalSummary": ["固定间隔：每 {value} 秒（{value1}）","Fixed interval: every {value} seconds ({value1})"],
       "dailySummary": ["每天 {value}（{value1}）","Daily at {value} ({value1})"],
       "weeklySummary": ["每周 {value} {value1}（{value2}）","Weekly on {value} at {value1} ({value2})"],
       "originalEvent": ["原始事件 {value} · {value1}","Original event {value} · {value1}"],
@@ -1636,48 +1510,14 @@ const catalog = {
       "partiallyAvailable": ["部分用量可得","Some usage available"],
       "reported": ["已报告用量","Reported usage"],
       "scopePrefix": ["当前范围：","Current scope: "],
-      "selectedSession": ["所选会话","Selected session"],
       "projectSources": ["整个项目","Entire project"],
-      "selectedModel": ["所选模型","Selected model"],
       "rangeTo": ["至"," to "],
       "endExclusiveSuffix": ["（不含结束时刻）"," (end exclusive)"],
-      "readCountPrefix": ["已读取","Read "],
-      "nativeSourcesReportedTurns": ["个原生来源； 有已报告用量"," native sources; usage reported for "],
-      "reportedTurnsMissingTurns": ["轮；仍有缺报"," turns; reports still missing for "],
-      "missingTurnsMissingSources": ["轮（可重叠）； 缺失来源"," turns (may overlap); missing sources: "],
-      "unknownTurnCountSuffix": ["个（轮次数未知）。"," (turn count unknown)."],
-      "auxiliaryAvailablePrefix": ["辅助压缩记录：用量可得","Auxiliary compaction records: usage available for "],
-      "auxiliaryMissingFragment": ["次； 缺报"," requests; missing reports for "],
-      "auxiliaryUnknownConsumptionSuffix": ["次（是否产生消耗未知）。"," requests (whether usage occurred is unknown)."],
-      "observedTimePrefix": ["已观察的轮次结束或辅助请求报告时间：","Observed turn end or auxiliary request reporting times: "],
-      "noAttributableEndTime": ["暂无可归属的结束时间","No attributable end time available"],
-      "timeRange": ["{value} 至 {value1}","{value} to {value1}"],
-      "costUnknown": ["费用：未知。","Cost: unknown."],
       "bySessionSource": ["按会话","By conversation"],
       "byRequestSource": ["按请求来源","By request source"],
       "byModel": ["按模型","By model"],
       "byUtcDate": ["按日期（UTC）","By date (UTC)"],
-      "scopeAndMissingSources": ["统计范围与缺失来源","Scope and missing sources"],
-      "availableRecordsCaveat": ["本次未发现不可读会话或缺失轮次；这仅表示当前记录可得，不证明提供方报告覆盖账户的所有消耗。","No unreadable sessions or missing turns were found in this query. This only means the current records are available; it does not prove that provider reports cover all account usage."],
-      "partialReportingExplanation": ["分类显示“部分”时，仅汇总已报告该分类的请求；同一轮的已报小计和缺报同时保留；“未知”不等于零。来源不全时，各模型和日期也不能视为完整统计；未知模型或结束时间单列，不分摊。思考属于输出的一部分。","When a category shows “partial,” only requests that reported that category are totaled. Reported subtotals and missing reports from the same turn are both retained; “unknown” does not mean zero. With incomplete sources, model and date totals are also incomplete. Unknown models or end times are listed separately, without allocation. Reasoning is part of output."],
-      "sourceReferenceSuffix": ["：来源与累计参考",": sources and cumulative reference"],
-      "sourcePrefix": ["来源：","Source: "],
-      "currentSessionSnapshot": ["当前会话只读快照","Read-only snapshot of the current session"],
-      "historicalSessionSnapshot": ["历史会话只读快照","Read-only snapshot of a historical session"],
       "unreadable": ["不可读取","Cannot be read"],
-      "readAtFragment": ["； 读取时间：","; read at: "],
-      "latestEventFragment": ["；最新事件：","; latest event: "],
-      "unknownOrNoRecord": ["未知或暂无记录","Unknown or no record yet"],
-      "excludedCountPrefix": ["。 已排除",". Excluded "],
-      "inheritedRecordsSuffix": ["条继承记录。"," inherited records."],
-      "childNativeIdentityPrefix": ["子Agent原生身份：","Subagent native identity: "],
-      "directParentSourceFragment": ["；直接父来源：","; direct parent source: "],
-      "rootCarrierFragment": ["；根承载：","; root carrier: "],
-      "createdAtFragment": ["；创建时间：","; created at: "],
-      "childAttributionSuffix": ["。此来源归入原逻辑会话，不是新增Project会话。",". This source belongs to the original logical session; it is not an additional Project session."],
-      "nativeCumulativeUncachedPrefix": ["原生整个会话累计参考：已记录未缓存输入","Native whole-session cumulative reference: recorded uncached input "],
-      "nativeCumulativeOutputFragment": ["， 已记录输出",", recorded output "],
-      "nativeCumulativeCaveat": ["。 此参考只含原生助手累计（包括继承历史），不含辅助压缩，未按模型或时间筛选，不加入上述合计。 原生累计不保留缓存缺报与零的区别，因此不据此展示缓存总量或费用。",". This reference includes only native assistant cumulative totals (including inherited history), excludes auxiliary compaction, is not filtered by model or time, and is not added to the totals above. Native cumulative totals do not distinguish missing cache reports from zero, so they are not used to display cache totals or costs."],
       "totalTokens": ["Token 合计","Total tokens"],
       "uncachedInput": ["未缓存输入","Uncached input"],
       "cacheWrite": ["缓存写入","Cache write"],
@@ -1740,6 +1580,29 @@ const catalog = {
     "projectMenu": ["项目「{name}」的操作", "Actions for project {name}"],
     "projectNameRequired": ["请输入项目名称。", "Enter a project name."],
     "projectListPrevious": ["项目列表未能刷新；仍保留此前已读取的结果，当前列表可能已变化。", "The project list could not be refreshed. Previously read results are retained; the current list may have changed."]
+  },
+  "controller": {
+    "sourceNoNavigationTarget": ["这条来源没有可定位的原会话坐标；仍可读取原话。", "This source has no navigable conversation location; the original text can still be read."],
+    "carrierChanged": ["原聊天载体已变化；请重新读取来源后定位。", "The original conversation carrier has changed; reread the source before locating it."],
+    "projectDeletingSourceUnavailable": ["项目正在删除或已删除，来源不可用。", "The project is being deleted or has been deleted; sources are unavailable."],
+    "sourceUnreadable": ["来源当前不可读。", "The source is currently unreadable."],
+    "sourcePartialPreview": ["仅显示有限原文；完整正文请使用来源分页入口。", "Only a limited excerpt is shown; use the source pagination entry for the full text."],
+    "historyPartialDeleted": ["部分来源会话正在删除或已删除，原聊天不可读取。", "Some source conversations are being deleted or have been deleted and cannot be read."],
+    "libraryOpenUrlDirectly": ["网页请使用原网页链接打开。", "Open web pages using their original URL link."],
+    "libraryNativeOpenUnsupported": ["当前宿主不支持本机打开；仍可读取实际文件预览。", "This host does not support opening local files natively; you can still read the file preview."],
+    "projectDeletingOnlyResults": ["项目正在删除或已删除，只能查看处理结果。", "The project is being deleted or has been deleted; only deletion results can be viewed."],
+    "mainSessionUnavailable": ["项目主会话来源已不可用。", "The project main conversation source is unavailable."]
+  },
+  "memory.diagnostics": {
+    "title": ["后台状态提醒", "Background status notice"],
+    "quarantined": ["共享记忆后台有 {count} 个批次因连续失败已隔离。", "{count} background memory batch(es) were quarantined after repeated failures."],
+    "latestError": ["最近错误：{error}", "Latest error: {error}"],
+    "memoryBotFailed": ["共享记忆后台上次整理失败。", "The background memory bot failed on its last run."],
+    "sessionManagerFailed": ["会话管理后台上次运行失败。", "The background session manager failed on its last run."],
+    "watchDisconnected": ["共享记忆实时更新流已断开，当前显示的内容可能已过期。请刷新或重新打开项目以恢复实时更新。", "The live memory update stream disconnected; displayed content may be out of date. Refresh or reopen this project to restore live updates."],
+    "retryButton": ["重试记忆整理", "Retry Memory Bot"],
+    "retrying": ["正在重试…", "Retrying…"],
+    "retryFailed": ["重试记忆整理失败：{error}", "Could not retry Memory Bot: {error}"]
   }
 } as const;
 

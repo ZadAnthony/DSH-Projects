@@ -25,6 +25,8 @@ export async function readMemoryBotState(projectDirectory: string, projectId: st
 
 function normalizeMemoryBotState(value: MemoryBotState): MemoryBotState {
   if (value.version !== 2 || !Array.isArray(value.processed) || !Array.isArray(value.requests)) throw new Error('记忆批处理状态格式不可读。')
+  if (value.skippedCuts !== undefined && !Array.isArray(value.skippedCuts)) throw new Error('记忆批处理状态格式不可读。')
+  if (value.quarantinedBatches !== undefined && !Array.isArray(value.quarantinedBatches)) throw new Error('记忆批处理状态格式不可读。')
   const state = structuredClone(value)
   if (!Array.isArray(state.pendingBatches)) state.pendingBatches = state.frozen === undefined ? [] : [state.frozen]
   if (new Set(state.pendingBatches.map(batch => batch.batchId)).size !== state.pendingBatches.length) throw new Error('记忆批次标识重复。')

@@ -23,12 +23,12 @@ export function createMemoryIndexRepresentation(projectId: string, current: Memo
     if (!enabled || !expected || !full) return
     const matches = history.filter(({ message, origin }) => message.role === 'user' && message.id !== undefined
       && message.currentBlock?.producer === expected.producer && message.currentBlock.key === expected.key
-      && !(origin.kind === 'literal' && origin.history !== undefined) && isDeepStrictEqual(message.source, full.source))
-    const item = matches[0]
-    if (matches.length !== 1 || item === undefined || item.message.role !== 'user') return
+      && !(origin.kind === 'literal' && origin.history !== undefined))
+    const item = matches.at(-1)
+    if (item === undefined || item.message.role !== 'user') return
     const message = item.message
     if (message.id === undefined) return
-    return isDeepStrictEqual(message.content, full.content) ? { ...message, id: message.id } : undefined
+    return isDeepStrictEqual(message.source, full.source) && isDeepStrictEqual(message.content, full.content) ? { ...message, id: message.id } : undefined
   }
   return {
     recognizes(history: readonly RequestCandidateMessage[]): boolean { return candidate(history) !== undefined },

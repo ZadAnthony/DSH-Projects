@@ -10,7 +10,7 @@ export interface ProjectWorkToolPorts {
   /** 真实caller核对和项目已接纳操作边界均由runtime提供，不接受模型传项目身份。 */
   run<T>(exec: ToolRunContext, toolName: string, action: (scope: WorkToolScope) => Promise<T>): Promise<T>
   updateName(projectId: string, name: string, expectedRevision: number): Promise<ProjectUpdateResult>
-  queryUsage(query: ProjectUsageQuery): Promise<ProjectUsageResult>
+  queryUsage(query: ProjectUsageQuery, signal?: AbortSignal): Promise<ProjectUsageResult>
 }
 interface RenameArgs { readonly name: string; readonly expected_revision: number }
 interface UsageArgs { readonly session_id?: string; readonly model?: ProjectUsageQuery['model']; readonly from?: number; readonly to?: number }
@@ -20,10 +20,10 @@ export function installProjectWorkTools(agent: Agent, ports: ProjectWorkToolPort
   try {
     if (installationRole === 'main') disposers.push(agent.ctx.tools.register(strictTool(defineTool({
       name: 'project_rename',
-      description: 'Main session only: rename this Project using `expected_revision` from `project_read`. Reread on conflict instead of forcing stale updates.',
+      description: 'Main only: rename Project with `expected_revision` from `project_read`; reread on conflict.',
       parameters: {
-        name: { type: 'string', required: true, description: 'Non-empty Project name.' },
-        expected_revision: { type: 'integer', required: true, description: 'Current project.revision from project_read.' },
+        name: { type: 'string', required: true },
+        expected_revision: { type: 'integer', required: true },
       }, output: jsonOutputSpec(),
       execute: async (input, exec) => {
         const args = input as RenameArgs
@@ -37,18 +37,19 @@ export function installProjectWorkTools(agent: Agent, ports: ProjectWorkToolPort
     }))))
     disposers.push(agent.ctx.tools.register(strictTool(defineTool({
       name: 'project_usage',
-      description: 'Read reported token/cost usage for this Project without waking any Agent (omitted filters cover the Project). Preserve missing/unknown fields and attribution.',
+      description: 'Read Project token/cost usage without waking Agents (omit filters for whole Project).',
       parameters: {
-        session_id: { type: 'string', description: 'Optional logical Project session id (not host carrier id).' },
-        model: { description: 'Optional provider/model route or "unattributed".', oneOf: [
+        session_id: { type: 'string', description: 'Logical session id.' },
+        model: { oneOf: [
           { type: 'object', additionalProperties: false, properties: {
             provider: { type: 'string', required: true }, model: { type: 'string', required: true },
           } },
           { type: 'string', enum: ['unattributed'] },
         ] },
-        from: { type: 'integer', description: 'Inclusive Unix ms (report/end time).' },
+        from: { type: 'integer', description: 'Inclusive Unix ms.' },
         to: { type: 'integer', description: 'Exclusive Unix ms.' },
       }, output: jsonOutputSpec(),
+      isConcurrencySafe: () => true,
       execute: async (input, exec) => {
         const args = input as UsageArgs
         return ports.run(exec, 'project_usage', async scope => {
@@ -58,7 +59,7 @@ export function installProjectWorkTools(agent: Agent, ports: ProjectWorkToolPort
             ...(args.session_id === undefined ? {} : { sessionId: args.session_id }),
             ...(args.model === undefined ? {} : { model: args.model }),
             ...(args.from === undefined ? {} : { from: args.from }), ...(args.to === undefined ? {} : { to: args.to }),
-          }))
+          }, exec.signal))
         })
       },
     }))))

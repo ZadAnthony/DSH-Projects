@@ -1,6 +1,6 @@
 /** One catalogue for saved read values, visible blocks and exact reusable sources. */
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
-import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/surface'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
+import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session'
 import type { RetainedNativePrefix } from '../sources/source-reader.ts'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { communicationDirectoryEvents, messagesOf, recipientRecordMayMatch } from './directory.ts'

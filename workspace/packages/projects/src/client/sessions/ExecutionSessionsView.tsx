@@ -1,20 +1,17 @@
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { flushSync } from "react-dom";
-import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import type { PropsLocale } from "@deepseek-ai/dsh-client-ui-slots/client";
 import {
   ActionMenu,
   Button,
   EmptyState,
-  ErrorState,
-  IconChevronDownOutlineRegular,
   IconChevronLeftOutlineRegular,
   IconPlusOutlineRegular,
   IconProjectAddOutlineRegular,
   Input,
+  isElementFocusable,
   ListRow,
-  Menu,
-  SegmentedTabs,
   StateDot,
+  StatusSegmentedTabs,
   Tooltip,
 } from "../ui/index.ts";
 import { formatUiDate } from "../ui/date-format.ts";
@@ -24,188 +21,25 @@ import type {
   ProjectSessionDeletionResult,
   ProjectSessionRecord,
 } from "../../public-types.ts";
+import {
+  ExecutionCreationNotice,
+  checkedExecutionCreation,
+  creationError,
+  type ExecutionCreationIssue,
+} from "./ExecutionCreationNotice.tsx";
+import { ExecutionSessionSelector } from "./ExecutionSessionSelector.tsx";
+
+export {
+  ExecutionCreationNotice,
+  ExecutionSessionSelector,
+  checkedExecutionCreation,
+  creationError,
+  type ExecutionCreationIssue,
+};
 
 type Translate = PropsLocale<"projects">["t"];
 
-export interface ExecutionCreationIssue {
-  readonly message: string;
-  readonly code?: string;
-  readonly details?: unknown;
-  readonly partial: boolean;
-  readonly sessionId?: string;
-  readonly carrierId?: string;
-  readonly checking?: boolean;
-  readonly checkedDetail?: ProjectDetail;
-  readonly readError?: string;
-  readonly submittedTitle?: string;
-}
-
-export function creationError(
-  error: unknown,
-): Pick<ExecutionCreationIssue, "message" | "code" | "details"> {
-  const value =
-    error !== null && typeof error === "object"
-      ? (error as { message?: unknown; code?: unknown; details?: unknown })
-      : undefined;
-  return {
-    message: typeof value?.message === "string" ? value.message : String(error),
-    ...(typeof value?.code === "string" ? { code: value.code } : {}),
-    ...(value?.details === undefined ? {} : { details: value.details }),
-  };
-}
-
-/** Exact confirmed membership permits an explicit open attempt; it does not prove full journal readability. */
-function checkedExecutionCreation(
-  issue: ExecutionCreationIssue,
-): ProjectSessionRecord | undefined {
-  const detail = issue.checkedDetail;
-  const session = detail?.sessions.find(
-    (row) => row.id === issue.sessionId && row.role === "execution",
-  );
-  if (
-    detail === undefined ||
-    session === undefined ||
-    session.hostSessionId.trim() === "" ||
-    (issue.carrierId !== undefined &&
-      session.hostSessionId !== issue.carrierId) ||
-    detail.project.sourceLifecycle !== undefined ||
-    detail.unavailableSources.some(
-      (row) => row.hostSessionId === session.hostSessionId,
-    )
-  )
-    return undefined;
-  const carrier = session.carriers?.find(
-    (row) => row.isCurrent && row.hostSessionId === session.hostSessionId,
-  );
-  return carrier?.sourceKind === "available" &&
-    carrier.sessionCreatedAt !== undefined
-    ? session
-    : undefined;
-}
-
-export function ExecutionCreationNotice({
-  issue,
-  t,
-  busy,
-  previous,
-  retainedIssue,
-  onCheck,
-  onViewList,
-  onOpen,
-  onStartAnother,
-}: {
-  readonly issue: ExecutionCreationIssue;
-  readonly t: Translate;
-  readonly busy: boolean;
-  readonly previous?: boolean;
-  readonly retainedIssue?: ExecutionCreationIssue;
-  readonly onStartAnother?: () => void;
-  readonly onCheck: () => void;
-  readonly onViewList: () => void;
-  readonly onOpen: (detail: ProjectDetail, session: ProjectSessionRecord) => void;
-}): ReactNode {
-  const session = checkedExecutionCreation(issue);
-  return (
-    <ErrorState
-      inline
-      title={t("sessions.new.failure")}
-      description={
-        previous
-          ? t("sessions.new.anotherWarning")
-          : issue.partial
-            ? t("sessions.new.partial")
-            : t("sessions.new.failureHelp")
-      }
-      diagnostic={{
-        label: t("sessions.new.details"),
-        content: JSON.stringify(
-          {
-            message: issue.message,
-            code: issue.code,
-            details: issue.details,
-            readError: issue.readError,
-            previous:
-              retainedIssue === undefined
-                ? undefined
-                : {
-                    message: retainedIssue.message,
-                    code: retainedIssue.code,
-                    details: retainedIssue.details,
-                  },
-          },
-          null,
-          2,
-        ),
-      }}
-    >
-      {issue.partial && (
-        <>
-          <p role="status">
-            {issue.checking
-              ? t("sessions.new.checking")
-              : session === undefined
-                ? t("sessions.new.unresolved")
-                : t("sessions.new.checked", { name: session.title })}
-          </p>
-          {issue.readError !== undefined && <p>{t("sessions.new.readFailure")}</p>}
-          <div className="dsh-projects__form-actions">
-            <Button
-              variant="outline"
-              size="sm"
-              type="button"
-              disabled={busy || issue.checking}
-              onClick={onCheck}
-            >
-              {t("sessions.new.recheck")}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              type="button"
-              disabled={busy || issue.checking}
-              onClick={onViewList}
-            >
-              {t("sessions.new.viewList")}
-            </Button>
-            {onStartAnother !== undefined && (
-              <Button
-                variant="outline"
-                size="sm"
-                type="button"
-                disabled={busy || issue.checking}
-                onClick={onStartAnother}
-              >
-                {t("sessions.new.startAnother")}
-              </Button>
-            )}
-            {session !== undefined && (
-              <Button
-                variant="primary"
-                size="sm"
-                type="button"
-                disabled={busy || issue.checking}
-                onClick={() => onOpen(issue.checkedDetail!, session)}
-              >
-                {t("sessions.new.openExisting")}
-              </Button>
-            )}
-          </div>
-        </>
-      )}
-      {issue.submittedTitle !== undefined && <p>{issue.submittedTitle}</p>}
-      {retainedIssue !== undefined && (
-        <div role="status">
-          <p>{t("sessions.new.anotherWarning")}</p>
-          {retainedIssue.submittedTitle !== undefined && (
-            <p>{retainedIssue.submittedTitle}</p>
-          )}
-        </div>
-      )}
-    </ErrorState>
-  );
-}
-
-function CreateExecutionSessionForm({
+export function CreateExecutionSessionForm({
   t,
   busy,
   title,
@@ -227,12 +61,7 @@ function CreateExecutionSessionForm({
   const nameInput = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => {
     const input = nameInput.current;
-    if (
-      input !== null &&
-      !input.disabled &&
-      input.closest("[hidden], [inert], [aria-hidden='true']") === null
-    )
-      input.focus({ preventScroll: true });
+    if (isElementFocusable(input)) input.focus({ preventScroll: true });
   }, []);
   return (
     <form
@@ -278,99 +107,7 @@ function CreateExecutionSessionForm({
   );
 }
 
-export function ExecutionSessionSelector({
-  sessions,
-  selected,
-  t,
-  busy,
-  onSelect,
-  onShowAll,
-}: {
-  readonly sessions: readonly ProjectSessionRecord[];
-  readonly selected: ProjectSessionRecord;
-  readonly t: Translate;
-  readonly busy: boolean;
-  readonly onSelect: (session: ProjectSessionRecord) => void;
-  readonly onShowAll: () => void;
-}): ReactNode {
-  const [open, setOpen] = useState(false);
-  const executions = sessions.filter((session) => session.role === "execution");
-  return (
-    <Menu
-      className="dsh-projects__execution-selector"
-      listClassName="dsh-projects__execution-menu"
-      open={open}
-      portal
-      autoFocus
-      selectedId={`session:${selected.id}`}
-      onClose={() => setOpen(false)}
-      items={[
-        { id: "all", label: t("sessions.all") },
-        ...([false, true] as const).flatMap((archived) => {
-          const group = executions.filter(
-            (session) => session.archived === archived,
-          );
-          return group.length === 0
-            ? []
-            : [
-                { type: "separator" as const, id: `separator:${archived}` },
-                {
-                  type: "label" as const,
-                  id: `group:${archived}`,
-                  text: t(archived ? "list.filter.archived" : "list.filter.active"),
-                },
-                ...group.map((session) => ({
-                  id: `session:${session.id}`,
-                  label: (
-                    <>
-                      {session.archived
-                        ? t("sessions.switch.archived", { name: session.title })
-                        : session.title}
-                      {session.id === selected.id && (
-                        <span className="projects-ui__visually-hidden">
-                          {t("sessions.switch.selected")}
-                        </span>
-                      )}
-                    </>
-                  ),
-                })),
-              ];
-        }),
-      ]}
-      onSelect={(id) => {
-        flushSync(() => setOpen(false));
-        if (id === "all") onShowAll();
-        else {
-          const session = executions.find(
-            (item) => `session:${item.id}` === id,
-          );
-          if (session !== undefined) onSelect(session);
-        }
-      }}
-      anchor={
-        <Button
-          className="dsh-projects__execution-trigger"
-          variant="ghost"
-          size="sm"
-          type="button"
-          aria-haspopup="menu"
-          aria-expanded={open}
-          disabled={busy}
-          title={selected.title}
-          aria-label={t("sessions.switch.current", { name: selected.title })}
-          onClick={() => setOpen((value) => !value)}
-        >
-          <span className="dsh-projects__execution-current-name">
-            {selected.title}
-          </span>
-          <IconChevronDownOutlineRegular size={14} />
-        </Button>
-      }
-    />
-  );
-}
-
-export function SessionsOverview({
+export function ExecutionSessionsView({
   detail,
   t,
   creatingSession,
@@ -412,7 +149,6 @@ export function SessionsOverview({
   readonly onDelete: (session: ProjectSessionRecord) => void;
 }): ReactNode {
   const [archivedList, setArchivedList] = useState(false);
-  const filterId = useId();
   const createTriggers = useRef<(HTMLButtonElement | null)[]>([]);
   const createOpener = useRef(0);
   const cancelFocus = useRef(false);
@@ -421,12 +157,7 @@ export function SessionsOverview({
     cancelFocus.current = false;
     const trigger =
       createTriggers.current[createOpener.current] ?? createTriggers.current[0];
-    if (
-      trigger?.isConnected &&
-      !trigger.disabled &&
-      trigger.closest("[hidden], [inert], [aria-hidden='true']") === null
-    )
-      trigger.focus({ preventScroll: true });
+    if (isElementFocusable(trigger)) trigger.focus({ preventScroll: true });
   }, [creatingSession]);
   const executions = detail.sessions.filter(
     (session) =>
@@ -484,37 +215,12 @@ export function SessionsOverview({
           )}
         </div>
       </div>
-      <SegmentedTabs
-        className="dsh-projects__filter"
+      <StatusSegmentedTabs
         label={t("sessions.title")}
         value={archivedList ? "archived" : "active"}
-        items={[
-          {
-            value: "active",
-            label: t("list.filter.active"),
-            id: `${filterId}-active`,
-            panelId: `${filterId}-active-panel`,
-          },
-          {
-            value: "archived",
-            label: t("list.filter.archived"),
-            id: `${filterId}-archived`,
-            panelId: `${filterId}-archived-panel`,
-          },
-        ]}
+        activeLabel={t("list.filter.active")}
+        archivedLabel={t("list.filter.archived")}
         onChange={(value) => setArchivedList(value === "archived")}
-      />
-      <div
-        hidden
-        role="tabpanel"
-        id={`${filterId}-${archivedList ? "active" : "archived"}-panel`}
-        aria-labelledby={`${filterId}-${archivedList ? "active" : "archived"}`}
-      />
-      <div
-        className="dsh-projects__filter-panel"
-        role="tabpanel"
-        id={`${filterId}-${archivedList ? "archived" : "active"}-panel`}
-        aria-labelledby={`${filterId}-${archivedList ? "archived" : "active"}`}
       >
         {executions.length === 0 ? (
           <EmptyState
@@ -640,7 +346,7 @@ export function SessionsOverview({
             ))}
           </div>
         )}
-      </div>
+      </StatusSegmentedTabs>
       <SessionDeletionResults
         results={detail.deletionResults}
         t={t}
@@ -650,5 +356,3 @@ export function SessionsOverview({
     </section>
   );
 }
-
-export const ExecutionSessionsView = SessionsOverview;

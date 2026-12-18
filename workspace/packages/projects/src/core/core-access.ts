@@ -1,6 +1,6 @@
 /** Read-only Project identity, provenance, and native-file access for core adapters. */
 
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import { isAbsolute, join } from 'node:path'
 
 import type { Context } from '@deepseek-ai/cordis'

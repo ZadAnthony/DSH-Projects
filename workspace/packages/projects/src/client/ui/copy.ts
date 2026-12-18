@@ -1,4 +1,4 @@
-import type { Translate } from "@deepseek-ai/dsh-client-ui-slots";
+import type { Translate } from "@deepseek-ai/dsh-client-ui-slots/client";
 import { en, zh, type ProjectsKey } from "../locales.ts";
 
 declare module "@deepseek-ai/dsh-client-ui-slots" {

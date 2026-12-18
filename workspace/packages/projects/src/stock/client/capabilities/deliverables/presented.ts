@@ -1,5 +1,5 @@
 /** MIT stock present-event validators; native action routes stay outside this private module. */
-import type { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 
 export function isPresentedFile(value: unknown): value is { path: string; description?: string } {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false

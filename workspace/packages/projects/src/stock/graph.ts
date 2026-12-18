@@ -1,6 +1,7 @@
 import { Context, type Fiber } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
-import SessionStore from '@deepseek-ai/dsh-session'
+import PersistedSessionDataService from '@deepseek-ai/dsh-session-data-persisted'
+import SessionStore from '@deepseek-ai/dsh-session-store'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry'
@@ -77,18 +78,54 @@ export async function createProjectsRuntimeGraph(
   config: ProjectsRuntimeGraphConfig,
 ): Promise<ProjectsRuntimeGraph> {
   const ports = config.hostPorts ?? createProjectsHostPorts(root)
-  const snapshot = await ports.preset.capture(config.presetId)
-  const runtimeConfiguration = ports.runtimeConfiguration?.() ?? { tools: {}, systemPrompt: {} }
-  const ctx = new Context()
-  if (config.observabilitySink !== undefined) registerProjectObservabilitySink(ctx, config.observabilitySink)
+  let state: 'starting' | ProjectsRuntimeGraph['status'] = 'starting'
+  let dirtyEpoch = 0
+  let inFlightRefreshes = 0
+  let committingTransaction = false
+  const cleanPresets = new Map<string, number>()
+  const subscriptions: (() => void)[] = []
+  const markDirty = (): void => {
+    dirtyEpoch++
+    cleanPresets.clear()
+  }
+  let onHostChange: (() => void) | undefined
+  const scheduleRefresh = () => {
+    markDirty()
+    onHostChange?.()
+  }
+  const markHostDirty = () => { if (state === 'starting' || state === 'ready') markDirty() }
+  // Subscribe before capturing the initial snapshot so host config mutations
+  // during async startup invalidate dirtyEpoch instead of being missed.
+  subscriptions.push(root.on('loader/config-update', scheduleRefresh, { global: true }))
+  subscriptions.push(root.on('loader/volatile-update', scheduleRefresh, { global: true }))
+  if (ports.models.subscribe !== undefined) subscriptions.push(ports.models.subscribe(scheduleRefresh))
+  subscriptions.push(root.on('loader/partial-dispose', markHostDirty, { global: true }))
+  subscriptions.push(root.on('loader/entry-init', markHostDirty, { global: true }))
+  subscriptions.push(root.on('internal/plugin', markHostDirty, { global: true }))
+
+  const initialEpoch = dirtyEpoch
+  let snapshot: Awaited<ReturnType<ProjectsHostPorts['preset']['capture']>>
+  let runtimeConfiguration: { readonly tools: unknown; readonly systemPrompt: unknown }
+  let ctx: Context
+  let effectiveRuntimeConfiguration: { readonly tools: ReturnType<typeof interpolate>; readonly systemPrompt: ReturnType<typeof interpolate> }
+  let effectiveRuntimeConfigurationJson: string
+  try {
+    snapshot = await ports.preset.capture(config.presetId)
+    runtimeConfiguration = ports.runtimeConfiguration?.() ?? { tools: {}, systemPrompt: {} }
+    ctx = new Context()
+    if (config.observabilitySink !== undefined) registerProjectObservabilitySink(ctx, config.observabilitySink)
+    ctx.baseUrl = snapshot.tree.baseUrl
+    effectiveRuntimeConfiguration = {
+      tools: interpolate(ctx, runtimeConfiguration.tools),
+      systemPrompt: interpolate(ctx, runtimeConfiguration.systemPrompt),
+    }
+    effectiveRuntimeConfigurationJson = JSON.stringify(effectiveRuntimeConfiguration)
+  } catch (error) {
+    for (const unsubscribe of subscriptions.splice(0)) unsubscribe()
+    throw error
+  }
   const startup = new AbortController()
   const startupSignal = config.startupSignal === undefined ? startup.signal : AbortSignal.any([startup.signal, config.startupSignal])
-  ctx.baseUrl = snapshot.tree.baseUrl
-  const effectiveRuntimeConfiguration = {
-    tools: interpolate(ctx, runtimeConfiguration.tools),
-    systemPrompt: interpolate(ctx, runtimeConfiguration.systemPrompt),
-  }
-  let state: 'starting' | ProjectsRuntimeGraph['status'] = 'starting'
   let factory: ProjectAgentFactory | undefined
   let preset: InstalledProjectsPreset | undefined
   let closeResult: ProjectsGraphCloseResult | undefined
@@ -96,39 +133,56 @@ export async function createProjectsRuntimeGraph(
   let starting: Promise<void> | undefined
   let lastPublication: ProjectsPresetPublication | undefined
   let refreshTail: Promise<unknown> = Promise.resolve()
-  const subscriptions: (() => void)[] = []
   const dedicatedAgents = new WeakSet<Agent>()
   const registry = () => ctx.agentPresets as ProjectsAgentPresetRegistry
 
   const selectedPreset = (agent: Agent): string | undefined => registry().presetForSession(agent.session) ?? undefined
+  const wantedPreset = (presetId?: string): string => presetId ?? config.presetId ?? root.get('agentPresets')?.defaultId ?? registry().defaultId ?? snapshot.presetId
+  const needsRefresh = (selected?: string): boolean => {
+    const wanted = wantedPreset(selected)
+    if (selected === undefined && registry().defaultId !== wanted) return true
+    return cleanPresets.get(wanted) !== dirtyEpoch || !registry().hasSource(wanted)
+  }
   const refreshConfiguration = (presetId?: string): Promise<ProjectsPresetPublication> => {
+    inFlightRefreshes++
     const operation = refreshTail.then(async (): Promise<ProjectsPresetPublication> => {
-      if (state !== 'ready') throw new Error(`PROJECT_NOT_READY: Projects runtime graph is ${state}`)
-      let transaction: ProjectsConfigurationTransaction | void = undefined
-      const wanted = presetId ?? config.presetId ?? root.get('agentPresets')?.defaultId ?? registry().defaultId
       try {
-        const nextSnapshot = await ports.preset.capture(wanted)
-        const nextRuntime = ports.runtimeConfiguration?.() ?? { tools: {}, systemPrompt: {} }
-        const effectiveNextRuntime = { tools: interpolate(ctx, nextRuntime.tools), systemPrompt: interpolate(ctx, nextRuntime.systemPrompt) }
-        if (JSON.stringify(effectiveNextRuntime) !== JSON.stringify(effectiveRuntimeConfiguration)) {
-          throw new Error('PROJECT_RUNTIME_CONFIGURATION_REQUIRES_RESTART: constructor-owned SystemPrompt/ToolRuntime settings changed; the current private runtime remains active')
+        if (state !== 'ready') throw new Error(`PROJECT_NOT_READY: Projects runtime graph is ${state}`)
+        const capturedEpoch = dirtyEpoch
+        let transaction: ProjectsConfigurationTransaction | void = undefined
+        const wanted = wantedPreset(presetId)
+        try {
+          const nextSnapshot = await ports.preset.capture(wanted)
+          const nextRuntime = ports.runtimeConfiguration?.() ?? { tools: {}, systemPrompt: {} }
+          const effectiveNextRuntime = { tools: interpolate(ctx, nextRuntime.tools), systemPrompt: interpolate(ctx, nextRuntime.systemPrompt) }
+          if (JSON.stringify(effectiveNextRuntime) !== effectiveRuntimeConfigurationJson) {
+            throw new Error('PROJECT_RUNTIME_CONFIGURATION_REQUIRES_RESTART: constructor-owned SystemPrompt/ToolRuntime settings changed; the current private runtime remains active')
+          }
+          transaction = await config.prepareConfiguration?.()
+          lastPublication = await registry().publishSnapshot(nextSnapshot,
+            { runtime: effectiveNextRuntime, foundations: transaction?.generation }, async () => {
+              if (transaction === undefined) return
+              committingTransaction = true
+              try { await transaction.commit() }
+              finally { committingTransaction = false }
+            }, presetId === undefined)
+          if (lastPublication.status === 'failed') await transaction?.rollback()
+          else if (dirtyEpoch === capturedEpoch) cleanPresets.set(wanted, capturedEpoch)
+        } catch (error) {
+          let failure = error
+          try { await transaction?.rollback() }
+          catch (rollbackError) {
+            state = 'failed'
+            failure = new AggregateError([error, rollbackError], 'Project configuration rollback was unconfirmed')
+          }
+          lastPublication = { status: 'failed', presetId: wanted, generation: registry().generationForPreset(wanted),
+            error: failure instanceof Error ? failure.message : String(failure) }
         }
-        transaction = await config.prepareConfiguration?.()
-        lastPublication = await registry().publishSnapshot(nextSnapshot,
-          { runtime: effectiveNextRuntime, foundations: transaction?.generation }, () => transaction?.commit() ?? Promise.resolve(), presetId === undefined)
-        if (lastPublication.status === 'failed') await transaction?.rollback()
-      } catch (error) {
-        let failure = error
-        try { await transaction?.rollback() }
-        catch (rollbackError) {
-          state = 'failed'
-          failure = new AggregateError([error, rollbackError], 'Project configuration rollback was unconfirmed')
-        }
-        lastPublication = { status: 'failed', presetId: wanted, generation: registry().generationForPreset(wanted),
-          error: failure instanceof Error ? failure.message : String(failure) }
+        await config.onConfigurationChange?.(lastPublication)
+        return lastPublication
+      } finally {
+        inFlightRefreshes--
       }
-      await config.onConfigurationChange?.(lastPublication)
-      return lastPublication
     })
     refreshTail = operation.catch(() => {})
     return operation
@@ -136,8 +190,11 @@ export async function createProjectsRuntimeGraph(
 
   const acquireRequestPreset = async (agent: Agent): Promise<ProjectsPresetRequestLease | undefined> => {
     if (dedicatedAgents.has(agent)) return undefined
+    if (state !== 'ready') throw new Error(`PROJECT_NOT_READY: Projects runtime graph is ${state}`)
     const selected = selectedPreset(agent)
-    await refreshConfiguration(selected)
+    while (inFlightRefreshes > 0) await refreshTail
+    if (state !== 'ready') throw new Error(`PROJECT_NOT_READY: Projects runtime graph is ${state}`)
+    if (needsRefresh(selected)) await refreshConfiguration(selected)
     return registry().acquireRequest(agent, selected)
   }
 
@@ -179,6 +236,7 @@ export async function createProjectsRuntimeGraph(
     const fibers: Fiber[] = [
       ctx.plugin(ProjectsPresetLoader, { baseUrl: snapshot.tree.baseUrl }),
       ctx.plugin(TypertRegistry),
+      ctx.plugin(PersistedSessionDataService),
       ctx.plugin(SessionProjectionRegistry),
       ctx.plugin(ProjectSessionPersistence, { dataRoot: config.dataRoot }),
       ctx.plugin(SessionStore),
@@ -191,9 +249,9 @@ export async function createProjectsRuntimeGraph(
     // All providers are registered first. Await their dependency order because
     // Cordis await() on a still-pending dependent can finish before it starts.
     for (const fiber of fibers) await fiber.await()
-    ctx.tools.setExecutor(new ProjectNativeToolExecutor(ctx))
+    ctx.tools.setRoot(new ProjectNativeToolExecutor(ctx))
     assertStarting()
-    for (const service of ['loader', 'typert', 'sessionProjections', 'sessionPersistence', 'sessions', 'agents', 'systemPrompt', 'llm', 'tools', 'agentPresets']) {
+    for (const service of ['loader', 'typert', 'sessionData', 'sessionProjections', 'sessionPersistence', 'sessions', 'agents', 'systemPrompt', 'llm', 'tools', 'agentPresets']) {
       if (ctx.get(service) === undefined) throw new Error(`PROJECT_NOT_READY: private provider ${service} is unavailable`)
     }
     await (ctx.sessionPersistence as ProjectSessionPersistence).initialize()
@@ -218,8 +276,11 @@ export async function createProjectsRuntimeGraph(
           const selected = selectedPreset(agent)
           if (selected !== undefined && (parent === undefined || selected !== registry().composedPreset(parent.ctx))) {
             if (state === 'ready') {
-              const loaded = await refreshConfiguration(selected)
-              if (loaded.status === 'failed' && !registry().hasSource(selected)) throw new Error(`PROJECT_PRESET_NOT_READY: ${loaded.error}`)
+              while (inFlightRefreshes > 0) await refreshTail
+              if (state === 'ready' && needsRefresh(selected)) {
+                const loaded = await refreshConfiguration(selected)
+                if (loaded.status === 'failed' && !registry().hasSource(selected)) throw new Error(`PROJECT_PRESET_NOT_READY: ${loaded.error}`)
+              }
             }
           }
           await registry().bindAgent(agentCtx, parent, selected, agent.session.header.origin === 'subagent')
@@ -241,11 +302,11 @@ export async function createProjectsRuntimeGraph(
       },
     })
     await config.afterFactory?.(ctx, factory)
+    if (dirtyEpoch === initialEpoch) cleanPresets.set(snapshot.presetId, initialEpoch)
     state = 'ready'
-    const scheduleRefresh = () => { if (state === 'ready') void refreshConfiguration().catch(error => ctx.logger.warn(error)) }
-    subscriptions.push(root.on('loader/config-update', scheduleRefresh, { global: true }))
-    subscriptions.push(root.on('loader/volatile-update', scheduleRefresh, { global: true }))
-    if (ports.models.subscribe !== undefined) subscriptions.push(ports.models.subscribe(scheduleRefresh))
+    onHostChange = () => { if (state === 'ready') void refreshConfiguration().catch(error => ctx.logger.warn(error)) }
+    // Mark dirty if a private foundation entry is rolled back or mutated outside our commit.
+    subscriptions.push(ctx.on('loader/volatile-update', () => { if (state === 'ready' && !committingTransaction) markDirty() }, { global: true }))
   })()
   try {
     await starting

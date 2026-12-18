@@ -6,7 +6,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle, AgentOptions, InboxTarget, CreateAgentOptions } from '@deepseek-ai/dsh-agent'
 import { foldSubagentDescriptor } from '@deepseek-ai/dsh-subagent'
 import type { UserMessage, MessageId } from '@deepseek-ai/dsh-llm'
-import { SessionId, SessionLogOffset, SessionPreparation, type Session, type SessionHeader, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { checkSessionLog, SessionId, SessionLogOffset, type Session, type SessionHeader, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { ArraySessionData, ReadonlyArraySessionData } from '@deepseek-ai/dsh-session-data'
+import { SessionPreparation } from '@deepseek-ai/dsh-session-store'
 import type { ProjectAgentFactory, ProjectFactoryLifecycle } from '../agent/factory.ts'
 import { withProjectAgentParent } from '../agent/factory.ts'
 import { ProjectWriterLock } from '../persistence/files.ts'
@@ -210,10 +212,16 @@ export class ProjectOwnedControl implements ProjectControlPort, ProjectFactoryLi
   async assertSettled(id: SessionId): Promise<void> { await this.captureSettled(id) }
   private input<T>(id: SessionId, run: () => Promise<T>): Promise<T> {
     const operation = (this.inputTails.get(id) ?? Promise.resolve()).then(run, run)
-    this.inputTails.set(id, operation)
+    const tail = operation.then(() => {}, () => {})
+    this.inputTails.set(id, tail)
     const set = this.inputOperations.get(id) ?? new Set<Promise<unknown>>()
     set.add(operation); this.inputOperations.set(id, set); this.bump(id)
-    const done = () => { set.delete(operation); if (!set.size) this.inputOperations.delete(id); if (this.inputTails.get(id) === operation) this.inputTails.delete(id); this.bump(id) }
+    const done = () => {
+      set.delete(operation)
+      if (!set.size) this.inputOperations.delete(id)
+      if (this.inputTails.get(id) === tail) this.inputTails.delete(id)
+      this.bump(id)
+    }
     void operation.then(done, done)
     return operation
   }
@@ -242,7 +250,11 @@ export class ProjectOwnedControl implements ProjectControlPort, ProjectFactoryLi
     let preparation: SessionPreparation | undefined, detach: (() => void) | undefined
     const close = async () => { try { await writer.close() } finally { detach?.(); preparation?.[Symbol.dispose]() } }
     try {
-      preparation = SessionPreparation.create(this.ctx.sessions.prepare(id, { seed: [...saved.events], meta: writer.header, inheritedEventCount: writer.inheritedEventCount, eventState: saved.eventState }))
+      const data = new ArraySessionData(
+        checkSessionLog(id, structuredClone(writer.header), [...saved.events], writer.inheritedEventCount, saved.eventState),
+        this.ctx.sessionData,
+      )
+      preparation = SessionPreparation.create(this.ctx.sessions.prepare(data, { mode: 'restore' }))
       const session = preparation.session
       // 原生Session仅在完整创建通知后允许append；这个有限写窗口不创建Agent或领取输入。
       detach = this.ctx.sessions.enter(session)
@@ -400,8 +412,11 @@ export class ProjectOwnedControl implements ProjectControlPort, ProjectFactoryLi
       visited.add(parentId)
       const parent = await this.inspect(parentId)
       const live = this.ctx.sessions.get(parentId)
-      using preparation = live === undefined ? SessionPreparation.create(this.ctx.sessions.prepare(parentId, { seed: [...parent.events], meta: parent.meta, inheritedEventCount: SessionLogOffset(parent.inheritedEventCount), eventState: 'detached' })) : undefined
-      const catalog = this.ctx.sessionProjections.snapshot(live ?? preparation!.session, ['subagentCatalog']).values.subagentCatalog
+      const projectionSubject = live ?? new ReadonlyArraySessionData(
+        checkSessionLog(parentId, structuredClone(parent.meta), [...parent.events], SessionLogOffset(parent.inheritedEventCount), 'detached'),
+        this.ctx.sessionData,
+      )
+      const catalog = this.ctx.sessionProjections.getProjections(projectionSubject, ['subagentCatalog']).values.subagentCatalog
       if (catalog === undefined) {
         if (parent.events.some(event => event.type === 'subagent/catalog')) throw new Error('Projects child catalog projection is not installed')
         return
@@ -519,7 +534,11 @@ export class ProjectOwnedControl implements ProjectControlPort, ProjectFactoryLi
     const cold = await this.config.persistence.openForRun(id)
     const writer = cold.handle
     try {
-      using preparation = SessionPreparation.create(this.ctx.sessions.prepare(id, { seed: [...cold.events], meta: writer.header, inheritedEventCount: writer.inheritedEventCount, eventState: cold.eventState }))
+      const data = new ArraySessionData(
+        checkSessionLog(id, structuredClone(writer.header), [...cold.events], writer.inheritedEventCount, cold.eventState),
+        this.ctx.sessionData,
+      )
+      using preparation = SessionPreparation.create(this.ctx.sessions.prepare(data, { mode: 'restore' }))
       const detach = this.ctx.sessions.enter(preparation.session)
       try {
         this.ctx.sessions.announce(preparation.session)
@@ -557,7 +576,14 @@ export class ProjectOwnedControl implements ProjectControlPort, ProjectFactoryLi
         }
         await handle?.dispose()
       } catch (error) { errors.push(error) }
-      if (errors.length === 0) { for (const cut of retirementCuts) cut(); this.retirementCuts.delete(id); return { status: 'stopped' as const, errors } }
+      if (errors.length === 0) {
+        for (const cut of retirementCuts) cut()
+        this.retirementCuts.delete(id)
+        if (!this.cuts.has(id) && this.ctx.agents.get(id) === undefined && !this.inputOperations.has(id)) {
+          this.generations.delete(id)
+        }
+        return { status: 'stopped' as const, errors }
+      }
       return { status: 'unconfirmed' as const, errors }
     })()
     if (agent !== undefined) {
@@ -614,8 +640,13 @@ export class ProjectOwnedControl implements ProjectControlPort, ProjectFactoryLi
     if (!unavailable) throw new Error('Projects source must be unavailable before permanent carrier cleanup')
     while (this.inputOperations.get(id)?.size) await Promise.allSettled([...this.inputOperations.get(id)!])
     await this.config.read.drainForCarrier(id)
-    if (await this.config.persistence.stat(id) === undefined) { await this.config.persistence.removeCarrier(id); return }
+    if (await this.config.persistence.stat(id) === undefined) {
+      await this.config.persistence.removeCarrier(id)
+      this.generations.delete(id)
+      return
+    }
     await this.config.read.attachments.removeCarrier(id)
     await this.config.persistence.removeCarrier(id)
+    this.generations.delete(id)
   }
 }

@@ -2,6 +2,8 @@
 import { Context } from '@deepseek-ai/cordis'
 import { apply as applyRenderer } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { apply as applyUiSession } from '@deepseek-ai/dsh-client-ui-session/client'
+import { apply as applySessionStatus } from '@deepseek-ai/dsh-client-ui-session-status/client'
+import UiResponsiveService from '@deepseek-ai/dsh-client-ui-responsive/client'
 import { UiConversation } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { apply as applyTools } from '@deepseek-ai/dsh-client-ui-tool/client'
 import { apply as applyAttachments } from '@deepseek-ai/dsh-client-ui-attachment/client'
@@ -11,12 +13,13 @@ import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ClientRemote, RemoteHostFacts } from '@deepseek-ai/dsh-api-gateway/client'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { PropsLocale, PropsRuntime, PropsRenderSlots, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsLocale, PropsRuntime, PropsRenderSlots, SnapshotSelectorHook } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { acquireProjectsLocale, EmptyState } from '../../../client/ui/index.ts'
 import type { ProjectDetail } from '../../../public-types.ts'
 import { ProjectClientPreferences } from '../preferences.ts'
-import { installProjectNativeAccess } from '../access.ts'
+import { installProjectNativeAccess, installProjectNativeModules } from '../access.ts'
 import { en } from '../native/locales/en.ts'
 import { zh } from '../native/locales/zh.ts'
 import { en as conversationEn, zh as conversationZh } from '../compat/input/client/locales.ts'
@@ -54,9 +57,14 @@ export interface ProjectReadDomainOptions {
   readonly language?: string
   /** Explicit capability bridge: uiRenderer.mount creates an independent React root. */
   readonly replySessionNavigation?: ProjectReplyLinksNavigation | undefined
+  /** Seamless embedded flow-only mode for prior Main Session carriers inside active ChatView. */
+  readonly flowOnly?: boolean
+  readonly onBeforeLoadOlder?: () => void
+  readonly onHasMoreChange?: (hasMore: boolean) => void
+  readonly onContentCommit?: () => void
 }
 
-type ReaderRootProps = PropsRuntime<'root'> & PropsLocale<'projects'> & PropsRenderSlots<'conversation.view' | 'shell.overlay' | 'conversation.session.header.lineage' | 'conversation.session.header.actions'> & {
+type ReaderRootProps = PropsRuntime<'root'> & PropsLocale<'projects'> & PropsRenderSlots<'conversation.view' | 'shell.overlay' | 'conversation.session.header.lineage' | 'conversation.session.header.actions' | 'conversation.session.header.utilities'> & {
   readonly useReaderSelection: SnapshotSelectorHook<SessionReference | undefined>
   readonly useReaderError: SnapshotSelectorHook<string | undefined>
   readonly replySessionNavigation?: ProjectReplyLinksNavigation | undefined
@@ -65,17 +73,37 @@ function ReaderRoot({ renderSlot, SessionProvider, useReaderSelection, useReader
   const selected = useReaderSelection(value => value)
   const error = useReaderError(value => value)
   const title = useSessions(value => selected === undefined ? '' : value.byId[selected.sessionId]?.displayTitle ?? selected.sessionId)
-  const content = <div className="dsh-projects-native-reader" data-project-read-only="" style={{ display: 'flex', flex: 1, flexDirection: 'column', width: '100%', height: '100%', minHeight: 0 }}>
+  const content = <div className="dsh-projects-native-reader" data-project-read-only="">
     {error !== undefined && <p role="alert">{error}</p>}
     <SessionProvider session={selected} empty={() => <EmptyState role="status" title={t('wholeRead.recorded.select')} />}>
-      <div data-project-reader-navigation="" style={{ display: 'flex', flexShrink: 0, alignItems: 'center' }}>
+      <div className="dsh-projects-reader-navigation" data-project-reader-navigation="">
         {selected === undefined ? null : renderSlot('conversation.session.header.lineage', { lineageSessionId: selected.sessionId, displayTitle: title })}
         {renderSlot('conversation.session.header.actions', {})}
+        {renderSlot('conversation.session.header.utilities', {})}
       </div>
-      {renderSlot('conversation.view', { inspectCall: undefined, viewRequest: null,
+      {renderSlot('conversation.view', { inspectCall: undefined, inspectRequest: undefined, viewRequest: null,
         openView: () => {}, completeViewRequest: () => {} }, { only: 'chat' })}
     </SessionProvider>
     {renderSlot('shell.overlay', {})}
+  </div>
+  return replySessionNavigation === undefined ? content : <ProjectReplyLinksProvider projectId={replySessionNavigation.projectId}
+    onOpen={replySessionNavigation.onOpen} t={t}>{content}</ProjectReplyLinksProvider>
+}
+
+type FlowReaderRootProps = PropsRuntime<'root'> & PropsLocale<'projects'> & PropsRenderSlots<'conversation.view'> & {
+  readonly useReaderSelection: SnapshotSelectorHook<SessionReference | undefined>
+  readonly useReaderError: SnapshotSelectorHook<string | undefined>
+  readonly replySessionNavigation?: ProjectReplyLinksNavigation | undefined
+}
+function FlowReaderRoot({ renderSlot, SessionProvider, useReaderSelection, useReaderError, t, replySessionNavigation }: FlowReaderRootProps) {
+  const selected = useReaderSelection(value => value)
+  const error = useReaderError(value => value)
+  const content = <div className="dsh-projects-continuity-reader" data-project-continuity-reader="">
+    {error !== undefined && <p role="status">{error}</p>}
+    <SessionProvider session={selected} empty={() => null}>
+      {renderSlot('conversation.view', { inspectCall: undefined, inspectRequest: undefined, viewRequest: null,
+        openView: () => {}, completeViewRequest: () => {} }, { only: 'chat' })}
+    </SessionProvider>
   </div>
   return replySessionNavigation === undefined ? content : <ProjectReplyLinksProvider projectId={replySessionNavigation.projectId}
     onOpen={replySessionNavigation.onOpen} t={t}>{content}</ProjectReplyLinksProvider>
@@ -117,7 +145,12 @@ export class ProjectReadDomain {
       },
     }
     // No active Remote service or root service is shared. Session reads use their captured exact transport.
-    ctx.provide('remote', { $host: options.host, session: {}, $on: () => () => {}, ...selectedTools?.remote } as unknown as ClientRemote)
+    const sessionStatus = {
+      follow: () => { throw projectReadOnlyError('sessionStatus.follow') },
+      mark: async () => ({ ok: false as const, error: projectReadOnlyError('sessionStatus.mark') }),
+    }
+    ctx.provide('remote', { $host: options.host, session: {}, sessionStatus, $on: () => () => {}, ...selectedTools?.remote } as unknown as ClientRemote)
+    ctx.provide('remote.sessionStatus', sessionStatus)
     ctx.provide('connection', options.connection)
     ctx.provide('configForms', new ProjectClientPreferences())
     ctx.provide('uiWorkspace', { openSession: () => { throw projectReadOnlyError('openSession') }, openWorkspace: async () => { throw projectReadOnlyError('openWorkspace') } })
@@ -126,8 +159,14 @@ export class ProjectReadDomain {
       if (selected === undefined) throw new Error('PROJECT_SOURCE_INVALID: no recorded conversation selected')
       void options.fileReader.openResource(url, settings, this.sessions.address(selected.sessionId))
     }, openTab: () => { throw projectReadOnlyError('openTab') } })
+    installProjectNativeModules(ctx)
     applyRenderer(ctx)
+    new UiResponsiveService(ctx)
     installProjectNativeAccess(ctx)
+    if (!options.flowOnly) {
+      ctx.slots.provideRoot({ hooks: { workspaces: createSnapshotStore<WorkspaceSnapshot>({ items: [], archivedSessionIds: [],
+        pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null }) } })
+    }
     const locale = new LocaleRuntime(ctx)
     locale.register('common', { en, zh }); locale.register('conversation', { en: conversationEn, zh: conversationZh })
     ctx.effect(() => acquireProjectsLocale(locale), 'Projects Reader dictionaries')
@@ -137,6 +176,7 @@ export class ProjectReadDomain {
     this.sessions = new ProjectReadSessions(ctx, options.remote, options.connection, options.host)
     ctx.effect(() => () => this.sessions.dispose(), 'Projects read Session owners')
     applyUiSession(ctx)
+    applySessionStatus(ctx)
     const conversation = new UiConversation(ctx, this.sessions)
     ctx.uiSession.provide({ hooks: ['conversation'], resolve: binding => ({ hooks: { conversation: conversation.binding(binding).snapshot } }) })
     installProjectChat(ctx, { fileReader: options.fileReader, focusOwner: this.focusOwner,
@@ -144,7 +184,11 @@ export class ProjectReadDomain {
         const source = options.fileReader.options.resolveBinding(id)
         return source?.role === 'main' || source?.role === 'execution' ? { originProjectId: source.projectId, role: source.role } : undefined
       },
-      ...(options.renderCommunicationMessage === undefined ? {} : { renderCommunicationMessage: options.renderCommunicationMessage }) })
+      ...(options.renderCommunicationMessage === undefined ? {} : { renderCommunicationMessage: options.renderCommunicationMessage }),
+      ...(options.flowOnly ? { flowOnly: true } : {}),
+      ...(options.onBeforeLoadOlder === undefined ? {} : { onBeforeLoadOlder: options.onBeforeLoadOlder }),
+      ...(options.onHasMoreChange === undefined ? {} : { onHasMoreChange: options.onHasMoreChange }),
+      ...(options.onContentCommit === undefined ? {} : { onContentCommit: options.onContentCommit }) })
     applyTools(ctx); applyAttachments(ctx)
     // Only Chat and read-only overlays are declared. Composer, input, queue and controls have no slots or owners here.
     const replyNavigationOwner = options.replySessionNavigation
@@ -157,11 +201,18 @@ export class ProjectReadDomain {
         await replyNavigationOwner.onOpen(target)
       },
     }
-    ctx.slots.register({ name: 'root', locale: 'projects', inject: () => ({ replySessionNavigation, hooks: { readerSelection: this.selection, readerError: this.sourceError } }), children: {
-      'conversation.view': { kind: 'list', scope: 'session' }, 'shell.overlay': { kind: 'list', scope: 'root' },
-      'conversation.session.header.lineage': { kind: 'single', scope: 'session' },
-      'conversation.session.header.actions': { kind: 'list', scope: 'session' },
-    } }, ReaderRoot)
+    if (options.flowOnly) {
+      ctx.slots.register({ name: 'root', locale: 'projects', inject: () => ({ replySessionNavigation, hooks: { readerSelection: this.selection, readerError: this.sourceError } }), children: {
+        'conversation.view': { kind: 'list', scope: 'session' },
+      } }, FlowReaderRoot)
+    } else {
+      ctx.slots.register({ name: 'root', locale: 'projects', inject: () => ({ replySessionNavigation, hooks: { readerSelection: this.selection, readerError: this.sourceError } }), children: {
+        'conversation.view': { kind: 'list', scope: 'session' }, 'shell.overlay': { kind: 'list', scope: 'root' },
+        'conversation.session.header.lineage': { kind: 'single', scope: 'session' },
+        'conversation.session.header.actions': { kind: 'list', scope: 'session' },
+        'conversation.session.header.utilities': { kind: 'list', scope: 'session' },
+      } }, ReaderRoot)
+    }
     let previous = options.connection.generation.getSnapshot()
     this.stopConnection = options.connection.generation.subscribe(() => {
       const next = options.connection.generation.getSnapshot(); if (next === previous) return; previous = next
@@ -243,7 +294,7 @@ export class ProjectReadDomain {
     this.sourceProjectId = exact.projectId
     this.sessions.adopt(exact, this.detail?.project.workspace?.path)
     if (this.reference?.sessionId === exact.hostSessionId) return this.reference
-    const next = this.sessions.retain(SessionId(exact.hostSessionId), { source: 'mainView' })
+    const next = this.sessions.retain(SessionId(exact.hostSessionId), { source: 'mainView', facets: { conversation: true } })
     const old = this.reference; this.reference = next; this.selection.set(next); old?.release()
     return next
   }

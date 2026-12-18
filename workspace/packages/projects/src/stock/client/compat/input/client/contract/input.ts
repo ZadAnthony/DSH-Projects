@@ -220,7 +220,7 @@ export interface SessionInputResolver {
  * paste/…) stay InputBar-private and never ride this face.
  */
 export interface InputActions {
-  insertQuote(text: string, summary?: import('@deepseek-ai/dsh-client-ui-primitives').QuoteSummary): boolean
+  insertQuote(text: string, summary?: import('@deepseek-ai/dsh-client-ui-primitives/client').QuoteSummary): boolean
   /** @returns a revision-guarded copy of the current editor selection. */
   captureInsertion(): TokenSpan
   /**

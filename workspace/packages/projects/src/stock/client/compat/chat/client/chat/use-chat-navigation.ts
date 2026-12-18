@@ -98,6 +98,13 @@ export class ChatNavigation {
     this.input.loadOlder()
   }
 
+  /** Retain the current top anchor before prepending an earlier continuity carrier or page. */
+  readonly preparePrepend = (): void => {
+    this.cancel()
+    this.viewport.beginPaging()
+    this.reading.pauseFollowing()
+  }
+
   /**
    * Preserve reader ownership across pending history work.
    * @param sample - settled reader movement that can update or interrupt an anchor.

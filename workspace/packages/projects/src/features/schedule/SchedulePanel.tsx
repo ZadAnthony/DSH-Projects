@@ -216,11 +216,8 @@ function SchedulePanelProject({ projectId, actions, initialSessionId, initialSch
   const removed = selected === undefined && runs.length > 0
   const target = snapshot?.targets.find(item => item.id === (editor?.sessionId ?? selected?.schedule.sessionId ?? runs[0]?.link.sessionId))
   const cancelled = (): void => { setNotice(copy("p5.schedule.editCancelled")); setNoticeVersion(value => value + 1) }
-  const cancelEditor = (): void => {
-    if (!operationBusy.current && !busy && snapshot !== undefined) { clearDraft(); cancelled() }
-  }
   const requestCloseEditor = (): void => {
-    if (snapshot !== undefined) navigate(cancelled)
+    if (!busy && snapshot !== undefined) navigate(cancelled)
   }
   const retained = snapshot !== undefined && (loading || readError !== undefined) ? copy(confirmedUpdates ? 'wholeRead.schedule.retainedAfterWrite' : 'wholeRead.schedule.retained', { at: formatUiDate(readAt, copy) }) : undefined
   return <section className="dsh-schedule-panel" aria-label={copy("p5.schedule.settings")} aria-busy={busy || loading}>
@@ -260,7 +257,7 @@ function SchedulePanelProject({ projectId, actions, initialSessionId, initialSch
       {readError === undefined && retained !== undefined && <p className="dsh-schedule-note" role="status">{retained}</p>}
       {writeNotice !== undefined && <section className="dsh-schedule-notice" role="status" aria-label={copy("p5.schedule.settingsReceipt")}><Tag tone="warning">{copy("p5.schedule.notFullyConfirmed")}</Tag><p>{writeNotice}</p></section>}
       {actionError !== undefined && <ErrorState title={actionError} retry={() => { void refresh() }} retryLabel={copy("list.retry")} inline />}
-      <ScheduleForm editor={editor} targets={snapshot?.targets ?? []} busy={busy || snapshot === undefined} fieldError={fieldError} onChange={value => { setEditor(value); setFieldError(undefined) }} onCancel={cancelEditor} onSave={save} text={text} />
+      <ScheduleForm editor={editor} targets={snapshot?.targets ?? []} busy={busy || snapshot === undefined} fieldError={fieldError} onChange={value => { setEditor(value); setFieldError(undefined) }} onCancel={requestCloseEditor} onSave={save} text={text} />
     </Modal>}
     {pendingNavigation !== undefined && <Modal open title={copy("p5.schedule.unsavedChanges")} description={copy("p5.schedule.unsavedNavigationDescription")} closeLabel={copy("create.discard.keep")} onClose={() => setPendingNavigation(undefined)} footer={<><Button variant="outline" size="md" type="button" data-modal-autofocus onClick={() => setPendingNavigation(undefined)}>{copy("create.discard.keep")}</Button><Button variant="primary" size="md" type="button" onClick={() => { const next = pendingNavigation.run; clearDraft(); next() }}>{copy("p5.schedule.discardAndContinue")}</Button></>} />}
   </section>
@@ -276,8 +273,8 @@ function ScheduleOverviewProject({ projectId, actions, onManage, translate, refr
   const [loading, setLoading] = useState(true)
   const [sessionFilter, setSessionFilter] = useState('')
   const controls = useRef<HTMLDivElement>(null)
-  const clickedControl = useRef<HTMLButtonElement>()
-  const managementOpener = useRef<HTMLButtonElement>()
+  const clickedControl = useRef<HTMLButtonElement | undefined>(undefined)
+  const managementOpener = useRef<HTMLButtonElement | undefined>(undefined)
   const latest = useRef(actions); latest.current = actions
   const manage: ScheduleOverviewProps['onManage'] = (sessionId, scheduleId, create) => {
     managementOpener.current = clickedControl.current

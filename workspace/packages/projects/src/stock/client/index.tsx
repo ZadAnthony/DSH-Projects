@@ -4,12 +4,13 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client'
-import { IconProjectAddOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
-import { acquireProjectsLocale, acquireUiStyles, createWorkspaceDirectoryFlow, ErrorState, LoadingState, WorkspaceDirectoryFlow, WORKSPACE_DIRECTORY_FLOW_SLOT, type ProjectsTranslate, type WorkspaceDirectoryFlowPort } from '../../client/ui/index.ts'
+import { IconProjectAddOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import { acquireProjectsLocale, acquireUiStyles, createWorkspaceDirectoryFlow, ErrorBoundary, ErrorState, LoadingState, WorkspaceDirectoryFlow, WORKSPACE_DIRECTORY_FLOW_SLOT, type ProjectsTranslate, type WorkspaceDirectoryFlowPort } from '../../client/ui/index.ts'
 import projectsRemote from '../../../lib/typert.remote-client.js'
 import { FullProjectClientDomain, type FullProjectProductRemote } from './full-domain.tsx'
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
+import type {} from '@deepseek-ai/dsh-api-workspace-files/remote'
 
 export { FullProjectClientDomain } from './full-domain.tsx'
 export { ProjectRemoteShim } from './remote-shim.ts'
@@ -40,9 +41,9 @@ function ProjectsDomainRoot({ domain, translate }: { readonly domain: FullProjec
     })
     return () => { live = false; queueMicrotask(() => { unmount?.() }) }
   }, [domain])
-  return <section aria-label="Projects" style={{ height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' }}>
+  return <section className="dsh-projects-domain-shell" aria-label="Projects">
     {failure !== undefined && <ErrorState inline title={translate('wholeRead.ready.viewFailure')} description={translate('wholeRead.ready.viewRecovery')} diagnostic={{ label: translate('wholeRead.ready.viewFailure'), content: failure }} />}
-    <div ref={container} data-projects-native-client="" style={{ flex: 1, minHeight: 0 }} />
+    <div ref={container} className="dsh-projects-domain-mount" data-projects-native-client="" />
   </section>
 }
 
@@ -105,7 +106,7 @@ class ProjectClientInitialization {
     let failure: unknown
     let initialized = false
     // $mount先拥有namespace，再由子fiber声明读取权限；根entry不等待这个fiber。
-    this.ui = this.ctx.inject([...inject, 'remote.projects', 'remote.session', 'configForms'], async scope => {
+    this.ui = this.ctx.inject([...inject, 'remote.projects', 'remote.desktopFiles', 'configForms'], async scope => {
       if (this.disposed) return
       let domain: FullProjectClientDomain | undefined
       const observers: (() => void)[] = []
@@ -119,7 +120,7 @@ class ProjectClientInitialization {
             const form = scope.configForms.get(namespace)
             return { getSnapshot: () => form.getSnapshot(), subscribe: listener => form.subscribe(listener) }
           } },
-          externalFiles: { canOpenWorkspacePath: () => scope.remote.session.canOpenWorkspacePath(), openWorkspacePath: request => scope.remote.session.openWorkspacePath(request) },
+          externalFiles: { canOpenWorkspacePath: () => scope.remote.desktopFiles.canOpen(), openWorkspacePath: request => scope.remote.desktopFiles.open({ path: request.path }) },
           pickWorkspaceDirectory: this.directoryFlow.pick,
           toggleGlobalSidebar: () => scope.layout.toggleSidebar(), revealProjects: () => scope.layout.selectPanel(PANEL) })
         if (this.disposed) { await close(); return }
@@ -161,7 +162,11 @@ class ProjectClientInitialization {
 function ProjectsRoot({ initialization, renderSlot, translate }: { readonly initialization: ProjectClientInitialization; readonly translate: ProjectsTranslate } & PropsRenderSlots<typeof WORKSPACE_DIRECTORY_FLOW_SLOT>) {
   const snapshot = useSyncExternalStore(initialization.subscribe, initialization.getSnapshot)
   useEffect(() => { initialization.start() }, [initialization])
-  return <>{snapshot.phase === 'ready' ? <ProjectsDomainRoot domain={snapshot.domain} translate={translate} /> : <section className="dsh-projects" aria-label={translate('list.title')} style={{ height: '100%', minHeight: 0 }}>
+  return <>{snapshot.phase === 'ready' ? (
+    <ErrorBoundary resetKey={snapshot.domain} translate={translate} scope="ProjectsDomainRoot">
+      <ProjectsDomainRoot domain={snapshot.domain} translate={translate} />
+    </ErrorBoundary>
+  ) : <section className="dsh-projects" aria-label={translate('list.title')}>
     {snapshot.phase === 'failed' ? <ErrorState title={translate('wholeRead.initialization.failed')} description={translate('wholeRead.initialization.recovery')} diagnostic={{ label: translate('wholeRead.initialization.failed'), content: snapshot.message }} /> : <LoadingState label={translate('wholeRead.initialization.loading')} rows={3} />}
   </section>}<WorkspaceDirectoryFlow flow={initialization.directoryFlow} renderSlot={renderSlot} /></>
 }
@@ -185,7 +190,11 @@ export async function apply(ctx: Context): Promise<() => Promise<void>> {
     releaseStyles = acquireUiStyles(document)
     disposePanel = ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL, locale: 'projects',
       children: { [WORKSPACE_DIRECTORY_FLOW_SLOT]: { kind: 'single', scope: 'root' } },
-    }, (props: PropsRuntime<'main'> & PropsLocale<'projects'> & PropsRenderSlots<typeof WORKSPACE_DIRECTORY_FLOW_SLOT>) => <ProjectsRoot {...props} translate={props.t} initialization={initialization} />))
+    }, (props: PropsRuntime<'main'> & PropsLocale<'projects'> & PropsRenderSlots<typeof WORKSPACE_DIRECTORY_FLOW_SLOT>) => (
+      <ErrorBoundary translate={props.t} scope="ProjectsRoot">
+        <ProjectsRoot {...props} translate={props.t} initialization={initialization} />
+      </ErrorBoundary>
+    )))
     disposeSidebar = ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL, order: 5, label: 'Projects' }, ProjectsIcon))
     return close
   } catch (error) {

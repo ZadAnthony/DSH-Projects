@@ -52,6 +52,7 @@ const CHAT_NODE_INJECT: ChatNodeInjected = {
     },
     disclosure: (_standard, { disclosureReset }) => bindDisclosure(disclosureReset),
     groupAction: (_standard, { useGroupAction }) => useGroupAction,
+    presentation: (_standard, { usePresentation }) => usePresentation,
   },
 }
 
@@ -195,6 +196,7 @@ export function apply(ctx: Context, projectOptions: InstallProjectChatOptions): 
       children: {
         'conversation.chat.node': { kind: 'keyed', scope: 'session', inject: CHAT_NODE_INJECT },
         'conversation.chat.message.images': { kind: 'single', scope: 'session' },
+        ...(projectOptions.flowOnly ? {} : { 'conversation.chat.aside': { kind: 'single', scope: 'session' } }),
       },
       store: chatStore,
       inject: (sessionId: SessionId): ChatViewInjected => {
@@ -207,6 +209,10 @@ export function apply(ctx: Context, projectOptions: InstallProjectChatOptions): 
           projectStatusText,
           hooks: { presentation },
           projectFocus: createProjectChatFocusRegistration(ctx, binding, () => chat.getSnapshot(), projectOptions),
+          ...(projectOptions.flowOnly ? { projectFlowOnly: true } : {}),
+          ...(projectOptions.onBeforeLoadOlder === undefined ? {} : { projectBeforeLoadOlder: projectOptions.onBeforeLoadOlder }),
+          ...(projectOptions.onHasMoreChange === undefined ? {} : { projectOnHasMoreChange: projectOptions.onHasMoreChange }),
+          ...(projectOptions.onContentCommit === undefined ? {} : { projectOnContentCommit: projectOptions.onContentCommit }),
           projectFileImageRevision: projectOptions.fileReader.imageRevision,
           projectFileDrag: ctx.fileDrag.actions,
           projectResolveFileImage: path => {
@@ -278,6 +284,8 @@ export function apply(ctx: Context, projectOptions: InstallProjectChatOptions): 
     }, ChatView)
     return disposeView
   })
+
+  if (projectOptions.flowOnly) return
 
   // The quota notice host lives in the frame-wide layer so a notice outlives
   // the Chat panel that reported it. Its chain child lets a package with a

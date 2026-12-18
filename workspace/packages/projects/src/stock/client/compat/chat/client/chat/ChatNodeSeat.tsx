@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useState } from 'react'
-import { JsonBlock } from '@deepseek-ai/dsh-client-ui-primitives'
+import { JsonBlock } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { ConversationLocationDataStore, ConversationTurnDataMap } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type { ChatNodeHookContext, ChatNodeOwnerProps, ChatViewSlotProps, UsePresentation } from '../contract/slots.ts'
@@ -12,6 +12,8 @@ import css from './ChatView.module.css'
 
 interface ChatNodeSeatProps extends ChatNodeOwnerProps {
   readonly nodeKey: string
+  /** Optional namespace prefix for embedded flow-only prior carriers so scroll anchors never collide. */
+  readonly anchorPrefix?: string | undefined
   /** A replaced Builder must rebind keyed hooks even when references and keys survive. */
   readonly nodeStore: ChatNodeStore
   readonly useChatNode: ChatViewSlotProps['useChatNode']
@@ -43,8 +45,8 @@ function turnOf(node: ChatNode | undefined): number | undefined {
  * only seats whose visibility actually changes.
  */
 export const ChatNodeSeat = memo(function ChatNodeSeat({
-  nodeKey, groupPart, useChatNode, useChatNodeProcess, usePresentation,
-  cwd, openFile, openSkill, inspectCall, forkAt,
+  nodeKey, anchorPrefix, groupPart, useChatNode, useChatNodeProcess, usePresentation,
+  cwd, openFile, openSkill, inspectCall, inspectRequest, forkAt,
   loadImage, renderMessageImages, fileMentions, useStore, actions, renderSlot, t,
 }: ChatNodeSeatProps) {
   const node = useChatNode(nodeKey)
@@ -114,7 +116,7 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   const wrapperRef = useSearchableHidden(processHidden, revealProcess)
   const [disclosureReset] = useState(() => createSnapshotStore(0))
   const turnData = turnDataOf(routedNode)
-  const hookContext = useMemo<ChatNodeHookContext>(() => ({ turnData, disclosureReset, useGroupAction: useSearchableHidden }), [turnData, disclosureReset])
+  const hookContext = useMemo<ChatNodeHookContext>(() => ({ turnData, disclosureReset, useGroupAction: useSearchableHidden, usePresentation }), [turnData, disclosureReset, usePresentation])
   useEffect(() => {
     if (processMember && processHidden && wrapperRef.current?.hasAttribute('hidden')) {
       disclosureReset.set(disclosureReset.getSnapshot() + 1)
@@ -128,13 +130,14 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
       openFile,
       openSkill,
       inspectCall,
+      inspectRequest,
       forkAt,
       loadImage,
       renderMessageImages,
       fileMentions,
       turnProcess,
     }, [
-    node, groupPart, cwd, openFile, openSkill, inspectCall, forkAt,
+    node, groupPart, cwd, openFile, openSkill, inspectCall, inspectRequest, forkAt,
     loadImage, renderMessageImages, fileMentions, turnProcess,
   ])
   if (routedNode === undefined || owner === null) return null
@@ -143,12 +146,13 @@ export const ChatNodeSeat = memo(function ChatNodeSeat({
   // distribute an object containing a union into a union of objects itself.
   const routedOwner = { ...owner, node: routedNode } as RoutedChatNodeOwner
   const flowKey = groupPart === undefined || groupPart === 'response' ? routedNode.key : JSON.stringify([routedNode.key, groupPart])
+  const anchorKey = anchorPrefix === undefined ? flowKey : `${anchorPrefix}${flowKey}`
   return (
     <div
       ref={wrapperRef}
       className={css.flowItem}
-      data-chat-anchor-key={flowKey}
-      data-chat-flow-key={flowKey}
+      data-chat-anchor-key={anchorKey}
+      data-chat-flow-key={anchorKey}
       data-chat-paging-anchor={routedNode.kind !== 'turn-process' || undefined}
       data-chat-node-key={routedNode.key}
       data-chat-group-part={groupPart}

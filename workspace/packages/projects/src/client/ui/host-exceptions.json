@@ -1,6 +1,6 @@
 [
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/primitives.css.ts",
     "selector": ".projects-ui__empty, .projects-ui__error",
     "property": "padding",
     "value": "48px 20px",
@@ -8,7 +8,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-schedule/src/client/TaskManagerPage.module.css:361 (.empty)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/settings.css.ts",
     "selector": ".projects-ui__settings-nav",
     "property": "gap",
     "value": "18px",
@@ -16,7 +16,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-settings-general/src/client/SettingsRoot.module.css:115 (.nav)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/settings.css.ts",
     "selector": ".projects-ui__settings-nav",
     "property": "padding",
     "value": "22px 12px 0",
@@ -24,7 +24,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-settings-general/src/client/SettingsRoot.module.css:117 (.nav)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/settings.css.ts",
     "selector": ".projects-ui__settings-nav-title",
     "property": "font-size",
     "value": "16px",
@@ -32,7 +32,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-settings-general/src/client/SettingsRoot.module.css:124 (.navTitle)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/settings.css.ts",
     "selector": ".projects-ui__settings-nav-item",
     "property": "padding",
     "value": "9px 16px 9px 12px",
@@ -40,7 +40,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-settings-general/src/client/SettingsRoot.module.css:145 (.navCell)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/settings.css.ts",
     "selector": ".projects-ui__settings-head",
     "property": "padding",
     "value": "20px 14px 8px 10px",
@@ -48,7 +48,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-settings-general/src/client/SettingsRoot.module.css:195 (.header)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/settings.css.ts",
     "selector": ".projects-ui__settings-body .projects-ui__settings-section-heading, .projects-ui__settings-body .projects-feature-settings .dsp-settings-object-heading h3",
     "property": "font-size",
     "value": "18px",
@@ -56,7 +56,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-settings-plugins/src/client/PluginsSettingsSection.module.css:13 (.heading)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/list.css.ts",
     "selector": ".dsh-projects__page-head",
     "property": "padding-top",
     "value": "28px",
@@ -64,7 +64,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-plugin-manager/src/client/PluginManagerPage.module.css:32 (.pageHead)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/list.css.ts",
     "selector": "[data-platform='darwin'] .dsh-projects__list-column:not(.dsh-projects__deletion-page) > .dsh-projects__page-head",
     "property": "padding-top",
     "value": "calc(28px + var(--dsh-frame-top-clearance, 0px))",
@@ -72,7 +72,7 @@
     "hostSource": "DSH 0.2.1-rc.5 .dev/native-conversation-nav-20261103/sdk/packages/client/ui-plugin-manager/src/client/PluginManagerPage.module.css:39-40 and ui-schedule/src/client/TaskManagerPage.module.css:63-64; ui-layout/src/client/AppFrame.module.css:88-105 (48px root top clearance; native fullscreen only changes overlay/chrome values)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/list.css.ts",
     "selector": ".dsh-projects__projects",
     "property": "gap",
     "value": "2px",
@@ -80,7 +80,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-plugin-manager/src/client/PluginManagerPage.module.css:239 (.cards)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/primitives.css.ts",
     "selector": ".projects-ui__list-row",
     "property": "gap",
     "value": "14px",
@@ -88,7 +88,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-plugin-manager/src/client/PluginManagerPage.module.css:257 (.cardHead)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/workspace.css.ts",
     "selector": ".dsh-projects__project-head",
     "property": "padding",
     "value": "10px 28px 0 20px",
@@ -96,7 +96,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-conversation/src/client/skeleton/ConversationRoot.module.css:22 (.header)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/settings.css.ts",
     "selector": ".projects-ui__settings-head > div",
     "property": "font-size",
     "value": "16px",
@@ -104,7 +104,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-primitives/src/Modal.module.css:81 (.title)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/list.css.ts",
     "selector": ".dsh-projects__list-page",
     "property": "padding-bottom",
     "value": "48px",
@@ -112,7 +112,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-plugin-manager/src/client/PluginManagerPage.module.css:14 (.page)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/workspace.css.ts",
     "selector": ".dsh-projects__session-list",
     "property": "gap",
     "value": "2px",
@@ -120,7 +120,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-plugin-manager/src/client/PluginManagerPage.module.css:239 (.cards)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/library.css.ts",
     "selector": ".projects-library-entries",
     "property": "gap",
     "value": "2px",
@@ -128,7 +128,7 @@
     "hostSource": "DSH 0.2.1-rc.3 1f81c047fc48fa190a683e469daa699857e9afe8 packages/client/ui-plugin-manager/src/client/PluginManagerPage.module.css:239 (.cards)"
   },
   {
-    "file": "client/ui/tokens.css.ts",
+    "file": "client/ui/styles/workspace.css.ts",
     "selector": ".dsh-projects__project-head",
     "property": "padding-inline-start",
     "value": "max(20px, var(--dsh-frame-leading-clearance, 0px))",

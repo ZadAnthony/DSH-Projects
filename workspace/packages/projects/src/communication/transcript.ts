@@ -1,5 +1,5 @@
 /** 完整快照只保存在发送方和接收方各自的原生聊天记录。 */
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
@@ -73,9 +73,9 @@ export class CommunicationTranscript {
       throw communicationError('COMMUNICATION_OUTCOME_SAVE_UNAVAILABLE', 'Sender outcome persistence is unconfirmed');
   }
   assertInvocation(agent: Agent, source: CommunicationInvocationSource): void {
-    if (!matchesCommunicationInvocation(source, agent.session, agent.session.snapshotEvents()[source.startEventSeq]))
+    const event = agent.session.eventAt(source.startEventSeq);
+    if (!matchesCommunicationInvocation(source, agent.session, event))
       throw communicationError('COMMUNICATION_INVOCATION_INVALID', 'Expected the actual own root/PTC tool start occurrence');
-    const event = agent.session.snapshotEvents()[source.startEventSeq];
     if ((event?.type !== 'tool/call' && event?.type !== 'tool/ptc-dispatch-start') || event.data.name !== 'project_send_message')
       throw communicationError('COMMUNICATION_INVOCATION_INVALID', 'Communication must be bound to a real project_send_message start');
   }

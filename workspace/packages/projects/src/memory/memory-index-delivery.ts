@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
+import { nativeSourceDigest } from '../shared/native-source-host.ts'
 import type { MemoryContext, MemoryContextInvalidation, MemoryCurrentReference, MemoryIndexEntry, StoredMemorySource } from './memory-types.ts'
 
 export type MemoryIndexProjection = Pick<MemoryContext, 'projectId' | 'index' | 'entries' | 'indexSynchronized' | 'issues'
@@ -35,10 +36,10 @@ export function prepareMemoryIndexState(state: MemoryIndexDeliveryState, current
   const byId = new Map(entries.map(entry => [entry.id, entry]))
   const references = structuredClone(current.currentReferences ?? [])
   const invalidations = memoryInvalidations(state, current, observedReads)
-  const status = JSON.stringify({ synchronized: current.indexSynchronized, issues: current.issues,
+  const status = nativeSourceDigest({ synchronized: current.indexSynchronized, issues: current.issues,
     availability: current.availability ?? 'available', references, invalidations })
   const next: MemoryIndexDeliveryState = {
-    projectId: current.projectId, index: current.index, entries,
+    projectId: current.projectId, index: nativeSourceDigest(current.index), entries,
     readRevisions: Object.fromEntries(Object.entries(state.readRevisions).filter(([id]) => byId.has(id))),
     references, invalidations, status,
   }
@@ -69,6 +70,18 @@ export function memoryInvalidations(state: MemoryIndexDeliveryState, current: Me
     if (available && entry !== undefined) {
       const suppliedChanged = old !== undefined && (!isDeepStrictEqual(old, entry)
         || (previousReference !== undefined && reference !== undefined && !isDeepStrictEqual(previousReference, reference)))
+      const readMatchesCurrent = read !== undefined
+        && read.revision === entry.revision
+        && read.generation === entry.generation
+        && isDeepStrictEqual(read.scope, entry.scope)
+        && (reference === undefined || isDeepStrictEqual(read.sources, reference.sources))
+      const markedCurrent = read === undefined
+        && state.readRevisions[id] === entry.revision
+        && entry.generation === undefined
+        && !suppliedChanged
+      // Once the session has completed a read of the current revision/generation/scope,
+      // any prior 'revised' invalidation is resolved and clears on subsequent turns.
+      if (readMatchesCurrent || markedCurrent) continue
       const readChanged = read !== undefined && (read.revision !== entry.revision || read.generation !== entry.generation || !isDeepStrictEqual(read.scope, entry.scope))
       const revised = suppliedChanged || readChanged
       if (!revised && prior?.status !== 'revised') continue

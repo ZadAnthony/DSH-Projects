@@ -1,20 +1,17 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type {
   InjectFace,
   PropsLocale,
   PropsRenderSlots,
   PropsRuntime,
-} from "@deepseek-ai/dsh-client-ui-slots";
-import type {
-  ProjectDetail,
-  ProjectSessionRecord,
-} from "../public-types.ts";
+} from "@deepseek-ai/dsh-client-ui-slots/client";
+import type { ProjectDetail } from "../public-types.ts";
 import type { NativeEventSource } from "../shared/source-types.ts";
 import type {
   ProjectPanelReference,
   ProjectsPanelActions,
 } from "./controller.ts";
-import { LoadingState } from "./ui/index.ts";
+import { Button, ErrorBoundary, LoadingState } from "./ui/index.ts";
 import {
   ProjectListScreen,
   type ProjectListReadState,
@@ -30,6 +27,7 @@ import {
 } from "./hooks/useProjectLifecycleDialogs.ts";
 import { useExecutionCreation } from "./hooks/useExecutionCreation.ts";
 import {
+  useProjectListLoader,
   useProjectListNavigation,
   type SettingsWindowState,
 } from "./hooks/useProjectListNavigation.ts";
@@ -80,6 +78,10 @@ type ProjectPanelProps = PropsRuntime<"main"> &
     ) => ReactNode;
   };
 
+const noopUnsubscribe = () => {};
+const subscribeDisconnectedNoop = () => noopUnsubscribe;
+const getDisconnectedFalse = () => false;
+
 /** Projects main panel: native chats, project-local navigation, and read-only module surfaces. */
 export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
   const {
@@ -94,6 +96,11 @@ export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
   const projectDetail = props.useProjectDetail((detail) => detail);
   const projectWatchInterruption = props.useProjectWatchInterruption(
     (value) => value,
+  );
+  const memoryWatchDisconnected = useSyncExternalStore(
+    props.memoryWatchDisconnected?.subscribe ?? subscribeDisconnectedNoop,
+    props.memoryWatchDisconnected?.getSnapshot ?? getDisconnectedFalse,
+    getDisconnectedFalse,
   );
   const projectNavigation = props.useProjectNavigation(
     (navigation) => navigation,
@@ -122,16 +129,7 @@ export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
     useState<ReferenceRefreshRequest>();
 
   const viewEpoch = useRef(0);
-  const replyNavigation = useRef<AbortController>();
-  const selectExecutionRef = useRef<
-    (
-      detail: ProjectDetail,
-      session: ProjectSessionRecord,
-      origin?: "central" | "overview",
-    ) => void
-  >(() => {});
-  const resetSideRef = useRef<() => void>(() => {});
-  const refreshListRef = useRef<() => Promise<void>>(async () => {});
+  const replyNavigation = useRef<AbortController | undefined>(undefined);
 
   const layout = useWorkspaceLayout({
     screen,
@@ -148,19 +146,7 @@ export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
     projectNavigation,
     conversationFileRequest,
     viewEpoch,
-    overviewOpen: layout.overviewOpen,
-    setOverviewOpen: layout.setOverviewOpen,
-    sideView: layout.sideView,
-    setSideView: layout.setSideView,
-    visibleConversation: layout.visibleConversation,
-    setVisibleConversation: layout.setVisibleConversation,
-    setFeedbackFocus: layout.setFeedbackFocus,
-    libraryOpener: layout.libraryOpener,
-    libraryFocusSource: layout.libraryFocusSource,
-    sideOpeners: layout.sideOpeners,
-    sideFocusRequest: layout.sideFocusRequest,
-    selectExecution: (detail, session, origin) =>
-      selectExecutionRef.current(detail, session, origin),
+    layout,
     setError,
     libraryActions: props.libraryActions,
     readProjectSource: props.readProjectSource,
@@ -188,18 +174,39 @@ export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
     setSettingsWindow,
   });
 
+  const resetWorkspaceSide = (): void => {
+    reading.resetReadingState();
+    setScheduleWindow(undefined);
+    setScheduleCloseConfirmation(false);
+    layout.resetLayoutSide();
+    execution.setExecutionCreateOrigin(undefined);
+  };
+
+  const listLoader = useProjectListLoader({
+    listProjects,
+    listRead,
+    setListRead,
+    setScreen,
+    setBusy,
+    setError,
+    setWarning,
+    viewEpoch,
+  });
+
   const lifecycle = useProjectLifecycleDialogs({
     screen,
     setScreen,
     projectDetail,
+    projectWatchInterruption,
     viewEpoch,
     listProjects,
+    getProject,
     setListRead,
     activate,
     watchProject,
     release,
-    refreshList: () => refreshListRef.current(),
-    resetSide: () => resetSideRef.current(),
+    refreshList: () => listLoader.loadProjectList(),
+    resetSide: resetWorkspaceSide,
     setOverviewOpen: layout.setOverviewOpen,
     setSideView: layout.setSideView,
     setSettingsWindow,
@@ -216,16 +223,12 @@ export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
   });
 
   const resetSide = (): void => {
-    reading.resetReadingState();
-    setScheduleWindow(undefined);
-    setScheduleCloseConfirmation(false);
+    resetWorkspaceSide();
     lifecycle.resetLifecycleDialogs();
-    layout.resetLayoutSide();
-    execution.setExecutionCreateOrigin(undefined);
   };
-  resetSideRef.current = resetSide;
 
   const listNav = useProjectListNavigation({
+    screen,
     projectDetail,
     listRead,
     setListRead,
@@ -240,6 +243,7 @@ export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
     replyNavigation,
     layout,
     lifecycle,
+    listLoader,
     resetSide,
     listProjects,
     getProject,
@@ -249,7 +253,6 @@ export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
     release,
     t,
   });
-  refreshListRef.current = listNav.refreshList;
 
   const nav = useProjectNavigationEffects({
     screen,
@@ -276,17 +279,31 @@ export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
     setWarning,
     t,
   });
-  selectExecutionRef.current = nav.selectExecution;
 
-  const settingsActions = {
-    updateProject: props.updateProject,
-    memoryActions: props.memoryActions,
-    executionDefaultsActions: props.executionDefaultsActions,
-    sessionInstructionsActions: props.sessionInstructionsActions,
-    projectInstructionsActions: props.projectInstructionsActions,
-    settingsEnvironment: props.settingsEnvironment,
-    usageActions: props.usageActions,
-  };
+  const settingsActions = useMemo(
+    () => ({
+      updateProject: props.updateProject,
+      memoryActions: props.memoryActions,
+      executionDefaultsActions: props.executionDefaultsActions,
+      sessionInstructionsActions: props.sessionInstructionsActions,
+      projectInstructionsActions: props.projectInstructionsActions,
+      settingsEnvironment: props.settingsEnvironment,
+      usageActions: props.usageActions,
+      readBackgroundBotStatus: props.readBackgroundBotStatus,
+      retryBackgroundMemoryBot: props.retryBackgroundMemoryBot,
+    }),
+    [
+      props.updateProject,
+      props.memoryActions,
+      props.executionDefaultsActions,
+      props.sessionInstructionsActions,
+      props.projectInstructionsActions,
+      props.settingsEnvironment,
+      props.usageActions,
+      props.readBackgroundBotStatus,
+      props.retryBackgroundMemoryBot,
+    ],
+  );
 
   const operationDialogs = (
     <ProjectOperationDialogs
@@ -314,48 +331,55 @@ export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
 
   if (screen.kind === "list") {
     return (
-      <ProjectListScreen
-        operationDialogs={operationDialogs}
-        settingsWindow={settingsWindow}
-        projectDetail={projectDetail}
-        listActionProjectId={listNav.listActionProjectId}
-        projectWatchInterruption={projectWatchInterruption}
-        settingsActions={settingsActions}
-        pickWorkspaceDirectory={props.pickWorkspaceDirectory}
-        readProjectForSettings={listNav.readProjectForSettings}
-        onCloseSettings={() => setSettingsWindow(undefined)}
-        onOpenProject={(projectId, executionSessionId) => {
-          void listNav.openProject(projectId, executionSessionId);
-        }}
-        onOpenProjectListAction={(project, action) => {
-          void listNav.openProjectListAction(project, action);
-        }}
-        currentListRead={listNav.currentListRead}
-        showArchivedProjects={listNav.showArchivedProjects}
-        onArchiveFilter={listNav.setShowArchivedProjects}
-        projectNameQuery={listNav.projectNameQuery}
-        onNameQuery={listNav.setProjectNameQuery}
-        showCreate={listNav.showCreate}
-        onOpenCreate={listNav.openCreateDialog}
-        onCancelCreate={() => listNav.setShowCreate(false)}
-        onCreateProject={(input) => {
-          void listNav.createProjectFromForm(input);
-        }}
-        busy={busy}
-        lifecycleBusy={lifecycle.lifecycleBusy}
-        renameBusy={lifecycle.renameBusy}
-        error={error}
-        projectCreationErrorDetails={listNav.projectCreationErrorDetails}
-        projectWorkspaceError={listNav.projectWorkspaceError}
-        onClearWorkspaceError={() => listNav.setProjectWorkspaceError(undefined)}
-        warning={warning}
-        lifecycleNotice={lifecycle.lifecycleNotice}
-        projectLifecycleResult={lifecycle.projectLifecycleResult}
-        onRetryList={() => {
-          void listNav.refreshList();
-        }}
-        t={t}
-      />
+      <ErrorBoundary
+        resetKey={settingsWindow?.page ?? "list"}
+        translate={t}
+        scope="project-list"
+        onReset={() => setSettingsWindow(undefined)}
+      >
+        <ProjectListScreen
+          operationDialogs={operationDialogs}
+          settingsWindow={settingsWindow}
+          projectDetail={projectDetail}
+          listActionProjectId={listNav.listActionProjectId}
+          projectWatchInterruption={projectWatchInterruption}
+          settingsActions={settingsActions}
+          pickWorkspaceDirectory={props.pickWorkspaceDirectory}
+          readProjectForSettings={listNav.readProjectForSettings}
+          onCloseSettings={() => setSettingsWindow(undefined)}
+          onOpenProject={(projectId, executionSessionId) => {
+            void listNav.openProject(projectId, executionSessionId);
+          }}
+          onOpenProjectListAction={(project, action) => {
+            void listNav.openProjectListAction(project, action);
+          }}
+          currentListRead={listNav.currentListRead}
+          showArchivedProjects={listNav.showArchivedProjects}
+          onArchiveFilter={listNav.setShowArchivedProjects}
+          projectNameQuery={listNav.projectNameQuery}
+          onNameQuery={listNav.setProjectNameQuery}
+          showCreate={listNav.showCreate}
+          onOpenCreate={listNav.openCreateDialog}
+          onCancelCreate={() => listNav.setShowCreate(false)}
+          onCreateProject={(input) => {
+            void listNav.createProjectFromForm(input);
+          }}
+          busy={busy}
+          lifecycleBusy={lifecycle.lifecycleBusy}
+          renameBusy={lifecycle.renameBusy}
+          error={error}
+          projectCreationErrorDetails={listNav.projectCreationErrorDetails}
+          projectWorkspaceError={listNav.projectWorkspaceError}
+          onClearWorkspaceError={() => listNav.setProjectWorkspaceError(undefined)}
+          warning={warning}
+          lifecycleNotice={lifecycle.lifecycleNotice}
+          projectLifecycleResult={lifecycle.projectLifecycleResult}
+          onRetryList={() => {
+            void listNav.refreshList();
+          }}
+          t={t}
+        />
+      </ErrorBoundary>
     );
   }
 
@@ -366,7 +390,21 @@ export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
     return (
       <main className="dsh-projects dsp-theme">
         <div className="dsh-projects__list-page">
-          <LoadingState label={t("project.loading")} />
+          {screen.kind === "deletion" ? (
+            <div className="dsh-projects__list-column dsh-projects__deletion-page">
+              <Button
+                variant="ghost"
+                size="sm"
+                type="button"
+                onClick={listNav.returnToList}
+              >
+                {t("project.back")}
+              </Button>
+              <LoadingState label={t("deletion.processing")} rows={1} />
+            </div>
+          ) : (
+            <LoadingState label={t("project.loading")} />
+          )}
         </div>
       </main>
     );
@@ -396,6 +434,7 @@ export function ProjectsPanel(props: ProjectPanelProps): ReactNode {
       references={screen.references}
       projectNavigation={projectNavigation}
       projectWatchInterruption={projectWatchInterruption}
+      memoryWatchDisconnected={memoryWatchDisconnected}
       operationDialogs={operationDialogs}
       layout={layout}
       reading={reading}

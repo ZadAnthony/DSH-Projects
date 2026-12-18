@@ -1,7 +1,7 @@
 /** Communication views read the saved chat copy, independently of short tool receipts. */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Button, DisclosureRow, ErrorState, IconCodeOutlineRegular, IconPaperPlaneOutlineRegular, LoadingState, StateDot, Tag, ToolCard } from './ui/index.ts'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { MessageImageLoader } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import type {
   ProjectCommunicationRead, ProjectCommunicationSnapshot,
@@ -53,16 +53,46 @@ type RecipientProps = ProjectCommunicationMessagePresentation & Locale & Actions
 
 type Saved = Extract<ProjectCommunicationRead, { kind: 'communication' }>
 
-function useSaved(request: ReadProjectCommunicationRequest | undefined, read: Actions['readCommunication'], revision?: number) {
+function isFinalPersistence(value: string | undefined): boolean {
+  return value === 'flushed' || value === 'failed' || value === 'unavailable'
+}
+
+/** Terminal saved communication copies do not need live holder-event refreshes. */
+function isCommunicationSettled(value: ProjectCommunicationRead | undefined, role: 'sender' | 'recipient'): boolean {
+  if (value === undefined) return false
+  if (value.kind === 'legacy' || value.kind === 'unsupported') return true
+  if (value.kind !== 'communication') return false
+  if (value.phase !== undefined && value.phase !== 'settled' && value.phase !== 'preparation-failed') return false
+  if (value.result === 'unknown') return false
+  const facts = value.facts as (Saved['facts'] & { readonly consumption?: string }) | undefined
+  if (facts === undefined) return value.phase === 'settled' || value.phase === 'preparation-failed'
+  if (facts.insertion === 'unknown' || facts.wakeup === 'unknown') return false
+  if (role === 'recipient' && (facts.consumption === 'not-observed' || facts.consumption === 'unknown')) return false
+  if (value.result === 'delivered') {
+    return isFinalPersistence(facts.senderPersistence)
+      && isFinalPersistence(facts.recipientPersistence)
+      && (facts.admissionPersistence === undefined || isFinalPersistence(facts.admissionPersistence))
+  }
+  const recipientDone = facts.recipientPersistence === 'not-started' || isFinalPersistence(facts.recipientPersistence)
+  const admissionDone = facts.admissionPersistence === undefined || facts.admissionPersistence === 'not-started' || isFinalPersistence(facts.admissionPersistence)
+  const senderDone = value.phase === 'preparation-failed'
+    ? facts.senderPersistence === 'not-started' || isFinalPersistence(facts.senderPersistence)
+    : isFinalPersistence(facts.senderPersistence)
+  return senderDone && recipientDone && admissionDone
+}
+
+function useSaved(request: ReadProjectCommunicationRequest | undefined, read: Actions['readCommunication'], revision?: number, isSettled?: (value: ProjectCommunicationRead) => boolean) {
   const key = JSON.stringify(request)
-  const [state, setState] = useState<{ key: string | undefined; value?: ProjectCommunicationRead; failed?: boolean }>(() => ({ key: undefined }))
+  const [state, setState] = useState<{ key: string | undefined; value?: ProjectCommunicationRead; serialized?: string; failed?: boolean }>(() => ({ key: undefined }))
   const refresh = useRef<() => void>(() => {})
   useEffect(() => {
     if (request === undefined) return
     const controller = new AbortController()
     let reading = false
     let requested = false
+    let done = false
     refresh.current = () => {
+      if (done) return
       requested = true
       if (reading) return
       reading = true
@@ -71,13 +101,19 @@ function useSaved(request: ReadProjectCommunicationRequest | undefined, read: Ac
           requested = false
           try {
             const value = await read(request, controller.signal)
-            if (!controller.signal.aborted) setState({ key, value })
+            if (!controller.signal.aborted) {
+              if (isSettled?.(value)) done = true
+              const serialized = JSON.stringify(value)
+              setState(previous => previous.key === key && !previous.failed && previous.serialized === serialized ? previous : { key, value, serialized })
+            }
           } catch {
-            if (!controller.signal.aborted) setState({ key, failed: true })
+            if (!controller.signal.aborted) {
+              setState(previous => previous.key === key && previous.failed === true && previous.value === undefined ? previous : { key, failed: true })
+            }
           }
           // Holder output can change while this saved copy is being read. Publish
           // the completed read first, then coalesce its later fact refreshes.
-        } while (requested && !controller.signal.aborted)
+        } while (requested && !done && !controller.signal.aborted)
         reading = false
       })()
     }
@@ -94,7 +130,9 @@ function Link({ saved, target, label, resolveCommunicationNavigation, beginNavig
   const [opening, setOpening] = useState(false)
   const [failure, setFailure] = useState<string>()
   const describeFailure = (error: unknown) => error instanceof Error ? error.message : typeof error === 'string' ? error : t('communication.sourceReadError')
-  const request = useMemo(() => ({ projectId: saved.projectId, record: saved.record, target }), [saved.projectId, saved.record, JSON.stringify(target)])
+  const recordKey = JSON.stringify(saved.record)
+  const targetKey = JSON.stringify(target)
+  const request = useMemo(() => ({ projectId: saved.projectId, record: saved.record, target }), [saved.projectId, recordKey, targetKey])
   useEffect(() => {
     const controller = new AbortController()
     setLink(undefined); setFailure(undefined)
@@ -255,8 +293,9 @@ function PersistentFacts({ saved, t }: { saved: Saved } & Locale) {
 /** Native disclosure retains the complete invocation and saved receipt, without a char cap. */
 function Receipt({ value, t }: { value: unknown } & Locale) {
   const [open, setOpen] = useState(false)
+  const formatted = useMemo(() => open ? JSON.stringify(value, null, 2) : undefined, [open, value])
   return <DisclosureRow title={t('communication.toolReceipt')} icon={<IconCodeOutlineRegular />} open={open} expandable expandOnRowClick onToggle={() => setOpen(previous => !previous)}>
-    <pre className="projects-ui__tool-card-raw">{JSON.stringify(value, null, 2)}</pre>
+    {formatted !== undefined && <pre className="projects-ui__tool-card-raw">{formatted}</pre>}
   </DisclosureRow>
 }
 
@@ -271,19 +310,29 @@ function DeliveryStatus({ saved, t }: { saved: Saved } & Locale) {
 export function ProjectCommunicationCard(props: SenderProps) {
   const { phase, block, sessionId, readCommunication, resolveCommunicationInvocation, t, loadImage } = props
   const [revision, setRevision] = useState(0)
-  useEffect(() => props.subscribeCommunicationChanges?.(String(sessionId), () => { setRevision(value => value + 1) }), [sessionId, props.subscribeCommunicationChanges])
   const eventSeq = phase === 'result' ? block.seq : undefined
   const key = JSON.stringify([sessionId, props.callId, phase, eventSeq])
-  const [located, setLocated] = useState<{ readonly key: string; readonly request?: ReadProjectCommunicationRequest; readonly failed?: boolean }>()
+  const [located, setLocated] = useState<{ readonly key: string; readonly request?: ReadProjectCommunicationRequest; readonly requestKey?: string; readonly failed?: boolean }>()
   useEffect(() => {
     if (phase === 'preparing') return
     const abort = new AbortController()
     void resolveCommunicationInvocation({ holderHostSessionId: String(sessionId), callId: props.callId, phase, eventSeq }, abort.signal).then(request => {
-      if (!abort.signal.aborted) setLocated({ key, ...(request === undefined ? {} : { request }) })
-    }, () => { if (!abort.signal.aborted) setLocated({ key, failed: true }) })
+      if (!abort.signal.aborted) {
+        const requestKey = JSON.stringify(request)
+        setLocated(previous => previous !== undefined && previous.key === key && !previous.failed && previous.requestKey === requestKey
+          ? previous : { key, requestKey, ...(request === undefined ? {} : { request }) })
+      }
+    }, () => {
+      if (!abort.signal.aborted) setLocated(previous => previous?.key === key && previous.failed ? previous : { key, failed: true })
+    })
     return () => { abort.abort() }
   }, [key, resolveCommunicationInvocation, revision])
-  const state = useSaved(located?.key === key ? located.request : undefined, readCommunication, revision)
+  const state = useSaved(located?.key === key ? located.request : undefined, readCommunication, revision, value => phase === 'result' && isCommunicationSettled(value, 'sender'))
+  const settled = phase === 'result' && isCommunicationSettled(state.value, 'sender')
+  useEffect(() => {
+    if (settled) return
+    return props.subscribeCommunicationChanges?.(String(sessionId), () => { setRevision(value => value + 1) })
+  }, [sessionId, props.subscribeCommunicationChanges, settled])
   if (state.value?.kind === 'legacy') return <ProjectsToolCard {...props} />
   const saved = state.value?.kind === 'communication' ? state.value : undefined
   return <ToolCard title={savedTitle(saved, t('communication.sent'), t)} icon={<IconPaperPlaneOutlineRegular />}
@@ -312,8 +361,12 @@ export function ProjectCommunicationMessage(props: RecipientProps) {
   const request = useMemo<ReadProjectCommunicationRequest | undefined>(() => !supported || message.messageId === undefined ? undefined
     : { holderHostSessionId: String(sessionId), locator: { kind: 'recipient', messageId: String(message.messageId) } }, [supported, sessionId, message.messageId])
   const [revision, setRevision] = useState(0)
-  useEffect(() => props.subscribeCommunicationChanges?.(String(sessionId), () => { setRevision(value => value + 1) }), [sessionId, props.subscribeCommunicationChanges])
-  const state = useSaved(request, readCommunication, revision)
+  const state = useSaved(request, readCommunication, revision, value => isCommunicationSettled(value, 'recipient'))
+  const settled = legacy || !supported || message.messageId === undefined || isCommunicationSettled(state.value, 'recipient')
+  useEffect(() => {
+    if (settled) return
+    return props.subscribeCommunicationChanges?.(String(sessionId), () => { setRevision(value => value + 1) })
+  }, [sessionId, props.subscribeCommunicationChanges, settled])
   if (legacy || state.value?.kind === 'legacy') return props.renderOriginal()
   const saved = state.value?.kind === 'communication' ? state.value : undefined
   return <ToolCard title={savedTitle(saved, t('communication.received'), t)} icon={<IconPaperPlaneOutlineRegular />}

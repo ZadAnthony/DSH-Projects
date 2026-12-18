@@ -31,7 +31,7 @@ export interface ProjectClientRemotePort {
   uiPrompt: SessionRemote['prompt']
   uiCancel: SessionRemote['cancel']
   uiUpdateQueue: SessionRemote['updateQueue']
-  uiModelCatalog: SessionRemote['modelCatalog']
+  uiModelCatalog: ClientRemote['models']['catalog']
   uiSelectModel: SessionRemote['selectModel']
 }
 
@@ -82,4 +82,6 @@ export interface ProjectRemoteShimOptions {
   readonly captureTarget: (id: SessionId) => ProjectUiTarget
   /** Explicit read-only invalidations from the root entry or the owning parent domain. */
   readonly hostNotifications?: ProjectNativeHostNotificationSource
+  /** Optional Session-authorized file stat for `@` mention presence confirmation. */
+  readonly statWorkspaceFile?: ClientRemote['workspaceFiles']['stat']
 }

@@ -1,19 +1,20 @@
 /** Full Projects product, composed solely inside its independent native Client domain. */
 import { Context } from '@deepseek-ai/cordis'
-import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType, type ReactNode } from 'react'
+import type { ReactNode } from 'react'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
 import type { RemoteHostFacts } from '@deepseek-ai/dsh-api-gateway/client'
 import { apply as applyRenderer } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { apply as applyUiSession } from '@deepseek-ai/dsh-client-ui-session/client'
+import { apply as applySessionStatus } from '@deepseek-ai/dsh-client-ui-session-status/client'
+import UiResponsiveService from '@deepseek-ai/dsh-client-ui-responsive/client'
 import { apply as applyTools } from '@deepseek-ai/dsh-client-ui-tool/client'
 import { apply as applyAttachments } from '@deepseek-ai/dsh-client-ui-attachment/client'
 import { apply as applyFileDrag } from '@deepseek-ai/dsh-client-ui-file-drag/client'
-import { conversationPhase } from '@deepseek-ai/dsh-client-ui-conversation/client'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
-import type { SessionBinding, SessionReference } from '@deepseek-ai/dsh-api-session-controller/client'
+import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand'
-import type { HostObservable, PropsRuntime, PropsRenderSlots, PropsRenderFactories, PropsLocale, SessionProviderComponent, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
+import { brandString } from '@deepseek-ai/dsh-brand'
+import type { ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import type { WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -25,26 +26,39 @@ import type { NativeEventSource, NativeProjectSource } from '../../shared/source
 import type { NativeFileOpenPort, ProjectLogicalBinding, ProjectPanelReference, ProjectsRemote } from '../../client/controller.ts'
 import type { ProjectCommunicationInjected, ProjectCommunicationFileContext } from '../../client/ProjectCommunicationCard.tsx'
 import { projectSourceNavigation, type ProjectConversationFilePage } from '../../client/workflow-navigation.ts'
-import type { ProjectUiCarrierAddress, ProjectUiTarget, ProjectUiFileReadRequest, ProjectUiFileBytesRequest, ProjectUiChangesRequest, ProjectUiChangesDiffRequest, ProjectUiChangesSummary, ProjectUiSubagentInfo } from '../ui-host/types.ts'
+import type { ProjectUiCarrierAddress, ProjectUiTarget, ProjectUiFileReadRequest, ProjectUiFileBytesRequest, ProjectUiChangesRequest, ProjectUiChangesDiffRequest, ProjectUiChangesSummary } from '../ui-host/types.ts'
 import { ProjectSessions } from './sessions.ts'
 import { ProjectRemoteShim, type FullProjectClientRemotePort, type ProjectInteractionSubmission } from './remote-shim.ts'
 import { ProjectClientPreferences, type ProjectClientPreferenceBridge } from './preferences.ts'
-import { installProjectNativeAccess } from './access.ts'
+import { installProjectNativeAccess, installProjectNativeModules } from './access.ts'
 import { applyProjectConversation, type ProjectDraftRegistry } from './compat/input/index.ts'
 import { sameCarrier, type CarrierAddress } from './draft/types.ts'
 import { installProjectNativeCapabilities, type ProjectNativeCapabilities, type ProjectNativeToolCapabilityPorts } from './capabilities/index.ts'
 import { installProjectProductToolViews, installProjectProductUi, type ProjectConversationPresentation } from './product/index.tsx'
 import { ProjectFileReaderOwner, ProjectFocusOwner, ProjectReadDomain, ProjectReadSessions, installProjectChat, type ProjectFileBinding } from './read/index.tsx'
-import { ProjectSubagentDomain, sameSubagentAddress } from './subagent/index.tsx'
+import { ProjectSubagentDomain } from './subagent/index.tsx'
 import type { SubagentAddress } from '@deepseek-ai/dsh-subagent/client'
 import { ProjectMainModelControl } from '../../client/ProjectMainModelControl.tsx'
-import type { ProjectsTranslate } from '../../client/ui/copy.ts'
-import { ProjectReplyLinksHost, useProjectReplyLinksNavigation, type ProjectReplyLinksNavigation } from '../../client/ProjectReplySessionLinks.tsx'
-import { ErrorState, IconAction, IconCloseOutlineRegular, LoadingState, Tooltip } from '../../client/ui/index.ts'
 import type { WorkspaceFileDiff } from '@deepseek-ai/dsh-workspace-changes/types'
 import { en } from './native/locales/en.ts'
 import { zh } from './native/locales/zh.ts'
-import { ProjectMainWelcomeContext } from './ProjectMainWelcome.tsx'
+import {
+  MAX_RETAINED_CHILD_ASIDES, coordinateFocusKey, normalizeSubagentAddress, painted, record,
+  resolveSubagentRootProof, subagentAsideKey, usableAsideFocus, verifySubagentCarrierOwner,
+  verifySubagentCatalogAncestry, type AsideReturnFocus, type Focus, type ProjectChildAside,
+  type SourceFocusIntent,
+} from './full-domain-asides.ts'
+import {
+  ChildAsidePane, LiveModel, LivePane, NativePane, ProductRoot, ProjectPresetDock,
+  ReadModel, ReaderPane, RecordedAside, SubagentAsides, SubmissionContent,
+  installProjectNativePaneSeats,
+} from './full-domain-panes.tsx'
+
+export { MAX_RETAINED_CHILD_ASIDES, type AsideReturnFocus, type ProjectChildAside } from './full-domain-asides.ts'
+export {
+  ChildAsidePane, LiveModel, LivePane, NativePane, ProductRoot, ReadModel, ReaderPane,
+  RecordedAside, SubagentAsides, SubmissionContent, installProjectNativePaneSeats,
+}
 
 export interface FullProjectProductRemote extends FullProjectClientRemotePort, ProjectsRemote {
   uiConfigurationStatus(signal?: AbortSignal): Promise<RemoteResult<ProjectUiConfigurationStatus>>
@@ -69,351 +83,6 @@ export interface FullProjectClientDomainOptions {
   readonly revealProjects?: () => void
 }
 
-type Focus = ProjectConversationPresentation['focus']
-interface SourceFocusIntent {
-  readonly revision: number
-  readonly detail: ProjectDetail
-  readonly source: NativeProjectSource
-  /** Exact navigation produced by this source gesture, not a coincident coordinate prop. */
-  readonly coordinate?: string
-}
-function coordinateFocusKey(sessionId: string, focus: NonNullable<Focus>): string {
-  return JSON.stringify([sessionId, focus.id, focus.eventSeq, focus.messageId ?? null])
-}
-interface RenderBridge {
-  readonly Provider: SessionProviderComponent
-  native(focus: Focus, visible?: boolean, identity?: ProjectConversationIdentity): ReactNode
-  model(): ReactNode
-}
-interface ProjectConversationIdentity {
-  readonly projectName: string
-  readonly role: 'main' | 'execution'
-}
-const RenderContext = createContext<RenderBridge | undefined>(undefined)
-const ProjectPresetDockContext = createContext<ReactNode>(null)
-function ProjectPresetDock() { return useContext(ProjectPresetDockContext) }
-
-declare module '@deepseek-ai/dsh-client-ui-slots' {
-  interface SlotMap {
-    'projects.native.conversation': { kind: 'single'; scope: 'session'; owner: { readonly focus?: Focus; readonly visible?: boolean; readonly identity?: ProjectConversationIdentity } }
-    'projects.native.model': { kind: 'single'; scope: 'session' }
-    'projects.native.session.actions': { kind: 'list'; scope: 'session' }
-    'projects.native.session.actions.subagent.footer': { kind: 'list'; scope: 'session' }
-    'projects.native.preset': { kind: 'single'; scope: 'session-maybe' }
-  }
-}
-
-/** The original header/content own their declarations. Reuse only these four native leaves. */
-function installProjectNativePaneSeats(ctx: Context): void {
-  for (const [source, target, ids] of [
-    ['conversation.session.header.actions', 'projects.native.session.actions', new Set(['agent-preset', 'subagent-catalog', 'job-list'])],
-    ['conversation.hero.agentPreset', 'projects.native.preset', undefined],
-    ['conversation.session.header.actions.subagent.footer', 'projects.native.session.actions.subagent.footer', undefined],
-  ] as const) ctx.slots.inject(target, () => {
-    const installed = new Map<StoredEntry, () => void>()
-    const update = () => {
-      const entries = ctx.slots.entriesOfSlot(source).filter(entry => ids === undefined || entry.options.id !== undefined && ids.has(entry.options.id))
-      for (const [entry, close] of installed) if (!entries.includes(entry)) { close(); installed.delete(entry) }
-      for (const entry of entries) if (!installed.has(entry)) {
-        const hasCatalogFooter = entry.children?.['conversation.session.header.actions.subagent.footer'] !== undefined
-        // 原声明仍由宿主叶子持有；私有镜像只声明自己的页脚，并保留真实渲染与卸载通路。
-        const Native = entry.component as ComponentType<Record<string, unknown>>
-        const component = hasCatalogFooter
-          ? ({ renderSlot, ...props }: Record<string, unknown> & PropsRenderSlots<'projects.native.session.actions.subagent.footer'>) => <Native {...props}
-            renderSlot={((key, owner, options) => {
-              if (key !== 'conversation.session.header.actions.subagent.footer') throw new Error(`Unexpected native catalog child ${key}`)
-              return renderSlot('projects.native.session.actions.subagent.footer', owner, options)
-            }) satisfies PropsRenderSlots<'conversation.session.header.actions.subagent.footer'>['renderSlot']} />
-          : entry.component
-        installed.set(entry, ctx.slots.register({
-          ...entry.options, name: target, inject: entry.inject, locale: entry.locale, store: entry.store, select: entry.select,
-          ...(hasCatalogFooter ? { children: { 'projects.native.session.actions.subagent.footer': { kind: 'list', scope: 'session' } } } : {}),
-        } as never, component as never))
-      }
-    }
-    update()
-    const stop = ctx.slots.subscribe(source, update)
-    return () => { stop(); for (const close of installed.values()) close(); installed.clear() }
-  })
-}
-
-function ProductRoot({ renderSlot, SessionProvider, domain, t }: PropsRuntime<'root'> & PropsLocale<'projects'> & PropsRenderSlots<'main' | 'shell.overlay' | 'projects.native.conversation' | 'projects.native.model'> & { readonly domain: FullProjectClientDomain }) {
-  const navigationFailure = useSyncExternalStore(domain.navigationFailure.subscribe, domain.navigationFailure.getSnapshot)
-  const submissionFailure = useSyncExternalStore(domain.submissionFailure.subscribe, domain.submissionFailure.getSnapshot)
-  const bridge = useMemo<RenderBridge>(() => ({ Provider: SessionProvider,
-    native: (focus, visible, identity) => renderSlot('projects.native.conversation', { focus, visible, identity }),
-    model: () => renderSlot('projects.native.model', {}),
-  }), [SessionProvider, renderSlot])
-  return <ProjectReplyLinksHost><RenderContext.Provider value={bridge}><div className="dsh-projects-native-domain" style={{ width: '100%', height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', position: 'relative' }}>
-    {navigationFailure !== undefined && <ErrorState inline title={t('wholeRead.navigation.failed')} description={t('wholeRead.navigation.recovery')} diagnostic={{ label: t('wholeRead.navigation.failed'), content: navigationFailure }}>
-      <IconAction aria-label={t('wholeRead.navigation.dismiss')} title={t('wholeRead.navigation.dismiss')} icon={<IconCloseOutlineRegular />} onClick={() => domain.navigationFailure.set(undefined)} />
-    </ErrorState>}
-    {submissionFailure !== undefined && <ErrorState inline title={t('wholeRead.submission.failed')} description={t('wholeRead.submission.recovery')}>
-      <p>{t('wholeRead.submission.retained')}</p>
-      <SubmissionContent value={submissionFailure} translate={t} />
-      <IconAction aria-label={t('wholeRead.navigation.dismiss')} title={t('wholeRead.navigation.dismiss')} icon={<IconCloseOutlineRegular />} onClick={() => domain.submissionFailure.set(undefined)} />
-    </ErrorState>}
-    {renderSlot('main', {}, { entryKey: 'projects' })}{renderSlot('shell.overlay', {})}<SubagentAsides domain={domain} translate={t} /><RecordedAside domain={domain} translate={t} />
-  </div></RenderContext.Provider></ProjectReplyLinksHost>
-}
-
-function SubmissionContent({ value: { item, response }, translate: t }: { readonly value: Extract<ProjectInteractionSubmission, { status: 'failed' }>; readonly translate: ProjectsTranslate }) {
-  if (response.kind === 'approval') return <p>{t('wholeRead.submission.approval')}：{t(`wholeRead.submission.outcome.${response.outcome}`)}</p>
-  if (response.kind !== 'question' || item.kind !== 'question') return null
-  return <dl>{response.answer.answers.map((answer, index) => {
-    const question = item.questions.find(question => question.id === answer.id)
-    return question === undefined ? null : <div key={index}><dt>{question.question}</dt><dd>{answer.selected.map((selection, index) => <p key={index}>{selection}</p>)}{answer.custom !== undefined && <p style={{ whiteSpace: 'pre-wrap' }}>{answer.custom}</p>}</dd></div>
-  })}</dl>
-}
-
-function LivePane({ panel, focus, visible = true, projectName }: { readonly panel: ProjectPanelReference; readonly focus: Focus; readonly visible?: boolean; readonly projectName?: string }) {
-  const bridge = useContext(RenderContext)
-  if (bridge === undefined) throw new Error('Project conversation rendered outside its private renderer')
-  const Provider = bridge.Provider
-  const currentProjectName = projectName !== undefined ? projectName : panel.detail.project.name
-  return <Provider session={panel.reference}>{bridge.native(focus, visible, { projectName: currentProjectName, role: panel.session.role })}</Provider>
-}
-function LiveModel({ panel }: { readonly panel: ProjectPanelReference }) {
-  const bridge = useContext(RenderContext)
-  if (bridge === undefined) throw new Error('Project model rendered outside its private renderer')
-  const Provider = bridge.Provider
-  return <Provider session={panel.reference}>{bridge.model()}</Provider>
-}
-function ReadModel({ reference, translate }: { readonly reference: SessionReference; readonly translate: ProjectsTranslate }) {
-  const source = reference.binding.session.projections.faceOf('modelSelection')
-  const value = useSyncExternalStore(source.subscribe, source.getSnapshot) as { next?: { provider: string; model: string } | null; lastUsed?: { provider: string; model: string } | null } | undefined
-  const selection = value?.next ?? value?.lastUsed
-  return <p role="status">{selection === undefined || selection === null ? translate('p5.model.originalSelectionUnavailable') : translate('p5.model.readOnlySelection', { provider: selection.provider, model: selection.model })}</p>
-}
-
-async function painted(signal?: AbortSignal): Promise<void> {
-  for (let count = 0; count < 2; count++) { signal?.throwIfAborted(); await new Promise<void>(resolve => requestAnimationFrame(() => resolve())) }
-  signal?.throwIfAborted()
-}
-
-function NativePane({ domain, sessionId, useSession, useConversation, renderFactorySlot, renderSlot, focus, visible = true, identity, t }: PropsRuntime<'projects.native.conversation'> & PropsLocale<'projects'> & PropsRenderFactories & PropsRenderSlots<'projects.native.session.actions' | 'projects.native.preset'> & { readonly domain: FullProjectClientDomain }) {
-  const snapshot = useSession(value => value)
-  const conversation = useConversation(value => value)
-  const [failure, setFailure] = useState<string>()
-  const sourceRequest = useSyncExternalStore(domain.sourceFocus.subscribe, domain.sourceFocus.getSnapshot)
-  const binding = domain.sessions.binding(sessionId)
-  useLayoutEffect(() => visible && binding !== undefined ? domain.retainNativePresetPane(binding) : undefined, [domain, binding, visible])
-  const coordinate = focus === undefined ? undefined : coordinateFocusKey(sessionId, focus)
-  const latestCoordinate = useRef(coordinate); latestCoordinate.current = coordinate
-  const focusAttempt = useRef<AbortController>()
-  // Abort at the visibility commit; starting focus stays passive so child Chat can register first.
-  useLayoutEffect(() => () => { focusAttempt.current?.abort() }, [visible])
-  useEffect(() => {
-    if (!visible) return
-    const original = sourceRequest?.source.hostSessionId === sessionId && !domain.focusedSourceIntents.has(sourceRequest) ? sourceRequest : undefined
-    const sourceNavigationDone = sourceRequest !== undefined && domain.focusedSourceIntents.has(sourceRequest) && sourceRequest.coordinate === coordinate
-    if (original === undefined && (coordinate === undefined || domain.focusedCoordinateIntents.has(coordinate) || sourceNavigationDone)) return
-    const abort = new AbortController()
-    focusAttempt.current = abort
-    const current = () => !abort.signal.aborted && focusAttempt.current === abort && latestCoordinate.current === coordinate && domain.sourceFocus.getSnapshot() === sourceRequest
-    void (original === undefined ? domain.focusCoordinate(sessionId, focus!, abort.signal) : domain.focusSource(original.detail, original.source, domain.focusOwner, abort.signal, domain.sessions.binding(sessionId))).then(() => {
-      if (!current()) return
-      if (original !== undefined) domain.focusedSourceIntents.add(original)
-      if (original === undefined && coordinate !== undefined) domain.focusedCoordinateIntents.add(coordinate)
-      setFailure(undefined)
-    }, error => { if (current()) setFailure(error instanceof Error ? error.message : String(error)) })
-    return () => { abort.abort(); if (focusAttempt.current === abort) focusAttempt.current = undefined }
-  }, [domain, sessionId, coordinate, sourceRequest, visible])
-  const phase = snapshot.openState === 'loading' && snapshot.blank ? 'settling'
-    : conversation.activeTargets.size === 0 && snapshot.blank && !snapshot.running ? 'hero' : 'active'
-  const welcome = identity?.role === 'main' && phase === 'hero' && conversationPhase(snapshot, conversation) === 'blank'
-    ? { projectName: identity.projectName, description: t('p5.mainWelcome.description') } : undefined
-  const preset = visible && welcome === undefined && phase === 'hero' && conversationPhase(snapshot, conversation) === 'blank'
-    ? <div className="projects-ui__preset-seat" data-project-preset-seat={sessionId}>{renderSlot('projects.native.preset', {})}</div> : null
-  return <ProjectMainWelcomeContext.Provider value={welcome}><ProjectPresetDockContext.Provider value={preset}>
-    {failure !== undefined && <ErrorState inline title={t('whole.stock.reading.failed')} description={t('wholeRead.navigation.recovery')} diagnostic={{ label: t('whole.stock.reading.failed'), content: failure }} />}
-    {visible && welcome === undefined && <div className="projects-ui__native-actions" data-project-native-actions={sessionId}>{renderSlot('projects.native.session.actions', {})}</div>}
-    {renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero: welcome !== undefined })}
-  </ProjectPresetDockContext.Provider></ProjectMainWelcomeContext.Provider>
-}
-
-function ReaderPane({ domain, detail, binding, source, focus, visible = true, translate }: { readonly translate: ProjectsTranslate; readonly domain: FullProjectClientDomain; readonly detail: ProjectDetail; readonly binding: ProjectFileBinding; readonly source?: NativeProjectSource; readonly focus?: Focus; readonly visible?: boolean }) {
-  const element = useRef<HTMLDivElement>(null)
-  const navigation = useProjectReplyLinksNavigation()
-  const latestNavigation = useRef(navigation); latestNavigation.current = navigation
-  const generation = useMemo(() => ({}), [domain, binding.projectId, binding.sessionId, binding.hostSessionId, binding.sessionCreatedAt, source?.kind === 'native-event' ? source.eventDigest : undefined, focus?.id])
-  const [failureState, setFailure] = useState<{ scope: object; message: string }>()
-  const [mountedState, setMounted] = useState<{ reader: ProjectReadDomain; reference: SessionReference; generation: object }>()
-  const mounted = mountedState?.generation === generation ? mountedState : undefined
-  const sourceRequest = useSyncExternalStore(domain.sourceFocus.subscribe, domain.sourceFocus.getSnapshot)
-  const coordinate = mounted === undefined || focus === undefined ? undefined : coordinateFocusKey(mounted.reference.sessionId, focus)
-  const intent = sourceRequest?.source.hostSessionId === binding.hostSessionId ? sourceRequest : undefined
-  const targetIdentity = source ?? intent ?? coordinate
-  const request = useMemo(() => ({}), [generation, targetIdentity])
-  const [verification, setVerification] = useState<{ request: object; ready: boolean }>()
-  const verified = verification?.ready === true ? verification.request : undefined
-  const presentedFocus = useRef<object>()
-  const original = source ?? (intent !== undefined && !domain.focusedSourceIntents.has(intent) ? intent.source : undefined)
-  const sourceNavigationDone = intent !== undefined && domain.focusedSourceIntents.has(intent) && intent.coordinate === coordinate
-  const needsFocus = original !== undefined || coordinate !== undefined && !domain.focusedCoordinateIntents.has(coordinate) && !sourceNavigationDone
-  const failure = failureState?.scope === generation || failureState?.scope === request ? failureState.message : undefined
-  const bodyReady = visible && mounted !== undefined && failure === undefined && (!(needsFocus || verification?.request === request) || verified === request)
-  const latestCoordinate = useRef(coordinate); latestCoordinate.current = coordinate
-  const focusAttempt = useRef<AbortController>()
-  const focusedExplicitSource = useRef<{ readonly source: NativeProjectSource; readonly binding: SessionBinding }>()
-  useLayoutEffect(() => () => { focusAttempt.current?.abort() }, [visible])
-  useEffect(() => {
-    const abort = new AbortController()
-    setFailure(undefined)
-    let reader: ProjectReadDomain | undefined
-    let release: (() => void) | undefined
-    const start = async () => {
-      const replySessionNavigation: ProjectReplyLinksNavigation = {
-        projectId: binding.projectId,
-        onOpen: async target => {
-          const current = latestNavigation.current
-          if (abort.signal.aborted || current?.projectId !== binding.projectId) throw new DOMException('Project Reader navigation was replaced', 'AbortError')
-          await current.onOpen(target)
-        },
-      }
-      reader = await ProjectReadDomain.create({ remote: domain.options.remote, connection: domain.options.connection, host: domain.options.host,
-        fileReader: domain.fileReader, externalFiles: domain.options.externalFiles, language: domain.ctx.locale.getSnapshot().active, changedFiles: domain.changedFileReads, selectedTools: domain.readOnlyToolViews(),
-        replySessionNavigation,
-        renderCommunicationMessage: props => domain.product.renderCommunicationMessage(props) })
-      if (abort.signal.aborted) { await reader.dispose(); return }
-      reader.adopt(detail)
-      const reference = reader.selectCarrier(binding)
-      await reference.ready
-      domain.installReadToolViews(reader.ctx, reference.binding)
-      if (abort.signal.aborted || element.current === null) { await reader.dispose(); return }
-      await painted(abort.signal)
-      release = await reader.mount(element.current)
-      if (abort.signal.aborted) { release(); await reader.dispose(); return }
-      domain.readers.add(reader); domain.readerProjects.set(reader, detail.project.id)
-      setMounted({ reader, reference, generation })
-    }
-    void start().catch(error => { if (!abort.signal.aborted) setFailure({ scope: generation, message: error instanceof Error ? error.message : String(error) }) })
-    return () => { abort.abort(); setMounted(undefined); if (reader !== undefined) domain.retireView(reader, release) }
-  }, [generation])
-  useEffect(() => {
-    if (mounted === undefined || !visible) return
-    if (source !== undefined && focusedExplicitSource.current?.source === source && focusedExplicitSource.current.binding === mounted.reference.binding) return
-    if (!needsFocus) return
-    const abort = new AbortController()
-    focusAttempt.current = abort
-    setFailure(undefined); setVerification({ request, ready: false })
-    const originalDetail = source === undefined && sourceRequest !== undefined && sourceRequest.source === original ? sourceRequest.detail : detail
-    const action = original !== undefined ? domain.focusSource(originalDetail, original, mounted.reader.focusOwner, abort.signal, mounted.reference.binding)
-      : domain.focusCoordinate(mounted.reference.sessionId, focus!, abort.signal, mounted.reader.focusOwner, mounted.reference.binding)
-    const current = () => !abort.signal.aborted && focusAttempt.current === abort && latestCoordinate.current === coordinate && domain.sourceFocus.getSnapshot() === sourceRequest
-    void action.then(() => {
-      if (!current()) return
-      if (source !== undefined) focusedExplicitSource.current = { source, binding: mounted.reference.binding }
-      else if (original !== undefined && sourceRequest !== undefined) domain.focusedSourceIntents.add(sourceRequest)
-      if (original === undefined && coordinate !== undefined) domain.focusedCoordinateIntents.add(coordinate)
-      setFailure(undefined); setVerification({ request, ready: true })
-    }, error => { if (current()) setFailure({ scope: request, message: error instanceof Error ? error.message : String(error) }) })
-    return () => { abort.abort(); if (focusAttempt.current === abort) focusAttempt.current = undefined }
-  }, [domain, mounted, source, sourceRequest, coordinate, visible, request])
-  useLayoutEffect(() => {
-    const root = element.current
-    if (root === null) return
-    // Exact focus needs connected native DOM, but unverified Chat must remain
-    // unavailable to both sighted users and keyboard/accessibility navigation.
-    root.inert = !bodyReady
-    if (!bodyReady || verified !== request || presentedFocus.current === request) return
-    presentedFocus.current = request
-    root.querySelector<HTMLElement>('[data-project-source-focused]')?.focus({ preventScroll: true })
-  }, [bodyReady, verified, request])
-  return <div className="projects-ui__stock-pane"><p className="projects-ui__stock-readonly" role="status">{translate('p5.reading.originalReadOnly')}</p>
-    {failure !== undefined ? <ErrorState title={translate('whole.stock.reading.failed')} description={translate('wholeRead.navigation.recovery')} diagnostic={{ label: translate('whole.stock.reading.failed'), content: failure }} />
-      : !bodyReady ? <LoadingState label={translate('whole.stock.reading.loading')} rows={3} /> : null}
-    <div ref={element} className="projects-ui__stock-pane-body" hidden={failure !== undefined} aria-hidden={!bodyReady}
-      style={{ display: failure === undefined ? undefined : 'none', visibility: bodyReady ? undefined : 'hidden' }} />
-  </div>
-}
-
-function RecordedAside({ domain, translate }: { readonly domain: FullProjectClientDomain; readonly translate: ProjectsTranslate }) {
-  const record = useSyncExternalStore(domain.recordedAside.subscribe, domain.recordedAside.getSnapshot)
-  if (record === undefined) return null
-  const title = record.binding.sessionTitle ?? record.binding.hostSessionId
-  return <aside aria-label={translate('p5.reading.recordedAria')} className="projects-ui__stock-aside projects-ui__stock-aside--recorded">
-    <header className="projects-ui__stock-head"><Tooltip label={title}><span className="projects-ui__stock-title">{title}</span></Tooltip>
-      <IconAction aria-label={translate('p5.reading.closeOriginal')} title={translate('p5.reading.closeOriginal')}
-        icon={<IconCloseOutlineRegular />} onClick={() => { domain.closeRecordedAside(record) }} />
-    </header>
-    <div className="projects-ui__stock-pane-body"><ReaderPane translate={translate} domain={domain} detail={record.detail} binding={record.binding} /></div>
-  </aside>
-}
-
-interface ProjectChildAside {
-  readonly key: string
-  readonly address: SubagentAddress
-  readonly rootProof: CarrierAddress
-  readonly childSource: ProjectFileBinding
-  readonly detail: ProjectDetail
-}
-function ChildAsidePane({ domain, entry, translate }: { readonly domain: FullProjectClientDomain; readonly entry: ProjectChildAside; readonly translate: ProjectsTranslate }) {
-  const element = useRef<HTMLDivElement>(null)
-  const [failure, setFailure] = useState<string>()
-  const [mounted, setMounted] = useState(false)
-  useEffect(() => {
-    let live = true
-    let child: ProjectSubagentDomain | undefined
-    let release: (() => void) | undefined
-    const start = async () => {
-      child = await ProjectSubagentDomain.create({ ...entry, remote: domain.options.remote,
-        hostNotifications: domain.remote.hostNotifications,
-        connection: domain.options.connection, host: domain.options.host, fileReader: domain.fileReader,
-        language: domain.ctx.locale.getSnapshot().active, isRootCurrent: proof => domain.sessions.isCurrent(proof),
-        presentedFiles: domain.presentedFiles, changedFiles: { ...domain.changedFileReads, openFile: (id, path, settings) => domain.openPresentedFile(id, path, settings) },
-        onOpenSession: target => domain.openNativeSession(target), onOpenAside: address => domain.openSubagentAside(address),
-        renderCommunicationMessage: props => domain.product.renderCommunicationMessage(props) })
-      if (!live || element.current === null) { await child.dispose(); return }
-      domain.installReadToolViews(child.ctx, child.reference.binding)
-      await painted()
-      if (!live || element.current === null) { await child.dispose(); return }
-      release = await child.mount(element.current)
-      domain.children.add(child)
-      if (live) setMounted(true)
-    }
-    void start().catch(error => { if (live) setFailure(error instanceof Error ? error.message : String(error)) })
-    return () => { live = false; if (child !== undefined) domain.retireView(child, release) }
-  }, [domain, entry.key])
-  return <div className="projects-ui__stock-pane">
-    {failure !== undefined ? <ErrorState title={translate('whole.stock.reading.failed')} description={translate('wholeRead.navigation.recovery')} diagnostic={{ label: translate('whole.stock.reading.failed'), content: failure }} />
-      : !mounted ? <LoadingState label={translate('whole.stock.reading.loading')} rows={3} /> : null}
-    <div ref={element} className="projects-ui__stock-pane-body" />
-  </div>
-}
-function SubagentAsides({ domain, translate }: { readonly domain: FullProjectClientDomain; readonly translate: ProjectsTranslate }) {
-  const entries = useSyncExternalStore(domain.childAsides.subscribe, domain.childAsides.getSnapshot)
-  const selected = useSyncExternalStore(domain.selectedChild.subscribe, domain.selectedChild.getSnapshot)
-  return <>{entries.map(entry => <aside key={entry.key} aria-label={translate('p5.reading.subagentAria')} hidden={selected !== entry.key}
-    className="projects-ui__stock-aside projects-ui__stock-aside--child">
-    <header className="projects-ui__stock-head"><Tooltip label={`${entry.address.childSessionId} · ${translate(entry.address.mode === 'continuable' ? 'p5.reading.continuable' : entry.address.mode === 'one-shot' ? 'p5.reading.oneShot' : 'p5.reading.unknownMode')}`}><span className="projects-ui__stock-title">{entry.address.childSessionId} · {translate(entry.address.mode === 'continuable' ? 'p5.reading.continuable' : entry.address.mode === 'one-shot' ? 'p5.reading.oneShot' : 'p5.reading.unknownMode')}</span></Tooltip>
-      <IconAction aria-label={translate('p5.reading.closeChild')} title={translate('p5.reading.closeChild')}
-        icon={<IconCloseOutlineRegular />} onClick={() => { domain.closeSubagentAside(entry.key) }} />
-    </header>
-    <div className="projects-ui__stock-pane-body"><ChildAsidePane domain={domain} entry={entry} translate={translate} /></div>
-  </aside>)}</>
-}
-
-function record(value: unknown): Readonly<Record<string, unknown>> | undefined { return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Readonly<Record<string, unknown>> : undefined }
-
-interface AsideReturnFocus {
-  readonly opener?: HTMLElement
-  readonly root?: CarrierAddress
-  readonly rootWasCurrent: boolean
-}
-
-/** Native visibility plus the collapsible ancestors not represented by computed display in jsdom. */
-function usableAsideFocus(element: HTMLElement, container: HTMLElement): boolean {
-  if (!element.isConnected || !container.contains(element) || element.matches(':disabled, [aria-disabled="true"]')) return false
-  if (element.closest('[hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]') !== null) return false
-  for (let node: HTMLElement | null = element; node !== null; node = node.parentElement) {
-    const style = element.ownerDocument.defaultView?.getComputedStyle(node)
-    if (style?.display === 'none' || style?.visibility === 'hidden' || style?.visibility === 'collapse' || style?.opacity === '0' || style?.contentVisibility === 'hidden') return false
-    if (node.tagName === 'DETAILS' && !node.hasAttribute('open') && !node.querySelector(':scope > summary')?.contains(element)) return false
-  }
-  return true
-}
-
 /** No root UI service is shadowed. Full product and native capability lifetimes belong to this Context. */
 export class FullProjectClientDomain {
   readonly ctx: Context
@@ -422,6 +91,7 @@ export class FullProjectClientDomain {
   readonly fileReader: ProjectFileReaderOwner
   readonly focusOwner = new ProjectFocusOwner()
   readonly readers = new Set<ProjectReadDomain>()
+  readonly continuityReaders = new Set<ProjectReadDomain>()
   readonly readerProjects = new Map<ProjectReadDomain, string>()
   readonly children = new Set<ProjectSubagentDomain>()
   readonly recordedAside = createSnapshotStore<{ readonly detail: ProjectDetail; readonly binding: ProjectFileBinding } | undefined>(undefined)
@@ -506,17 +176,32 @@ export class FullProjectClientDomain {
     // This is an independent root rather than a child fiber. Own it before
     // acquiring any service that may throw during construction.
     ctx.effect(() => () => this.readerContext.fiber.dispose(), 'Projects independent read context')
-    this.remote = new ProjectRemoteShim(options.remote, options.connection, options.host, { full: options.remote, mode: 'live', captureTarget: id => this.captureTarget(id) })
+    this.remote = new ProjectRemoteShim(options.remote, options.connection, options.host, {
+      full: options.remote,
+      mode: 'live',
+      captureTarget: id => this.captureTarget(id),
+      statWorkspaceFile: (sessionId, path, signal) => options.remote.uiReadFileBytes({ sessionId, readonly: true, path, options: { range: { offset: 0, length: 0 } } }, signal),
+    })
     ctx.effect(() => () => this.remote.dispose(), 'Projects full Remote')
     ctx.provide('remote', this.remote)
+    ctx.provide('remote.sessionStatus', this.remote.sessionStatus)
     ctx.provide('connection', options.connection)
     const preferences = new ProjectClientPreferences(options.preferences)
     ctx.provide('configForms', preferences)
     ctx.effect(() => () => preferences.dispose(), 'Projects read-only preference bridge')
     ctx.provide('fileUpload', { upload: (...args: Parameters<ProjectRemoteShim['fileUpload']['upload']>) => this.drafts.upload(...args) })
     ctx.provide('uiWorkspace', { openSession: (target: import('@deepseek-ai/dsh-api-session-controller/client').SessionTarget) => this.openNativeSession(target), openWorkspace: async () => { throw new Error('Use the Projects workspace settings') } })
+    installProjectNativeModules(ctx)
     applyRenderer(ctx)
-    installProjectNativeAccess(ctx)
+    new UiResponsiveService(ctx)
+    installProjectNativeAccess(ctx, {
+      isWritable: sessionId => {
+        if (this.disposed || this.sessions === undefined) return false
+        try { return this.sessions.isCurrent(this.sessions.carrierAddress(sessionId)) }
+        catch { return false }
+      },
+      subscribe: listener => this.sessions === undefined ? () => {} : this.sessions.list.subscribe(listener),
+    })
     ctx.slots.provideRoot({ hooks: { workspaces: this.workspaces } })
     const locale = new LocaleRuntime(ctx); locale.register('common', { en, zh }); if (options.language !== undefined) locale.setLocale(options.language)
     ctx.provide('locale', locale); ctx.slots.installLocale(locale)
@@ -533,6 +218,7 @@ export class FullProjectClientDomain {
       } else if (state.status === 'submitting' || this.submissionFailure.getSnapshot()?.requestId === state.requestId) this.submissionFailure.set(undefined)
     }), 'Projects current interaction submission result')
     applyUiSession(ctx)
+    applySessionStatus(ctx)
     this.readSessions = new ProjectReadSessions(this.readerContext, options.remote, options.connection, options.host)
     ctx.effect(() => () => this.readSessions.dispose(), 'Projects non-activating panel references')
     this.fileReader = new ProjectFileReaderOwner({ resolveBinding: id => this.sourceBindings.get(id),
@@ -565,7 +251,10 @@ export class FullProjectClientDomain {
     applyTools(ctx); applyAttachments(ctx)
     this.product = installProjectProductUi(ctx, { remote: options.remote, sessions: this.sessions, generation: options.connection.generation,
       files: options.externalFiles, fileReader: this.fileReader, adoptDetail: detail => this.adopt(detail),
-      retainPanelSession: (id, info, readOnly) => readOnly ? this.readSessions.retain(id, info) : this.sessions.retain(id, info),
+      retainPanelSession: (id, info, readOnly) => {
+        const options = { ...info, facets: { ...info.facets, conversation: true as const } }
+        return readOnly ? this.readSessions.retain(id, options) : this.sessions.retain(id, options)
+      },
       onLogicalBinding: binding => this.bindLogical(binding),
       onSourceFocus: ({ detail, source, read }) => {
         const target = projectSourceNavigation(detail, source, read)
@@ -577,7 +266,16 @@ export class FullProjectClientDomain {
           ? coordinateFocusKey(source.hostSessionId, { id: navigation.id, eventSeq: target.focusEventSeq, messageId: target.focusMessageId }) : undefined
         this.sourceFocus.set({ revision: (this.sourceFocus.getSnapshot()?.revision ?? 0) + 1, detail, source, coordinate })
       },
-      beforePermanentDelete: intent => { const detail = this.details.get(intent.request.projectId); if (detail === undefined) return; for (const logical of detail.sessions) if (intent.kind === 'project' || logical.id === intent.request.sessionId) this.drafts.invalidateLogical(detail.project.id, logical.id) },
+      beforePermanentDelete: intent => {
+        const detail = this.details.get(intent.request.projectId)
+        if (detail !== undefined) {
+          for (const logical of detail.sessions) if (intent.kind === 'project' || logical.id === intent.request.sessionId) this.drafts.invalidateLogical(detail.project.id, logical.id)
+        }
+        this.clearRecordedAside(record => record.detail.project.id === intent.request.projectId
+          && (intent.kind === 'project' || record.binding.sessionId === intent.request.sessionId))
+        this.purgeChildAsides(aside => aside.rootProof.projectId === intent.request.projectId
+          && (intent.kind === 'project' || aside.rootProof.logicalSessionId === intent.request.sessionId))
+      },
       sourceInvalidated: () => { this.fileReader.invalidate() },
       renderConversation: (panel, presentation) => this.renderConversation(panel, presentation),
       renderSourceConversation: (detail, source) => this.renderSource(detail, source),
@@ -594,6 +292,12 @@ export class FullProjectClientDomain {
       this.navigationFailure.set(undefined)
       this.submissionFailure.set(undefined)
     }), 'Projects navigation notice lifetime')
+    ctx.effect(() => this.product.actions.hooks.projectDetail.subscribe(() => {
+      if (this.product.actions.hooks.projectDetail.getSnapshot() === undefined) {
+        this.clearRecordedAside(() => true)
+        this.purgeChildAsides(() => true)
+      }
+    }), 'Projects child aside lifetime')
     ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({ name: 'conversation.input.dock', id: 'projects-native-preset', order: 9 }, ProjectPresetDock))
     ctx.slots.inject('projects.native.conversation', () => ctx.slots.register({ name: 'projects.native.conversation', locale: 'projects', children: {
       'projects.native.session.actions': { kind: 'list', scope: 'session' }, 'projects.native.preset': { kind: 'single', scope: 'session-maybe' },
@@ -633,6 +337,26 @@ export class FullProjectClientDomain {
   }
   adopt(detail: ProjectDetail): void {
     this.details.set(detail.project.id, detail); this.sessions.adoptDetail(detail)
+    this.clearRecordedAside(record => {
+      if (record.detail.project.id !== detail.project.id) return true
+      if (detail.project.sourceLifecycle?.kind === 'deleted') return true
+      if (detail.unavailableSources.some(source => source.hostSessionId === record.binding.hostSessionId)) return true
+      const logical = detail.sessions.find(row => row.id === record.binding.sessionId)
+      if (logical === undefined) return true
+      if (logical.carriers === undefined) return false
+      return !logical.carriers.some(carrier => carrier.hostSessionId === record.binding.hostSessionId
+        && carrier.sessionCreatedAt === record.binding.sessionCreatedAt && carrier.sourceKind === 'available')
+    })
+    this.purgeChildAsides(aside => {
+      if (aside.rootProof.projectId !== detail.project.id) return true
+      if (detail.project.sourceLifecycle?.kind === 'deleted') return true
+      if (detail.unavailableSources.some(source => source.hostSessionId === aside.rootProof.hostSessionId)) return true
+      const root = detail.sessions.find(row => row.id === aside.rootProof.logicalSessionId)
+      if (root === undefined) return true
+      if (root.carriers === undefined) return false
+      return !root.carriers.some(carrier => carrier.hostSessionId === aside.rootProof.hostSessionId
+        && carrier.sessionCreatedAt === aside.rootProof.sessionCreatedAt && carrier.sourceKind === 'available')
+    })
     for (const [id, binding] of this.sourceBindings) {
       if (binding.projectId !== detail.project.id) continue
       const aside = this.childAsides.getSnapshot().find(row => row.childSource.hostSessionId === id)
@@ -651,6 +375,7 @@ export class FullProjectClientDomain {
     this.workspaces.set({ items: [{ workspaceId: `projects:${detail.project.id}` as WorkspaceId, path: detail.project.workspace?.path ?? '', title: detail.project.name,
       sessionIds: detail.sessions.map(row => SessionId(row.hostSessionId)), createdAt: detail.project.createdAt, updatedAt: detail.project.updatedAt }], archivedSessionIds: [], pinnedSessionIds: [], state: 'idle', phase: 'ready', error: null })
     for (const reader of this.readers) if (this.readerProjects.get(reader) === detail.project.id) reader.adopt(detail)
+    if (this.continuityReaders !== undefined) for (const reader of this.continuityReaders) if (this.readerProjects.get(reader) === detail.project.id) reader.adopt(detail)
   }
   private async bindLogical(binding: ProjectLogicalBinding): Promise<void> {
     await binding.reference.ready
@@ -671,6 +396,7 @@ export class FullProjectClientDomain {
   setLocale(language: string): void {
     this.ctx.locale.setLocale(language)
     for (const reader of this.readers) reader.ctx.locale.setLocale(language)
+    if (this.continuityReaders !== undefined) for (const reader of this.continuityReaders) reader.ctx.locale.setLocale(language)
     for (const child of this.children) child.ctx.locale.setLocale(language)
   }
   focusInput(id: string): void { const binding = this.sessions.binding(SessionId(id)); if (binding !== undefined) this.ctx.conversation.input.for(binding.ctx).focus() }
@@ -739,7 +465,7 @@ export class FullProjectClientDomain {
     if (starts.length !== 1 || typeof starts[0]?.rootCallId !== 'string') return undefined
     const address = this.sourceBindings.get(binding.sessionId); if (address === undefined) return undefined
     return { holderHostSessionId: query.holderHostSessionId, locator: { kind: 'sender', startEventSeq: starts[0].seq, callId: query.callId, rootCallId: starts[0].rootCallId,
-      invocationSource: { sessionId: binding.sessionId, sessionCreatedAt: address.sessionCreatedAt, startEventSeq: SessionSeq(starts[0].seq), callId: ToolCallId(query.callId), rootCallId: ToolCallId(starts[0].rootCallId) } } }
+      invocationSource: { sessionId: binding.sessionId, sessionCreatedAt: address.sessionCreatedAt, startEventSeq: SessionSeq(starts[0].seq), callId: brandString<ToolCallId>(query.callId), rootCallId: brandString<ToolCallId>(starts[0].rootCallId) } } }
   }
   /** Historical cards own their actual native binding; no live lookup is used as a substitute. */
   installReadToolViews(ctx: Context, binding: SessionBinding): void {
@@ -794,6 +520,12 @@ export class FullProjectClientDomain {
       if (composer !== undefined && composer !== null && usableAsideFocus(composer, container)) this.focusInput(root.hostSessionId)
     })
   }
+  private clearRecordedAside(shouldClear: (record: { readonly detail: ProjectDetail; readonly binding: ProjectFileBinding }) => boolean): void {
+    const current = this.recordedAside.getSnapshot()
+    if (current === undefined || !shouldClear(current)) return
+    this.recordedReturnFocus = undefined
+    this.recordedAside.set(undefined)
+  }
   closeRecordedAside(expected = this.recordedAside.getSnapshot()): void {
     if (this.disposed || expected === undefined || this.recordedAside.getSnapshot() !== expected) return
     const origin = this.recordedReturnFocus
@@ -801,12 +533,110 @@ export class FullProjectClientDomain {
     this.recordedAside.set(undefined)
     this.returnAsideFocus(origin, ++this.childNavigation)
   }
+  private isProjectSessionBinding(hostSessionId: string): boolean {
+    for (const detail of this.details?.values() ?? []) {
+      for (const logical of detail.sessions ?? []) {
+        if (logical.hostSessionId === hostSessionId) return true
+        if (logical.carriers?.some(carrier => carrier.hostSessionId === hostSessionId)) return true
+      }
+    }
+    return false
+  }
+  private cleanupEvictedChildAsides(evicted: readonly ProjectChildAside[], remaining: readonly ProjectChildAside[]): void {
+    if (evicted.length === 0) return
+    const remainingChildHosts = new Set(remaining.map(item => item.childSource?.hostSessionId).filter((id): id is string => id !== undefined))
+    const recordedHost = this.recordedAside?.getSnapshot()?.binding.hostSessionId
+    for (const entry of evicted) {
+      this.childReturnFocus?.delete(entry.key)
+      const hostSessionId = entry.childSource?.hostSessionId
+      if (
+        hostSessionId === undefined ||
+        remainingChildHosts.has(hostSessionId) ||
+        recordedHost === hostSessionId ||
+        this.isProjectSessionBinding(hostSessionId)
+      ) continue
+      const existing = this.sourceBindings?.get(hostSessionId)
+      if (existing === entry.childSource || (existing !== undefined && existing.hostSessionId === hostSessionId)) {
+        this.sourceBindings?.delete(hostSessionId)
+      }
+    }
+  }
+  private protectedChildAsideKeys(entries: readonly ProjectChildAside[], seeds: readonly (string | undefined)[]): Set<string> {
+    const byKey = new Map(entries.map(item => [item.key, item]))
+    const protectedKeys = new Set<string>()
+    const queue: ProjectChildAside[] = []
+    for (const key of seeds) {
+      if (key === undefined || protectedKeys.has(key)) continue
+      protectedKeys.add(key)
+      const item = byKey.get(key)
+      if (item !== undefined) queue.push(item)
+    }
+    while (queue.length > 0) {
+      const current = queue.shift()!
+      for (const candidate of entries) {
+        if (protectedKeys.has(candidate.key)) continue
+        if (
+          candidate.address.childSessionId === current.address.parentSessionId &&
+          candidate.rootProof !== undefined &&
+          current.rootProof !== undefined &&
+          sameCarrier(candidate.rootProof, current.rootProof)
+        ) {
+          protectedKeys.add(candidate.key)
+          queue.push(candidate)
+        }
+      }
+    }
+    return protectedKeys
+  }
+  private touchChildAside(key: string): void {
+    const current = this.childAsides.getSnapshot()
+    const index = current.findIndex(item => item.key === key)
+    if (index < 0 || index === current.length - 1) return
+    const next = [...current]
+    const [touched] = next.splice(index, 1)
+    if (touched !== undefined) next.push(touched)
+    this.childAsides.set(next)
+  }
+  private purgeChildAsides(shouldRemove: (entry: ProjectChildAside) => boolean): void {
+    const current = this.childAsides.getSnapshot()
+    if (current.length === 0) return
+    const kept: ProjectChildAside[] = []
+    const removed: ProjectChildAside[] = []
+    for (const entry of current) {
+      if (shouldRemove(entry)) removed.push(entry)
+      else kept.push(entry)
+    }
+    if (removed.length === 0) return
+    this.cleanupEvictedChildAsides(removed, kept)
+    const keptKeys = new Set(kept.map(entry => entry.key))
+    const selected = this.selectedChild.getSnapshot()
+    if (selected !== undefined && !keptKeys.has(selected)) this.selectedChild.set(undefined)
+    this.childAsides.set(kept)
+  }
   closeSubagentAside(key: string): void {
     if (this.disposed || this.selectedChild.getSnapshot() !== key) return
     const origin = this.childReturnFocus?.get(key)
     this.childReturnFocus?.delete(key)
     this.selectedChild.set(undefined)
     this.returnAsideFocus(origin, ++this.childNavigation)
+  }
+  appendChildAside(entry: ProjectChildAside): void {
+    const current = this.childAsides.getSnapshot()
+    if (current.some(item => item.key === entry.key)) { this.touchChildAside(entry.key); return }
+    const next = [...current, entry]
+    if (next.length > MAX_RETAINED_CHILD_ASIDES) {
+      const selected = this.selectedChild.getSnapshot()
+      const protectedKeys = this.protectedChildAsideKeys(next, [entry.key, selected])
+      const evictedEntries: ProjectChildAside[] = []
+      while (next.length > MAX_RETAINED_CHILD_ASIDES) {
+        const index = next.findIndex(item => !protectedKeys.has(item.key))
+        if (index < 0) break
+        const [evicted] = next.splice(index, 1)
+        if (evicted !== undefined) evictedEntries.push(evicted)
+      }
+      this.cleanupEvictedChildAsides(evictedEntries, next)
+    }
+    this.childAsides.set(next)
   }
   async openNativeSession(target: import('@deepseek-ai/dsh-api-session-controller/client').SessionTarget): Promise<void> {
     if (typeof target !== 'string') { await this.openSubagentAside(target); return }
@@ -827,44 +657,20 @@ export class FullProjectClientDomain {
     await this.product.actions.openTarget(exact.projectId, { kind: exact.role ?? 'execution', sessionId: exact.sessionId },
       { hostSessionId: exact.hostSessionId, sessionCreatedAt: exact.sessionCreatedAt })
   }
-  async openSubagentAside(address: SubagentAddress): Promise<void> {
+  async openSubagentAside(rawAddress: SubagentAddress): Promise<void> {
     if (this.disposed) throw new Error('PROJECT_CLIENT_DISPOSED')
-    address = Object.freeze({ ...address })
-    if (!address.parentSessionId || !address.childSessionId || address.parentSessionId === address.childSessionId
-      || !['one-shot', 'continuable', 'unknown'].includes(address.mode)) throw new Error('PROJECT_SUBAGENT_IDENTITY_INVALID')
+    const address = normalizeSubagentAddress(rawAddress)
     const navigation = ++this.childNavigation
     // A native root catalog can expand an unopened child. Its captured projection
     // path locates a candidate root; the recursive Host catalog must still prove every edge.
-    const parentAside = this.childAsides.getSnapshot().find(row => row.address.childSessionId === address.parentSessionId)
-    const hints: ProjectUiSubagentInfo[] = []
-    const unchangedCatalogs: Array<() => boolean> = []
-    const rootProof = (() => {
-      if (parentAside !== undefined) return parentAside.rootProof
-      try { return this.sessions.carrierAddress(address.parentSessionId) } catch { /* An unopened direct parent is not a Project carrier. */ }
-      const snapshots = this.sessions.list.getSnapshot().projectionsBySession
-      const hint = (parentId: SessionId, childId: SessionId, mode?: SubagentAddress['mode']): ProjectUiSubagentInfo => {
-        const catalog = snapshots[parentId]?.values.subagentCatalog
-        const entries = catalog?.filter(row => row.id === childId) ?? []
-        const row = entries[0]
-        if (entries.length !== 1 || row === undefined || !Number.isFinite(row.createdAt)
-          || !['one-shot', 'continuable', 'unknown'].includes(row.mode) || mode !== undefined && row.mode !== mode) throw new Error('PROJECT_SUBAGENT_ANCESTRY_UNCONFIRMED')
-        unchangedCatalogs.push(() => this.sessions.list.getSnapshot().projectionsBySession[parentId]?.values.subagentCatalog === catalog)
-        const proof = { address: { parentSessionId: parentId, childSessionId: childId, mode: row.mode as SubagentAddress['mode'] }, sessionCreatedAt: row.createdAt }
-        hints.push(proof); return proof
-      }
-      hint(address.parentSessionId, address.childSessionId, address.mode)
-      const seen = new Set<string>([address.childSessionId])
-      let cursor = address.parentSessionId
-      for (;;) {
-        if (seen.has(cursor)) throw new Error('PROJECT_SUBAGENT_ANCESTRY_CYCLIC')
-        seen.add(cursor)
-        try { return this.sessions.carrierAddress(cursor) } catch { /* Continue only through a unique captured native catalog edge. */ }
-        const parents = Object.entries(snapshots).flatMap(([parentId, snapshot]) =>
-          (snapshot.values.subagentCatalog ?? []).filter(row => row.id === cursor).map(() => SessionId(parentId)))
-        if (parents.length !== 1) throw new Error('PROJECT_SUBAGENT_ANCESTRY_UNCONFIRMED')
-        cursor = hint(parents[0]!, cursor).address.parentSessionId
-      }
-    })()
+    const { rootProof, hints, unchangedCatalogs } = resolveSubagentRootProof({
+      address,
+      childAsides: this.childAsides.getSnapshot(),
+      resolveCarrierAddress: id => {
+        try { return this.sessions.carrierAddress(id) } catch { return undefined }
+      },
+      getProjectionsBySession: () => this.sessions.list.getSnapshot().projectionsBySession,
+    })
     const rootWasCurrent = this.sessions.isCurrent(rootProof)
     const origin = this.captureAsideReturnFocus(rootProof)
     this.recordedReturnFocus = undefined
@@ -884,39 +690,28 @@ export class FullProjectClientDomain {
       if (!available || current?.project.sourceLifecycle?.kind === 'deleted' || current?.unavailableSources.some(row => row.hostSessionId === rootProof.hostSessionId)
         || !this.asideRootCurrent(rootProof, rootWasCurrent) || unchangedCatalogs.some(check => !check())
         || sourceNavigation?.getSnapshot() !== sourceSelection
-        || rootWasVisible && (this.sessions.binding(SessionId(rootProof.hostSessionId)) !== rootBinding || !this.nativePresetPanes?.has(rootBinding!))) throw new Error('PROJECT_SUBAGENT_SOURCE_CHANGED')
+        || rootWasVisible && (rootBinding === undefined || this.sessions.binding(SessionId(rootProof.hostSessionId)) !== rootBinding || !this.nativePresetPanes?.has(rootBinding))) {
+        throw new Error('PROJECT_SUBAGENT_SOURCE_CHANGED')
+      }
     }
     assertHintSource()
-    const key = JSON.stringify([address.parentSessionId, address.childSessionId, address.mode, rootProof.hostSessionId, rootProof.sessionCreatedAt, rootProof.carrierEpoch])
+    const key = subagentAsideKey(address, rootProof)
     const existing = this.childAsides.getSnapshot().find(row => row.key === key)
-    if (existing !== undefined && hints.length === 0) { (this.childReturnFocus ??= new Map()).set(key, origin); this.selectedChild.set(key); return }
+    if (existing !== undefined && hints.length === 0) { this.touchChildAside(key); (this.childReturnFocus ??= new Map()).set(key, origin); this.selectedChild.set(key); return }
     const catalog = await this.options.remote.uiSubagentCatalog({ sessionId: SessionId(rootProof.hostSessionId), readonly: true })
     if (!catalog.ok) throw catalog.error
     assertHintSource()
-    const info = catalog.value.find(row => sameSubagentAddress(row.address, address))
-    if (info === undefined) throw new Error('PROJECT_SUBAGENT_ADDRESS_NOT_CONFIRMED')
-    let cursor = address.childSessionId
-    const ancestors = new Set<string>()
-    while (cursor !== rootProof.hostSessionId) {
-      if (ancestors.has(cursor)) throw new Error('PROJECT_SUBAGENT_ANCESTRY_CYCLIC')
-      ancestors.add(cursor)
-      const rows = catalog.value.filter(row => row.address.childSessionId === cursor)
-      const edge = rows[0], expected = hints.find(row => row.address.childSessionId === cursor)
-      if (rows.length !== 1 || edge === undefined || !Number.isFinite(edge.sessionCreatedAt)
-        || expected !== undefined && (!sameSubagentAddress(edge.address, expected.address) || edge.sessionCreatedAt !== expected.sessionCreatedAt)) throw new Error('PROJECT_SUBAGENT_ANCESTRY_UNCONFIRMED')
-      cursor = edge.address.parentSessionId
-    }
+    const info = verifySubagentCatalogAncestry(catalog.value, address, rootProof.hostSessionId, hints)
     const carrier = await this.options.remote.uiCarrierAddress({ sessionId: address.childSessionId, readonly: true })
     if (!carrier.ok) throw carrier.error
     assertHintSource()
-    if (carrier.value.hostSessionId !== address.childSessionId || carrier.value.projectId !== rootProof.projectId
-      || carrier.value.logicalSessionId !== rootProof.logicalSessionId || carrier.value.sessionCreatedAt !== info.sessionCreatedAt
-      || carrier.value.carrierEpoch !== rootProof.carrierEpoch || existing !== undefined && existing.childSource.sessionCreatedAt !== info.sessionCreatedAt) throw new Error('PROJECT_SUBAGENT_OWNER_CHANGED')
+    verifySubagentCarrierOwner(carrier.value, address, rootProof, info, existing)
     if (this.disposed) throw new Error('PROJECT_CLIENT_DISPOSED')
     if (!this.asideRootCurrent(rootProof, rootWasCurrent)
       || origin.root !== undefined && !this.asideRootCurrent(origin.root, origin.rootWasCurrent)) return
     // Another navigation may have committed this same exact child during the reads.
     if (this.childAsides.getSnapshot().some(row => row.key === key)) {
+      this.touchChildAside(key)
       if (navigation === this.childNavigation) { (this.childReturnFocus ??= new Map()).set(key, origin); this.selectedChild.set(key) }
       return
     }
@@ -925,7 +720,7 @@ export class FullProjectClientDomain {
       hostSessionId: address.childSessionId, sessionCreatedAt: info.sessionCreatedAt, role: rootSource?.role, sessionTitle: address.childSessionId }
     this.sourceBindings.set(childSource.hostSessionId, childSource)
     const entry = { key, address: Object.freeze({ ...address }), rootProof: Object.freeze({ ...rootProof }), childSource, detail }
-    this.childAsides.set([...this.childAsides.getSnapshot(), entry])
+    this.appendChildAside(entry)
     if (navigation === this.childNavigation) { (this.childReturnFocus ??= new Map()).set(key, origin); this.selectedChild.set(key) }
   }
   async mount(container: HTMLElement): Promise<() => void> {
@@ -941,7 +736,7 @@ export class FullProjectClientDomain {
     const cleanup = Promise.resolve().then(async () => {
       try { unmount?.() } finally { await view.dispose() }
     }).finally(() => {
-      this.readers.delete(view as ProjectReadDomain); this.children.delete(view as ProjectSubagentDomain)
+      this.readers.delete(view as ProjectReadDomain); this.continuityReaders?.delete(view as ProjectReadDomain); this.children.delete(view as ProjectSubagentDomain)
       this.readerProjects.delete(view as ProjectReadDomain); this.pendingViewCleanup.delete(cleanup)
     })
     this.pendingViewCleanup.add(cleanup)
@@ -958,9 +753,9 @@ export class FullProjectClientDomain {
     const failures: unknown[] = []
     const close = async (operation: () => void | Promise<void>) => { try { await operation() } catch (error) { failures.push(error) } }
     await close(() => { this.unmountCapabilities?.(); this.unmount?.(); this.unmountCapabilities = undefined; this.unmount = undefined })
-    const retired = await Promise.allSettled([...this.readers].map(reader => reader.dispose()).concat([...this.children].map(child => child.dispose()), [...this.pendingViewCleanup]))
+    const retired = await Promise.allSettled([...this.readers, ...(this.continuityReaders ?? [])].map(reader => reader.dispose()).concat([...this.children].map(child => child.dispose()), [...this.pendingViewCleanup]))
     for (const result of retired) if (result.status === 'rejected') failures.push(result.reason)
-    this.readers.clear(); this.children.clear(); this.readerProjects.clear()
+    this.readers.clear(); this.continuityReaders?.clear(); this.children.clear(); this.readerProjects.clear()
     // Native Provider scopes must retire while dictionaries and adapters still exist.
     // Cordis root effects otherwise dispose concurrently and locale refresh can see
     // a removed Session before its tracked Input binding cleanup has settled.

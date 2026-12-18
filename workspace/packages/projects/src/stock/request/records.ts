@@ -1,5 +1,5 @@
 /** Small run facts and explicit, owner-bound references to complete request evidence. */
-import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import { type Session, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
 import type { RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { ProjectPayloadReference } from '../persistence/types.ts'
 import type { ProjectRequestSnapshot, ProjectPresetIdentity } from './dispatch.ts'
@@ -29,7 +29,7 @@ export interface ProjectRequestRuntimeFacts {
   readonly evaluations: readonly { readonly messageId: string; readonly attemptId: string; readonly inputIndex: number }[]
 }
 interface ReferencedDispatch {
-  version: 2; representation: 'recorded'; dispatchId: string; prefixLength: number
+  version: 2; representation: 'recorded' | 'pruned'; dispatchId: string; prefixLength: number
   payload: ProjectRequestReference; facts: ProjectRequestRuntimeFacts; preset?: ProjectPresetIdentity
 }
 export interface ProjectRequestDispatchV2 extends ReferencedDispatch { turn: number; step: number; attempt: number }
@@ -60,7 +60,8 @@ export function projectRequestFacts(payload: ProjectRequestPayload, deliveredBef
     if (source.kind === 'project-memory-index' && source.form === 'catalog' && typeof source.projectId === 'string') memoryCatalogs.push({ projectId: source.projectId, inputIndex })
     if (source.kind === 'project-session-evaluation' && typeof source.attemptId === 'string' && message.id !== undefined) evaluations.push({ messageId: String(message.id), attemptId: source.attemptId, inputIndex })
   }
-  const system = request.messages.findLast(message => message.role === 'system')
+  const system = request.messages.findLast(message => message.role === 'system' && message.content.length > 0)
+    ?? request.messages.findLast(message => message.role === 'system')
   return { hasContext: context !== undefined, deliveryPolicy: deliveredBefore === undefined ? 'all-inputs' : 'first-adoption', ...(system === undefined ? {} : { systemContentDigest: nativeSourceDigest(system.content) }),
     currentBlocks: (context?.currentBlocks ?? []).map(block => {
       const message = request.messages[block.inputIndex]
@@ -75,6 +76,9 @@ export function dispatchFacts(event: AnyDispatchEvent): ProjectRequestRuntimeFac
 export async function readProjectDispatch(session: Session, event: AnyDispatchEvent, store: ProjectRequestPayloadStore, signal?: AbortSignal): Promise<ProjectRequestPayload> {
   signal?.throwIfAborted()
   try {
+    if (event.data.representation === 'pruned') {
+      throw Object.assign(new Error('PROJECT_REQUEST_PAYLOAD_PRUNED'), { code: 'ENOENT' })
+    }
     const value = await store.readPayload(session.id, event.data.payload, { signal })
     if (value === null || typeof value !== 'object' || Array.isArray(value) || !('request' in value)) throw new Error('PROJECT_REQUEST_PAYLOAD_INVALID')
     const payload = value as ProjectRequestPayload
@@ -105,6 +109,7 @@ interface RequestProjection {
   throughSeq: number
   latest?: SessionEvent<'projects/request-dispatch-v2'>
   latestContext?: SessionEvent<'projects/request-dispatch-v2'>
+  latestContextCurrentBlockSeqs?: ReadonlySet<SessionSeq>
   memorySupply?: { readonly event: ConversationDispatchEvent; readonly states: ReadonlyMap<string, MemoryIndexDeliveryState | undefined> }
   memorySupplyRevision: number
   readonly seen: Set<string>
@@ -119,7 +124,12 @@ function requestProjection(session: Session): RequestProjection {
 /** Seed is supplied by factory's one canonical/run scan. This never reads Session history. */
 export function initializeProjectRequestProjection(session: Session, seed: readonly SessionEvent[]): void {
   if (projections.has(session)) throw new Error('PROJECT_REQUEST_PROJECTION_ALREADY_INITIALIZED')
-  projections.set(session, { throughSeq: -1, memorySupplyRevision: 0, seen: new Set(), first: new Map() })
+  projections.set(session, {
+    throughSeq: -1,
+    memorySupplyRevision: 0,
+    seen: new Set(),
+    first: new Map(),
+  })
   for (const event of seed) applyProjectRequestProjection(session, event)
 }
 /** Install before consumer observers; repeated publication of the exact event is harmless. */
@@ -135,7 +145,27 @@ export function applyProjectRequestProjection(session: Session, event: SessionEv
   // This is the actual synchronous dispatch capture, never a prepared catalog.
   // Cold seeds have only a reference; their first read must still verify it.
   projection.memorySupply = captured === undefined ? undefined : { event, states: memoryCatalogStates(event, captured) }
-  if (facts.hasContext) projection.latestContext = event
+  if (facts.hasContext) {
+    projection.latestContext = event
+    const seqs = new Set<SessionSeq>()
+    if (captured !== undefined && captured.context !== undefined) {
+      for (const [index, rec] of captured.context.messages.entries()) {
+        if (rec.kind !== 'event') continue
+        const msg = captured.request.messages[index]
+        if (msg?.role === 'user' && 'currentBlock' in msg && msg.currentBlock !== undefined) {
+          seqs.add(rec.seq)
+        }
+      }
+    } else {
+      // Fail closed on cold restore: retain only the authoritative currentBlocks
+      // recorded on the latest conversation dispatch so withdrawn or fail-closed
+      // retired blocks can never be resurrected from older surface history.
+      for (const block of facts.currentBlocks) {
+        if (block.eventSeq !== undefined) seqs.add(block.eventSeq)
+      }
+    }
+    projection.latestContextCurrentBlockSeqs = seqs
+  }
   for (const row of facts.deliveries) {
     if (projection.seen.has(row.id)) continue
     projection.seen.add(row.id)
@@ -156,6 +186,7 @@ export function projectDeliveryAdoptions(session: Session, selected: ReadonlySet
 }
 export function latestProjectDispatch(session: Session): ConversationDispatchEvent | undefined { return requestProjection(session).latest }
 export function latestProjectContextDispatch(session: Session): ConversationDispatchEvent | undefined { return requestProjection(session).latestContext }
+export function latestProjectContextCurrentBlockSeqs(session: Session): ReadonlySet<SessionSeq> | undefined { return requestProjection(session).latestContextCurrentBlockSeqs }
 /** Last actual catalog metadata under this Session owner, without retaining request bodies. */
 export async function readProjectMemoryCatalogState(session: Session, event: ConversationDispatchEvent, projectId: string, store: ProjectRequestPayloadStore, signal?: AbortSignal): Promise<MemoryIndexDeliveryState | undefined> {
   signal?.throwIfAborted()

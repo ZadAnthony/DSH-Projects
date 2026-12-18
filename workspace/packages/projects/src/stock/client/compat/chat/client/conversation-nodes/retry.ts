@@ -83,7 +83,11 @@ export const retryDefinition: ConversationNodeDefinition<RetryState> = {
         : attempt)
     const current = attempts.at(-1)
     if (current === undefined) return null
-    const data: RetryChatData = { attempts, current }
+    const inFlight = current.retryState === 'started' && !isClosed(location)
+    const failed = (location.kind === 'step' || location.kind === 'turn')
+      && location.turn.end?.data.reason.kind === 'error'
+      && current.retryState === 'started'
+    const data: RetryChatData = { attempts, current, inFlight, failed }
     return chatNode(context, 'model-retry', attempts[0]?.seq ?? current.seq, data)
   },
 }

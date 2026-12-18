@@ -3,15 +3,24 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, TurnEndReason } from '@deepseek-ai/dsh-session'
-import { defineTool } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError } from '@deepseek-ai/dsh-tools'
 import { jsonOutputSpec } from '../sources/tool-result-retention.ts'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import { decodeNativeEventSource } from '../shared/native-source.ts'
+import { resolveSourceHandleInput, sessionSourceHandles } from '../sources/source-handles.ts'
 import type { NativeProjectSource } from '../sources/source-reader.ts'
+
+export type StopExecutionUserSource = Extract<NativeProjectSource, { kind: 'message' | 'native-event' }>
 
 export interface StopExecutionArgs {
   readonly execution_session_id: string
-  readonly original_source: { readonly host_session_id: string; readonly message_id: string }
+  readonly source_handle?: string
+  readonly original_source?:
+    | string
+    | { readonly source_handle: string }
+    | { readonly host_session_id: string; readonly message_id: string }
+    | StopExecutionUserSource
 }
 export interface NativeProjectRun {
   readonly turn: number
@@ -42,7 +51,7 @@ export interface ProjectControlPorts {
   /** 必须核对真实 live caller、工具执行上下文和当前项目归属。 */
   resolveCall(exec: ToolRunContext): Promise<ProjectControlCall>
   /** 从本项目原始消息读取；不可读、Agent来源和系统来源均不能认作用户原话。 */
-  readUserSource(projectId: string, source: Extract<NativeProjectSource, { kind: 'message' }>, signal: AbortSignal): Promise<{
+  readUserSource(projectId: string, source: StopExecutionUserSource, signal: AbortSignal): Promise<{
     readonly readable: boolean; readonly isUserDecision: boolean; readonly text?: string
   }>
   readTarget(projectId: string, sessionId: string): Promise<ProjectControlTarget | undefined>
@@ -52,7 +61,7 @@ export interface ProjectControlPorts {
 export interface ProjectStopExecutionResult extends NativeProjectStopResult {
   readonly requestedSessionId: string
   readonly target?: ProjectControlTarget
-  readonly originalUserSource?: Extract<NativeProjectSource, { kind: 'message' }>
+  readonly originalUserSource?: StopExecutionUserSource
   readonly originalUserText?: string
 }
 
@@ -109,10 +118,13 @@ export async function stopProjectExecution(exec: ToolRunContext, args: StopExecu
   try {
     const call = await ports.resolveCall(exec)
     if (call.role !== 'main') return failed('只有本项目主会话可以按用户要求停止其它执行会话。')
-    if (!args.execution_session_id?.trim() || !args.original_source?.host_session_id?.trim() || !args.original_source?.message_id?.trim()) {
+    if (!args.execution_session_id?.trim()) {
       return failed('需要真实执行会话 ID 和明确用户要求的原始消息定位。')
     }
-    const originalUserSource = { kind: 'message' as const, hostSessionId: args.original_source.host_session_id, messageId: args.original_source.message_id }
+    const originalUserSource = normalizeStopOriginalSource(args, exec.agent === undefined ? undefined : sessionSourceHandles(exec.agent))
+    if (originalUserSource === undefined) {
+      return failed('需要真实执行会话 ID 和明确用户要求的原始消息定位。')
+    }
     const original = await ports.readUserSource(call.projectId, originalUserSource, exec.signal)
     if (!original.readable) return failed('指定原消息不存在或当前不可读，无法核对用户原话。')
     if (!original.isUserDecision) return failed('指定原消息不是人类用户说话者的消息（系统、Agent 或转达消息不能作为停止依据）。')
@@ -127,7 +139,10 @@ export async function stopProjectExecution(exec: ToolRunContext, args: StopExecu
       ? { kind: 'no-current-run', request: 'not-sent', message: '目标当前没有已连接运行；没有为停止而启动或恢复会话。' }
       : await requestNativeProjectStop(ports.ctx, agent, exec.signal)
     return { ...base, ...result, target, originalUserSource, originalUserText: original.text }
-  } catch (error) { return failed(`停止未执行：${errorText(error)}`) }
+  } catch (error) {
+    if (error instanceof ToolArgsError) throw error
+    return failed(`停止未执行：${errorText(error)}`)
+  }
 }
 
 export interface ProjectControlToolRuntime { stopExecution(exec: ToolRunContext, args: StopExecutionArgs): Promise<JsonValue> }
@@ -135,18 +150,90 @@ export interface ProjectControlToolRuntime { stopExecution(exec: ToolRunContext,
 /** 注册定向 Stop；权限、原话和目标在实际调用时核对，不依赖目标模型收信。 */
 export function installProjectControlTools(agent: Agent, runtime: ProjectControlToolRuntime, installationRole: 'main' | 'execution' = 'main'): () => void {
   if (installationRole !== 'main') return () => {}
+  const sourceHandles = sessionSourceHandles(agent)
   return agent.ctx.tools.register(defineTool({
     name: 'project_stop_execution',
-    description: 'Main-session only: request stopping an execution session’s current turn on an explicit user request (supply its verified original human-user message `original_source`). Does not roll back writes, disable future runs, or delete sessions; report the returned observation.',
+    description: 'Main only: stop an execution session’s current turn on an explicit user request (pass verified human-user `source_handle` or `original_source`). Does not roll back writes or delete sessions; report returned observation.',
     parameters: {
-      execution_session_id: { type: 'string', required: true, description: 'Exact execution session ID (never a title).' },
-      original_source: { type: 'object', required: true, additionalProperties: false, properties: {
-        host_session_id: { type: 'string', required: true }, message_id: { type: 'string', required: true },
-      } },
+      execution_session_id: { type: 'string', required: true, description: 'Execution session ID.' },
+      source_handle: { type: 'string', description: 'Short handle ("H1") for the original human-user message (alternative to original_source).' },
+      original_source: {
+        description: 'Original human-user message locator: short handle ("H1"/{source_handle}), NativeEventSource, or legacy { host_session_id, message_id }.',
+        oneOf: [
+          { type: 'string' },
+          {
+            type: 'object',
+            additionalProperties: true,
+            properties: {
+              kind: { type: 'string', enum: ['native-event', 'message'] },
+              source_handle: { type: 'string' },
+              host_session_id: { type: 'string' },
+              message_id: { type: 'string' },
+            },
+          },
+        ],
+      },
     },
     output: jsonOutputSpec(),
-    execute: (args, exec) => runtime.stopExecution(exec, args),
+    execute: (args, exec) => {
+      if (args.source_handle !== undefined && args.original_source !== undefined) {
+        throw new ToolArgsError(['Provide either source_handle or original_source, not both.'])
+      }
+      if (args.source_handle === undefined && args.original_source === undefined) {
+        throw new ToolArgsError(['Provide source_handle (e.g. "H1") or original_source (NativeEventSource or { host_session_id, message_id }) for the explicit user stop request.'])
+      }
+      const resolved = args.source_handle !== undefined
+        ? resolveSourceHandleInput(args.source_handle, sourceHandles, 'source_handle')
+        : resolveSourceHandleInput(args.original_source, sourceHandles, 'original_source')
+      const normalized = normalizeStopSourceValue(resolved)
+      if (normalized === undefined) {
+        throw new ToolArgsError(['original_source: pass a valid source_handle ("H1"), NativeEventSource, or { host_session_id, message_id }.'])
+      }
+      return runtime.stopExecution(exec, {
+        execution_session_id: args.execution_session_id,
+        original_source: normalized,
+      })
+    },
   }))
+}
+
+function normalizeStopOriginalSource(
+  args: StopExecutionArgs,
+  registry: ReturnType<typeof sessionSourceHandles> | undefined,
+): StopExecutionUserSource | undefined {
+  if (args.source_handle !== undefined && args.original_source !== undefined) {
+    throw new ToolArgsError(['Provide either source_handle or original_source, not both.'])
+  }
+  const raw = args.source_handle !== undefined
+    ? resolveSourceHandleInput(args.source_handle, registry, 'source_handle')
+    : args.original_source !== undefined
+      ? resolveSourceHandleInput(args.original_source, registry, 'original_source')
+      : undefined
+  return normalizeStopSourceValue(raw)
+}
+
+function normalizeStopSourceValue(raw: unknown): StopExecutionUserSource | undefined {
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const record = raw as Record<string, unknown>
+  if (record.kind === 'native-event') {
+    try {
+      return decodeNativeEventSource(record)
+    } catch (error) {
+      throw new ToolArgsError([`original_source: invalid NativeEventSource (${errorText(error)}); copy it unchanged or pass source_handle ("H1").`])
+    }
+  }
+  if (record.kind === 'message') {
+    if (typeof record.hostSessionId === 'string' && record.hostSessionId.trim()
+      && typeof record.messageId === 'string' && record.messageId.trim()) {
+      return { kind: 'message', hostSessionId: record.hostSessionId, messageId: record.messageId }
+    }
+    return undefined
+  }
+  if (typeof record.host_session_id === 'string' && record.host_session_id.trim()
+    && typeof record.message_id === 'string' && record.message_id.trim()) {
+    return { kind: 'message', hostSessionId: record.host_session_id, messageId: record.message_id }
+  }
+  return undefined
 }
 
 function errorText(error: unknown): string { return error instanceof Error ? error.message : String(error) }

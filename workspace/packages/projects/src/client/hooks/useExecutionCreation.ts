@@ -64,10 +64,13 @@ export function useExecutionCreation({
   const [executionCreations, setExecutionCreations] = useState<
     Record<string, ExecutionCreationDraft>
   >({});
-  const executionCreationOperation = useRef<{
-    readonly id: symbol;
-    readonly epoch: number;
-  }>();
+  const executionCreationOperation = useRef<
+    | {
+        readonly id: symbol;
+        readonly epoch: number;
+      }
+    | undefined
+  >(undefined);
   const executionCreatePending = useRef(new Set<string>());
 
   const checkExecutionCreation = async (

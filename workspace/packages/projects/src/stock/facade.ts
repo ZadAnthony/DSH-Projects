@@ -6,8 +6,9 @@ import type {} from '@deepseek-ai/dsh-session-title'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import type {
-  ModelCatalog, SessionCancelRequest, SessionCancelValue, SessionControlFrame,
+  SessionCancelRequest, SessionCancelValue, SessionControlFrame,
   SessionFollowFrame, SessionFollowRequest, SessionPage, SessionPageRequest,
   SessionProjectionsValue, SkillListRequest, SkillListValue, SessionSearchRequest, SessionSearchValue,
   SessionAttachmentRequest, SessionAttachmentValue, SessionRenameValue,
@@ -22,7 +23,7 @@ import { mkdir, realpath, stat } from 'node:fs/promises'
 import { isAbsolute, join } from 'node:path'
 import type {
   CreateProjectRequest, CreateProjectResult, CreateProjectSessionRequest, GetProjectRequest,
-  ProjectDetail, ProjectInstructionsSaveRequest, ProjectSummary,
+  ProjectBackgroundBotStatus, ProjectDetail, ProjectInstructionsSaveRequest, ProjectSummary,
   SessionInstructionsRequest, SessionInstructionsSaveRequest,
 } from '../public-types.ts'
 import type { Project, ProjectCarrierMembership, ProjectHostOwnership, ProjectSession, ProjectSnapshot } from '../records/records-types.ts'
@@ -142,6 +143,12 @@ export class ProjectsFacade {
   private configurationRevision = 0
   private configurationPublication: ProjectsPresetPublication | null = null
   private readonly configurationListeners = new Set<() => void>()
+  private dispositionGeneration = 0
+  private readonly readableCarriers = new Set<string>()
+  private readonly knownCarriers = new Set<string>()
+  private readonly projectCarriers = new Map<string, Set<string>>()
+  private readonly carrierProject = new Map<string, string>()
+  private stopDispositionTracking: (() => void) | undefined
 
   constructor(private readonly root: Context, private readonly config: ProjectsFacadeConfig, private readonly options: ProjectsFacadeOptions = {}) {
     this.paths = createProjectPaths(config.dataRoot)
@@ -172,8 +179,8 @@ export class ProjectsFacade {
         ['@deepseek-ai/dsh-workflow-ptc', capabilities.Workflow],
         ['@deepseek-ai/dsh-compaction-basic', ProjectsCompactionEngine],
         ['@deepseek-ai/dsh-session-title', createOwnedProjectTitles(ownership)],
-        ['@deepseek-ai/dsh-tool-executor-native', ProjectsNativeToolExecutorPlugin],
-        ['@deepseek-ai/dsh-tool-executor-ptc', ProjectsPtcExecutorPlugin],
+        ['@deepseek-ai/dsh-tool-registry-native', ProjectsNativeToolExecutorPlugin],
+        ['@deepseek-ai/dsh-tool-registry-ptc', ProjectsPtcExecutorPlugin],
       ])
       const snapshot = this.options.foundationSnapshot ?? captureProjectsNativeFoundations(this.root)
       const observabilitySink = this.options.observabilitySink ?? createEnvObservabilitySink()
@@ -190,7 +197,7 @@ export class ProjectsFacade {
         },
         afterFactory: (_ctx, factory) => { this.control!.attachFactory(factory) },
         shouldMountWorkPreset: async (agent, parent) => {
-          const ownership = await this.store.resolveHostOwnership(String(agent.id))
+          const ownership = await this.persistedOwnership(agent.id)
           if (ownership !== undefined) return ownership.session.role === 'main' || ownership.session.role === 'execution'
           if (parent !== undefined) {
             const owner = await (parent.ctx.sessionPersistence as import('./persistence/index.ts').ProjectSessionPersistence).resolveOwner(parent.id)
@@ -206,7 +213,12 @@ export class ProjectsFacade {
           this.foundations = await installProjectsNativeFoundations(ctx, { dataRoot: this.dataRoot, snapshot, moduleOverrides })
           await this.store.init()
           const persistence = ctx.sessionPersistence as import('./persistence/index.ts').ProjectSessionPersistence
-          for (const saved of await this.store.listRetainedSnapshots()) {
+          const { snapshots: retained, corrupted } = await this.store.listRetainedSnapshotsResilient()
+          for (const item of corrupted) {
+            ctx.logger.warn(`projects: skipping corrupt project record during facade configure (projectId=${item.projectId}, path=${item.path}): ${item.error}`)
+          }
+          for (const saved of retained) {
+            this.syncProjectCarriers(saved)
             for (const session of saved.sessions) {
               for (const carrier of session.carriers ?? [{ hostSessionId: session.hostSessionId }]) {
                 persistence.registerSessionOwner(SessionId(carrier.hostSessionId), { projectId: saved.project.id, logicalSessionId: session.id })
@@ -216,6 +228,10 @@ export class ProjectsFacade {
               }
             }
           }
+          this.stopDispositionTracking = this.store.addSourceDispositionListener(snapshot => {
+            this.dispositionGeneration++
+            this.syncProjectCarriers(snapshot)
+          })
           this.read = installProjectsReadPort(ctx, { persistence, store: this.store })
           await ctx.inject(['sandboxPolicy', 'jobs', 'sessionTitle'], () => {}).await()
           this.ui = await installPrivateSessionUi(ctx, {
@@ -234,6 +250,7 @@ export class ProjectsFacade {
               return result.agent
             },
             resolveTarget: (id, operation) => this.resolveTarget(id, operation),
+            assertFastReadTarget: id => this.assertFastReadTarget(id),
             assertAdmitting: ownership.assertAdmitting,
             isVisibleTarget: (id, signal) => this.isVisibleUiTarget(id, signal),
             subscribeTargetChanges: listener => this.store.addSourceDispositionListener(() => listener()),
@@ -252,7 +269,7 @@ export class ProjectsFacade {
           this.control = new ProjectOwnedControl(ctx, {
             persistence, store: this.store, read: this.read, getFactory: () => this.graph?.factory, recordsRoot: this.paths.recordsRoot,
             canSaveColdInput: async id => {
-              const member = await this.store.findCarrierByHostSessionId(String(id))
+              const member = await this.findCarrier(id)
               return member !== undefined && member.carrier.isCurrent && member.carrier.closed === undefined
                 && member.project.sourceLifecycle === undefined && member.session.sourceLifecycle.kind === 'available'
                 && member.carrier.sourceLifecycle.kind === 'available' && (member.project.archived || member.session.archived)
@@ -292,11 +309,10 @@ export class ProjectsFacade {
               if (owner === undefined) throw new Error('Project child has no exact parent owner')
               return owner
             }
-            const ownership = await this.store.resolveHostOwnership(String(id))
+            const ownership = await this.persistedOwnership(id)
             if (ownership?.kind === 'preparation') return { projectId: ownership.project.id, logicalSessionId: ownership.session.id }
-            const membership = await this.store.findCarrierByHostSessionId(String(id))
-            if (membership === undefined || !membership.carrier.isCurrent || membership.carrier.sourceLifecycle.kind !== 'available') throw new Error('Project factory target is unavailable')
-            return { projectId: membership.project.id, logicalSessionId: membership.session.id }
+            if (ownership === undefined || ownership.kind !== 'current' || !ownership.carrier.isCurrent || ownership.carrier.sourceLifecycle.kind !== 'available') throw new Error('Project factory target is unavailable')
+            return { projectId: ownership.project.id, logicalSessionId: ownership.session.id }
           },
           setupBase: async (agentCtx, agent) => this.setupAgent(agentCtx, agent),
           request: { prepare: prepareProjectHarness },
@@ -306,6 +322,9 @@ export class ProjectsFacade {
       this.shutdown.signal.throwIfAborted()
       this.state = 'ready'
     } catch (error) {
+      this.dispositionGeneration++
+      this.stopDispositionTracking?.()
+      this.stopDispositionTracking = undefined
       this.startupError = errorText(error)
       this.state = 'failed'
       await this.graph?.close()
@@ -314,10 +333,17 @@ export class ProjectsFacade {
   }
 
   private async setupAgent(ctx: Context, agent: Agent): Promise<void> {
-    await this.requireUi().bindAgentAttachments(ctx, agent.id)
-    await this.requireRuntime().installAgent(agent)
-    const membership = await this.store.findCarrierByHostSessionId(String(agent.id))
-    if (membership?.session.role === 'memory') installMemoryCompaction(ctx, agent)
+    const releaseAttachmentPin = this.read?.attachments.pin(agent.id)
+    ctx.effect(() => () => { releaseAttachmentPin?.() }, 'projects.attachment-pin')
+    try {
+      await this.requireUi().bindAgentAttachments(ctx, agent.id)
+      await this.requireRuntime().installAgent(agent)
+      const membership = await this.findCarrier(agent.id)
+      if (membership?.session.role === 'memory') installMemoryCompaction(ctx, agent)
+    } catch (error) {
+      releaseAttachmentPin?.()
+      throw error
+    }
   }
 
   list(signal?: AbortSignal): Promise<readonly ProjectSummary[]> {
@@ -326,6 +352,20 @@ export class ProjectsFacade {
 
   get(request: GetProjectRequest, signal?: AbortSignal): Promise<ProjectDetail> {
     return this.accept(signal, async () => { const detail = await this.requireRuntime().get(request.projectId); if (detail === undefined) await this.requireProject(request.projectId); return detail! })
+  }
+
+  readBackgroundBotStatus(request: GetProjectRequest, signal?: AbortSignal): Promise<ProjectBackgroundBotStatus> {
+    return this.accept(signal, async () => {
+      await this.requireProject(request.projectId)
+      return this.requireRuntime().readBackgroundBotStatus(request.projectId, signal)
+    })
+  }
+
+  retryBackgroundMemoryBot(request: GetProjectRequest, signal?: AbortSignal): Promise<ProjectBackgroundBotStatus> {
+    return this.accept(signal, async () => {
+      this.assertProjectWritable(await this.requireProject(request.projectId))
+      return this.requireRuntime().retryBackgroundMemoryBot(request.projectId, signal)
+    })
   }
 
   create(request: CreateProjectRequest, signal?: AbortSignal): Promise<CreateProjectResult> {
@@ -387,7 +427,7 @@ export class ProjectsFacade {
     try { return { session: await this.createCarrier(project, 'execution', title, undefined, signal, instructions) } }
     catch (error) {
       if (!(error instanceof CreationFailure) || error.detail.journal !== 'materialized' || error.detail.sessionId === undefined) throw error
-      const binding = await this.store.findCarrierByHostSessionId(error.detail.carrierId!)
+      const binding = await this.findCarrier(SessionId(error.detail.carrierId!))
       if (binding?.project.id !== project.id || binding.session.id !== error.detail.sessionId || binding.carrier.header === undefined) throw error
       return { session: binding.session, warning: error.message }
     }
@@ -473,6 +513,43 @@ export class ProjectsFacade {
       await this.requireCarrier(SessionId(session.hostSessionId), 'write')
       return this.settings.saveSessionInstructions({ projectId: request.projectId, sessionId: request.sessionId, signal }, request.text, request.expectedRevision)
     })
+  }
+
+  private syncProjectCarriers(snapshot: ProjectSnapshot): void {
+    const previous = this.projectCarriers.get(snapshot.project.id)
+    if (previous !== undefined) {
+      for (const carrierId of previous) this.readableCarriers.delete(carrierId)
+    }
+    const next = new Set<string>()
+    for (const session of snapshot.sessions) {
+      const carriers = session.carriers ?? [{ hostSessionId: session.hostSessionId, sourceLifecycle: session.sourceLifecycle }]
+      for (const carrier of carriers) {
+        this.knownCarriers.add(carrier.hostSessionId)
+        this.carrierProject.set(carrier.hostSessionId, snapshot.project.id)
+        if (
+          snapshot.project.sourceLifecycle === undefined
+          && (session.role === 'main' || session.role === 'execution')
+          && session.sourceLifecycle.kind === 'available'
+          && carrier.sourceLifecycle.kind === 'available'
+        ) {
+          next.add(carrier.hostSessionId)
+          this.readableCarriers.add(carrier.hostSessionId)
+        }
+      }
+      for (const preparation of session.mainPreparations ?? []) {
+        this.carrierProject.set(preparation.toHostSessionId, snapshot.project.id)
+      }
+    }
+    if (next.size > 0) this.projectCarriers.set(snapshot.project.id, next)
+    else this.projectCarriers.delete(snapshot.project.id)
+  }
+
+  private assertFastReadTarget(id: SessionId): boolean {
+    if (this.state !== 'ready' || this.graph === undefined) return false
+    try { this.graph.assertReady() } catch { return false }
+    const key = String(id)
+    if (this.knownCarriers.has(key)) return this.readableCarriers.has(key)
+    return true
   }
 
   /** Called by the private UI controller, never by a root Session API. */
@@ -691,7 +768,10 @@ export class ProjectsFacade {
 
   private async persistedOwnership(id: SessionId): Promise<ProjectHostOwnership | undefined> {
     const owner = await this.graph?.persistence.resolveOwner(id)
-    return this.store.resolveHostOwnership(id, owner)
+    if (owner !== undefined) return this.store.resolveHostOwnership(id, owner)
+    const projectId = this.carrierProject.get(String(id))
+    if (projectId !== undefined) return this.store.resolveHostOwnership(id, { projectId })
+    return this.store.resolveHostOwnership(id)
   }
   private async findCarrier(id: SessionId): Promise<ProjectCarrierMembership | undefined> {
     const ownership = await this.persistedOwnership(id)
@@ -730,7 +810,6 @@ export class ProjectsFacade {
     if (project === undefined || project.sourceLifecycle?.kind === 'deleted') throw new RemoteError('projects/not-found', `Project "${id}" was not found`, { projectId: id })
     return project
   }
-  private async requireSnapshot(id: string): Promise<ProjectSnapshot> { await this.requireProject(id); return this.store.getSnapshot(id) }
   private async requireLogicalSession(projectId: string, id: string): Promise<ProjectSession> {
     await this.requireProject(projectId)
     const session = await this.store.getSession(projectId, id)
@@ -792,6 +871,9 @@ export class ProjectsFacade {
   close(): Promise<ProjectsGraphCloseResult | undefined> {
     return this.closing ??= (async () => {
       this.state = 'closing'
+      this.dispositionGeneration++
+      this.stopDispositionTracking?.()
+      this.stopDispositionTracking = undefined
       this.shutdown.abort(new Error('Projects is closing'))
       this.runtime?.beginClose()
       await this.starting?.catch(() => {})
@@ -813,10 +895,5 @@ function workRole(session: ProjectSession): 'main' | 'execution' {
 function agentSelection(selection: { provider: string; model: string; reasoningEffort?: string }): AgentModelSelection {
   return { provider: selection.provider, model: selection.model,
     ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: ReasoningEffortId(selection.reasoningEffort) }) }
-}
-function instructionBlock(kind: string, context: { projectId: string; sessionId?: string; available: boolean; value?: ProjectInstructions }, text: string): string {
-  if (context.available && text === '') return ''
-  return [JSON.stringify({ producer: 'projects', kind, projectId: context.projectId, sessionId: context.sessionId,
-    status: context.available ? 'available' : 'unreadable', revision: context.value?.revision, updatedAt: context.value?.updatedAt }), text].join('\n')
 }
 function errorText(error: unknown): string { return error instanceof Error ? error.message : String(error) }

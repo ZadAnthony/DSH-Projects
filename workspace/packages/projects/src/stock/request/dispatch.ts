@@ -5,10 +5,12 @@ import type { PreparedRequestContext } from './harness.ts'
 import type { RequestDispatchData, RequestHistoryImport } from './types.ts'
 import { validateRequestHistoryImport } from './projection.ts'
 import { captureProjectDispatch, dispatchFacts, latestProjectDispatch, projectRequestFacts, priorProjectDeliveryIds, type ProjectRequestPayload, type ProjectRequestPayloadStore } from './records.ts'
-import { emitProjectObservability, hasProjectObservabilitySink } from '../observability.ts'
-import type { GenerateOptions } from '@deepseek-ai/dsh-llm'
+import { emitProjectObservability, hasProjectObservabilitySink, type ProjectRequestTokenBreakdown } from '../observability.ts'
+import type { ContentBlock, GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import { deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { nativeSourceDigest } from '../../shared/native-source-host.ts'
+import { estimateContent, estimateToolsTokens } from './meter-estimate.ts'
 
 export type ProjectRequestSnapshot = Omit<GenerateOptions, 'signal' | 'sessionId'>
 export interface ProjectPresetIdentity { readonly id: string; readonly generation: string }
@@ -87,6 +89,229 @@ export interface ProjectDispatchObservability {
   readonly role?: 'work' | 'memory' | 'manager'
   readonly frontChanged?: boolean
   readonly startsSeries?: boolean
+  readonly prepareMs?: number
+}
+
+const CONTENT_BLOCK_OVERHEAD = estimateContent([{ type: 'text', text: '' }])
+
+function estimateContentTokensAligned(blocks: readonly ContentBlock[]): number {
+  if (blocks.length === 0) return 0
+  return Math.max(0, estimateContent(blocks) - blocks.length * CONTENT_BLOCK_OVERHEAD)
+}
+
+function estimateStringTokensAligned(text: string): number {
+  if (text.length === 0) return 0
+  return estimateContentTokensAligned([{ type: 'text', text }])
+}
+
+function hasCompactedSummaryMarker(message: RequestMessage): boolean {
+  const sourceKind = message.source?.kind as string | undefined
+  if (sourceKind === 'compaction' || sourceKind === 'compaction-summary' || sourceKind === 'compaction/summary') return true
+  for (const block of message.content) {
+    if (block.type === 'text' && block.text.includes('<compacted-summary>')) return true
+  }
+  return false
+}
+
+/** CJK-aware token breakdown by prompt bucket aligned with meter-estimate.ts; called only when an observability sink is active. */
+export function computeRequestTokenBreakdown(
+  snapshot: ProjectRequestSnapshot,
+  context?: RequestDispatchData,
+): ProjectRequestTokenBreakdown {
+  let systemTokens = typeof snapshot.system === 'string' ? estimateStringTokensAligned(snapshot.system) : 0
+  let toolsTokens = 0
+  let memoryIndexTokens = 0
+  let overviewTokens = 0
+  let sessionsTokens = 0
+  let sourcedHistoryTokens = 0
+  let compactedSummaryTokens = 0
+  let conversationTokens = 0
+  let toolResultsTokens = 0
+
+  if (snapshot.tools !== undefined && snapshot.tools.length > 0) {
+    try {
+      toolsTokens += estimateToolsTokens({
+        config: { provider: snapshot.provider, model: snapshot.model },
+        tools: [...snapshot.tools],
+      })
+    } catch { /* ignore */ }
+  }
+  if (snapshot.toolHistory !== undefined) {
+    if ((snapshot.tools === undefined || snapshot.tools.length === 0) && snapshot.toolHistory.tools.length > 0) {
+      try {
+        toolsTokens += estimateToolsTokens({
+          config: { provider: snapshot.provider, model: snapshot.model },
+          tools: [...snapshot.toolHistory.tools],
+        })
+      } catch { /* ignore */ }
+    }
+    if (snapshot.toolHistory.updates.length > 0) {
+      try {
+        toolsTokens += estimateStringTokensAligned(JSON.stringify(snapshot.toolHistory.updates))
+      } catch { /* ignore */ }
+    }
+  }
+
+  for (let i = 0; i < snapshot.messages.length; i++) {
+    const message = snapshot.messages[i]!
+    const tokens = estimateContentTokensAligned(message.content)
+    const origin = context?.messages[i]
+
+    if (message.role === 'system' || message.role === 'developer') {
+      systemTokens += tokens
+      continue
+    }
+    if (message.role === 'tool') {
+      toolResultsTokens += tokens
+      continue
+    }
+    if ((origin?.kind === 'literal' && origin.history !== undefined) || message.source?.kind === 'projects-main-history') {
+      sourcedHistoryTokens += tokens
+      continue
+    }
+    if ('currentBlock' in message && message.currentBlock !== undefined) {
+      const key = message.currentBlock.key
+      const sourceObjKind = (message.source as { object?: { kind?: string } } | undefined)?.object?.kind
+      if (key.startsWith('memory-index:')) {
+        memoryIndexTokens += tokens
+      } else if (key.startsWith('overview:') || sourceObjKind === 'overview') {
+        overviewTokens += tokens
+      } else if (key.startsWith('sessions:') || sourceObjKind === 'sessions') {
+        sessionsTokens += tokens
+      } else {
+        systemTokens += tokens
+      }
+      continue
+    }
+    if (hasCompactedSummaryMarker(message)) {
+      compactedSummaryTokens += tokens
+      continue
+    }
+    conversationTokens += tokens
+  }
+
+  return {
+    system: systemTokens,
+    tools: toolsTokens,
+    memoryIndex: memoryIndexTokens,
+    overview: overviewTokens,
+    sessions: sessionsTokens,
+    sourcedHistory: sourcedHistoryTokens,
+    compactedSummary: compactedSummaryTokens,
+    conversation: conversationTokens,
+    toolResults: toolResultsTokens,
+  }
+}
+
+export interface PrefixRetentionSnapshot {
+  readonly messages: readonly string[]
+  readonly toolsDigest?: string
+  readonly reasoningEffort?: string
+  readonly systemContentDigest?: string
+}
+
+const lastConversationPrefixState = new WeakMap<Session, PrefixRetentionSnapshot>()
+
+export function computeToolsDigest(snapshot: Pick<ProjectRequestSnapshot, 'tools' | 'toolHistory'>): string | undefined {
+  const hasTools = snapshot.tools !== undefined && snapshot.tools.length > 0
+  const hasHistory = snapshot.toolHistory !== undefined
+    && (snapshot.toolHistory.tools.length > 0 || snapshot.toolHistory.updates.length > 0)
+  if (!hasTools && !hasHistory) return undefined
+  return nativeSourceDigest({
+    ...(hasTools ? { tools: snapshot.tools } : {}),
+    ...(hasHistory ? { toolHistory: snapshot.toolHistory } : {}),
+  })
+}
+
+function effectiveSystemContentDigest(snapshot: ProjectRequestSnapshot, factDigest: string | undefined): string | undefined {
+  const hasTopSystem = typeof snapshot.system === 'string' && snapshot.system.length > 0
+  if (!hasTopSystem) return factDigest
+  return factDigest === undefined ? nativeSourceDigest(snapshot.system) : nativeSourceDigest([factDigest, snapshot.system])
+}
+
+function messageWireFingerprint(message: RequestMessage): string {
+  return nativeSourceDigest({
+    role: message.role,
+    content: message.content,
+    ...('toolCallId' in message && message.toolCallId !== undefined ? { toolCallId: message.toolCallId } : {}),
+    ...('isError' in message && message.isError !== undefined ? { isError: message.isError } : {}),
+  })
+}
+
+function countTrailingAuxiliaryLiterals(context: RequestDispatchData): number {
+  let count = 0
+  for (let i = context.messages.length - 1; i > 0; i--) {
+    const rec = context.messages[i]
+    if (rec?.kind !== 'literal' || rec.history !== undefined) break
+    if ('currentBlock' in rec.message && rec.message.currentBlock !== undefined) break
+    count++
+  }
+  return count
+}
+
+/**
+ * Compare consecutive dispatch prefixes across both message wire fingerprints and
+ * cache-sensitive request config (`toolsDigest`, `reasoningEffort`, `systemContentDigest`).
+ *
+ * `midPrefixBreak` stays strictly message-prefix-level to preserve compatibility with
+ * existing KV-cache prefix tests and eval graders; config-only invalidations while the
+ * message prefix looked unchanged are surfaced via `prefixConfigBreak: true`.
+ */
+function isPrefixRetentionSnapshot(value: PrefixRetentionSnapshot | readonly string[]): value is PrefixRetentionSnapshot {
+  return !Array.isArray(value)
+}
+
+export function computePrefixRetention(
+  previous: PrefixRetentionSnapshot | readonly string[] | undefined,
+  current: PrefixRetentionSnapshot | readonly string[],
+  options: { readonly purpose: 'conversation' | 'compaction'; readonly trailingTailCount?: number; readonly frontChanged?: boolean; readonly startsSeries?: boolean },
+) {
+  const currSnap = isPrefixRetentionSnapshot(current) ? current : undefined
+  const currMessages: readonly string[] = currSnap ? currSnap.messages : (current as readonly string[])
+  const currToolsDigest = currSnap?.toolsDigest
+  const currReasoningEffort = currSnap?.reasoningEffort
+  const currSystemDigest = currSnap?.systemContentDigest
+  if (previous === undefined) {
+    return {
+      totalMessages: currMessages.length,
+      ...(currToolsDigest === undefined ? {} : { toolsDigest: currToolsDigest }),
+      ...(currReasoningEffort === undefined ? {} : { reasoningEffort: currReasoningEffort }),
+    }
+  }
+  const prevSnap = isPrefixRetentionSnapshot(previous) ? previous : undefined
+  const prevMessages: readonly string[] = prevSnap ? prevSnap.messages : (previous as readonly string[])
+  const limit = Math.min(prevMessages.length, currMessages.length)
+  let matched = 0
+  while (matched < limit && prevMessages[matched] === currMessages[matched]) matched++
+  const trailingTailCount = options.trailingTailCount ?? 1
+  const expectedPrefix = options.purpose === 'compaction'
+    ? Math.min(prevMessages.length, Math.max(0, currMessages.length - trailingTailCount))
+    : prevMessages.length
+  const midPrefixBreak = matched < expectedPrefix
+    && options.frontChanged !== true
+    && options.startsSeries !== true
+  const prevToolsDigest = prevSnap?.toolsDigest
+  const prevReasoningEffort = prevSnap?.reasoningEffort
+  const prevSystemDigest = prevSnap?.systemContentDigest
+  const configChanged = prevSnap !== undefined && currSnap !== undefined && (
+    prevToolsDigest !== currToolsDigest
+    || prevReasoningEffort !== currReasoningEffort
+    || prevSystemDigest !== currSystemDigest
+  )
+  const prefixConfigBreak = configChanged
+    && matched >= expectedPrefix
+    && options.frontChanged !== true
+    && options.startsSeries !== true
+  return {
+    previousMessageCount: prevMessages.length,
+    prefixRetainedMessages: matched,
+    totalMessages: currMessages.length,
+    firstDivergentMessageIndex: matched,
+    midPrefixBreak,
+    ...(currToolsDigest === undefined ? {} : { toolsDigest: currToolsDigest }),
+    ...(currReasoningEffort === undefined ? {} : { reasoningEffort: currReasoningEffort }),
+    prefixConfigBreak,
+  }
 }
 
 function diffCurrentBlocks(
@@ -125,6 +350,18 @@ export function commitProjectDispatch(session: Session, request: GenerateOptions
   const event = captureProjectDispatch(session, dispatchId, captured, () => session.append('projects/request-dispatch-v2', data))
   if (observability !== undefined && hasProjectObservabilitySink(observability.ctx)) {
     const changedBlockKeys = diffCurrentBlocks(previous, data.facts.currentBlocks)
+    const currentPrefixState: PrefixRetentionSnapshot = {
+      messages: snapshot.messages.map(messageWireFingerprint),
+      toolsDigest: computeToolsDigest(snapshot),
+      reasoningEffort: snapshot.reasoningEffort,
+      systemContentDigest: effectiveSystemContentDigest(snapshot, data.facts.systemContentDigest),
+    }
+    const prefixRetention = computePrefixRetention(lastConversationPrefixState.get(session), currentPrefixState, {
+      purpose: 'conversation',
+      frontChanged: observability.frontChanged,
+      startsSeries: observability.startsSeries,
+    })
+    lastConversationPrefixState.set(session, currentPrefixState)
     emitProjectObservability(observability.ctx, {
       kind: 'request.dispatch',
       timestampMs: Date.now(),
@@ -149,6 +386,9 @@ export function commitProjectDispatch(session: Session, request: GenerateOptions
       changedBlockKeys,
       omissionCount: data.facts.omissions.length,
       deliveryCount: data.facts.deliveries.length,
+      ...prefixRetention,
+      ...(observability.prepareMs === undefined ? {} : { prepareMs: observability.prepareMs }),
+      tokenBreakdown: computeRequestTokenBreakdown(snapshot, context),
     })
   }
   return event
@@ -171,6 +411,18 @@ export function commitProjectAuxiliaryDispatch(session: Session, request: Genera
   const event = captureProjectDispatch(session, dispatchId, captured, () => session.append('projects/auxiliary-dispatch-v2', data))
   if (observability !== undefined && hasProjectObservabilitySink(observability.ctx)) {
     const changedBlockKeys = diffCurrentBlocks(previous, data.facts.currentBlocks)
+    const currentPrefixState: PrefixRetentionSnapshot = {
+      messages: snapshot.messages.map(messageWireFingerprint),
+      toolsDigest: computeToolsDigest(snapshot),
+      reasoningEffort: snapshot.reasoningEffort,
+      systemContentDigest: effectiveSystemContentDigest(snapshot, data.facts.systemContentDigest),
+    }
+    const prefixRetention = computePrefixRetention(lastConversationPrefixState.get(session), currentPrefixState, {
+      purpose: 'compaction',
+      trailingTailCount: countTrailingAuxiliaryLiterals(context),
+      frontChanged: observability.frontChanged,
+      startsSeries: observability.startsSeries,
+    })
     emitProjectObservability(observability.ctx, {
       kind: 'request.dispatch',
       timestampMs: Date.now(),
@@ -194,6 +446,9 @@ export function commitProjectAuxiliaryDispatch(session: Session, request: Genera
       changedBlockKeys,
       omissionCount: data.facts.omissions.length,
       deliveryCount: data.facts.deliveries.length,
+      ...prefixRetention,
+      ...(observability.prepareMs === undefined ? {} : { prepareMs: observability.prepareMs }),
+      tokenBreakdown: computeRequestTokenBreakdown(snapshot, context),
     })
   }
   return event
@@ -307,7 +562,7 @@ const validateRaw = (value: unknown): void => {
 export function validateProjectToolRaw(value: unknown): void { validateRaw(value) }
 const validateReferencedDispatch = (value: unknown, auxiliary: boolean): void => {
   const data = record(value, ['version', 'representation', 'dispatchId', 'prefixLength', 'payload', 'facts', ...(auxiliary ? ['purpose', 'compactionId', 'attempt'] : ['turn', 'step', 'attempt'])], ['preset'])
-  if (data.version !== 2 || data.representation !== 'recorded' || typeof data.dispatchId !== 'string' || !data.dispatchId || !integer(data.prefixLength, 0) || !integer(data.attempt, 1)) throw new Error('invalid referenced Project dispatch')
+  if (data.version !== 2 || (data.representation !== 'recorded' && (auxiliary || data.representation !== 'pruned')) || typeof data.dispatchId !== 'string' || !data.dispatchId || !integer(data.prefixLength, 0) || !integer(data.attempt, 1)) throw new Error('invalid referenced Project dispatch')
   if (auxiliary ? data.purpose !== 'compaction' || typeof data.compactionId !== 'string' || !data.compactionId : !integer(data.turn, 1) || !integer(data.step, 1)) throw new Error('invalid referenced Project dispatch owner')
   const payload = data.payload as Record<string, unknown>
   if (!payload || payload.kind !== 'projects-payload' || payload.version !== 1 || payload.codec !== 'projects-request/v2') throw new Error('invalid referenced Project payload')

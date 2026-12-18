@@ -150,11 +150,13 @@ export class ChatViewport {
 
   private anchor(key: string, identity: 'position' | 'node' = 'position'): HTMLElement | null {
     if (this.elements === null) return null
-    // Reading anchors name exact parts; Turn navigation names the original Node.
+    // Reading anchors name exact parts; Turn navigation names the original Node
+    // of the active carrier (never an embedded continuity prefix carrier).
     let nodePart: HTMLElement | null = null
     for (const row of this.elements.list.querySelectorAll<HTMLElement>('[data-chat-anchor-key]:not([hidden]):not([hidden] *)')) {
+      if (identity === 'node' && row.closest('[data-project-continuity-prefix]') !== null) continue
       if (row.dataset.chatAnchorKey === key || (identity === 'node' && row.dataset.chatNodeKey === key)) return row
-      if (nodePart === null && row.dataset.chatNodeKey === key) nodePart = row
+      if (nodePart === null && row.dataset.chatNodeKey === key && (identity !== 'node' || row.closest('[data-project-continuity-prefix]') === null)) nodePart = row
     }
     return nodePart
   }
@@ -260,6 +262,7 @@ export class ChatViewport {
   scrollToTurnAtOrAfter(turn: number): ViewportLanding | null {
     if (this.elements === null) return null
     for (const row of this.elements.list.querySelectorAll<HTMLElement>('[data-chat-turn]:not([hidden]):not([hidden] *)')) {
+      if (row.closest('[data-project-continuity-prefix]') !== null) continue
       const candidate = Number(row.dataset.chatTurn)
       if (Number.isSafeInteger(candidate) && candidate >= turn) return this.align(row, 24, candidate)
     }
@@ -458,8 +461,8 @@ export class ChatViewport {
  */
 export function useChatViewport(): {
   viewport: ChatViewport
-  listRef: RefObject<HTMLDivElement>
-  columnRef: RefObject<HTMLDivElement>
+  listRef: RefObject<HTMLDivElement | null>
+  columnRef: RefObject<HTMLDivElement | null>
 } {
   const listRef = useRef<HTMLDivElement | null>(null)
   const columnRef = useRef<HTMLDivElement | null>(null)

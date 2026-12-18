@@ -1,12 +1,12 @@
 /** Projects UI source: directory cuts and selected canonical records, never a prepared cold Session. */
 import type { Context } from '@deepseek-ai/cordis'
-import { SessionLogOffset, SessionSeq, type SessionEvent, type SessionSeqCursor } from '@deepseek-ai/dsh-session'
+import { checkSessionLog, SessionSeq, type SessionSeqCursor } from '@deepseek-ai/dsh-session'
+import { ReadonlyArraySessionData } from '@deepseek-ai/dsh-session-data'
 import type { SessionPageRequest, SessionProjectionValues, SessionWireEvent } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { ProjectDirectoryObservation } from '../read/index.ts'
 import { ProjectSessionPersistence } from '../persistence/index.ts'
 import { sameOwnedCreationHeader } from '../control/identity.ts'
 import type { ProjectRecordDirectory } from '../persistence/types.ts'
-import type { ProjectionCheckpoint } from '@deepseek-ai/dsh-session-projection'
 import { projectUiHistoryEvent, uiMetadataRecord } from './history-wire.ts'
 
 export function uiHistoryWindow(directory: ProjectRecordDirectory, throughSeq: SessionSeqCursor, beforeSeq: number | undefined,
@@ -56,35 +56,30 @@ export async function uiHistoryProjections(ctx: Context, observation: ProjectDir
   const registry = ctx.sessionProjections
   const live = ctx.get('sessions')?.get(directory.header.id)
   if (live !== undefined && Number(live.seq) === directory.nextSeq) {
-    const snapshot = registry.snapshot(live)
+    const snapshot = registry.getProjections(live)
     return { asOfSeq: snapshot.asOfSeq, values: snapshot.values as SessionProjectionValues }
   }
   const persistence = ctx.sessionPersistence as ProjectSessionPersistence
-  let checkpoint: ProjectionCheckpoint = {}, events: SessionEvent[] = [], bytes = 0
-  let snapshot: ReturnType<typeof registry.restore>['snapshot'] | undefined
-  const fold = () => {
-    const restored = registry.restore(checkpoint, events, SessionLogOffset(events[0]?.seq ?? 0), directory.header, directory.inheritedEventCount)
-    checkpoint = restored.checkpoint; snapshot = restored.snapshot
-    // The public restore contract uses the preceding event as its honest tail
-    // anchor. Usable checkpoint rows skip it; every event is applied once.
-    const anchor = events.at(-1)
-    events = anchor === undefined ? [] : [anchor]
-    bytes = anchor === undefined ? 0 : directory.records[anchor.seq]!.byteEnd - directory.records[anchor.seq]!.byteStart
-  }
-  const cold = await persistence.readForRun(directory.header.id,
-    { through: observation.cut, ...(signal === undefined ? {} : { signal }), visit: event => {
-      const row = directory.records[event.seq]!, size = row.byteEnd - row.byteStart
-      if (events.length > (snapshot === undefined ? 0 : 1) && (events.length >= 128 || bytes + size > 256 * 1024)) fold()
-      events.push(event); bytes += size
-    } })
+  const cold = await persistence.readForRun(directory.header.id, {
+    through: observation.cut,
+    ...(signal === undefined ? {} : { signal }),
+  })
   try {
     if (!sameOwnedCreationHeader(cold.handle.header, directory.header) || cold.handle.inheritedEventCount !== directory.inheritedEventCount
       || cold.canonicalCount !== directory.nextSeq) throw new Error('PROJECT_UI_PROJECTION_SOURCE_CHANGED')
     const current = await persistence.recordDirectory(directory.header.id, { ...(signal === undefined ? {} : { signal }) })
     if (current.journalIdentity !== directory.journalIdentity) throw new Error('PROJECT_UI_PROJECTION_SOURCE_CHANGED')
-    fold()
-    if (snapshot!.asOfSeq !== cursor) throw new Error('PROJECT_UI_PROJECTION_CUT_CHANGED')
+    const log = checkSessionLog(
+      directory.header.id,
+      structuredClone(directory.header),
+      cold.events,
+      directory.inheritedEventCount,
+      cold.eventState,
+    )
+    const data = new ReadonlyArraySessionData(log, ctx.sessionData)
+    const snapshot = registry.getProjections(data)
+    if (snapshot.asOfSeq !== cursor) throw new Error('PROJECT_UI_PROJECTION_CUT_CHANGED')
     await observation.revalidate()
-    return snapshot! as { asOfSeq: SessionSeqCursor; values: SessionProjectionValues }
+    return { asOfSeq: snapshot.asOfSeq, values: snapshot.values as SessionProjectionValues }
   } finally { await cold.handle.close() }
 }

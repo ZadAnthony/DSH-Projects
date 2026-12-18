@@ -17,7 +17,7 @@ import type { CommunicationRequestAccess, PreparedCommunicationRequest } from '.
 import { prepareMainHistoryRequestProjection, type MainHistoryImportFitter } from '../continuity/history-request.ts'
 import { communicationError, jsonFrozen } from '../communication/contract.ts'
 import { prepareScheduleRequestContext } from '../features/schedule/request-context.ts'
-import type { WorkCurrentSupply } from './work-current-representation.ts'
+import { formatAvailableInstructionSection, type WorkCurrentSupply, type WorkInstructionSupply } from './work-current-representation.ts'
 
 interface ProjectRequestSource {
   readonly kind: 'project-request-context'
@@ -51,6 +51,7 @@ export function installProjectRequestContext(agent: Agent, membership: ProjectMe
   const memory = createProjectMemorySurface(agent, membership, options.memory)
   let projectInstructions: ProjectInstructionContext = { projectId: project.id, available: false, message: '本次请求尚未准备。' }
   let sessionInstructions: SessionInstructionContext = { projectId: project.id, sessionId: session.id, available: false, message: '本次请求尚未准备。' }
+  const historicalInstructions = new Map<string, WorkInstructionSupply>()
   // 固定职责、工具规范及SDK先于可变补充；后续原生输出约束和宿主尾段保留原顺序。
   const instructionOrder = agent.ctx.systemPrompt.getSectionOrder('TOOLS_SDK') + 1
   const disposers = [
@@ -91,6 +92,22 @@ export function installProjectRequestContext(agent: Agent, membership: ProjectMe
           status, sections: [{ name: key, text }],
         } },
       })
+      // Fail-closed: if the overview owner becomes unreadable, retire prior overview blocks
+      // so stale board content cannot masquerade as current. Normal updates/deletions remain append-only.
+      const overviewRetirements: RequestCurrentBlock[] = board.status !== 'unreadable' ? [] : (() => {
+        const prefix = `overview:${project.id}:`
+        const statusKey = `${prefix}status`
+        const keys = new Set<string>()
+        for (const seq of agent.session.surface.nodes) {
+          const event = agent.session.eventAt(seq)
+          if (event?.type !== 'user/message') continue
+          const currentBlock = event.data.currentBlock
+          if (currentBlock?.producer === 'projects' && currentBlock.key.startsWith(prefix) && currentBlock.key !== statusKey) {
+            keys.add(currentBlock.key)
+          }
+        }
+        return [...keys].map(key => ({ producer: 'projects', key, value: null, retireHistory: true }))
+      })()
       // 这是本producer的完整当前集合；缺失看板区块只在owner成功读取后确认退出。
       const currentBlocks = [
         block(identityKey, 'identity', projectIdentityContext(snapshot, session, options.projectFilesRoot), snapshotAvailable ? 'available' : 'unreadable'),
@@ -99,17 +116,38 @@ export function installProjectRequestContext(agent: Agent, membership: ProjectMe
         block(runtimeKey('lifecycle'), 'runtime', projectRuntimeLifecycleContext(snapshot), snapshot === undefined ? 'unreadable' : 'available'),
         block(runtimeKey('turn-inputs'), 'runtime', projectInvocationInputsContext(snapshot, invocationInputs), snapshot === undefined ? 'unreadable' : 'available', true),
         ...prepareScheduleRequestContext(agent, { projectId: project.id, sessionId: session.id }, payload.purpose === 'conversation' ? payload.turn : undefined),
+        ...overviewRetirements,
         ...projectOverviewContextParts(board).map(part => block(part.key, 'overview', part.text, part.status)),
         ...memoryRead.value.currentBlocks,
       ]
-      workSupply = { currentBlocks, invocationInputs: { key: runtimeKey('turn-inputs'), value: invocationInputs }, instructions: [
+      const renderedProjectInstructions = instructionBlock(projectInstructions, false)
+      const renderedSessionInstructions = instructionBlock(sessionInstructions, true)
+      const currentInstructionSupplies: WorkInstructionSupply[] = [
         ...(projectInstructions.available && projectInstructions.value !== undefined ? [{
-          sectionName: `projects:project-instructions:${project.id}`, sectionText: instructionBlock(projectInstructions, false), value: projectInstructions.value,
+          sectionName: `projects:project-instructions:${project.id}`, sectionText: renderedProjectInstructions, value: projectInstructions.value,
         }] : []),
         ...(sessionInstructions.available && sessionInstructions.value !== undefined ? [{
-          sectionName: `projects:instructions:${session.id}`, sectionText: instructionBlock(sessionInstructions, true), value: sessionInstructions.value,
+          sectionName: `projects:instructions:${session.id}`, sectionText: renderedSessionInstructions, value: sessionInstructions.value,
         }] : []),
-      ] }
+      ]
+      const priorHistoricalInstructions = [...historicalInstructions.values()]
+      for (const item of currentInstructionSupplies) {
+        if (item.value.instructions.length === 0 || item.sectionText.length === 0) continue
+        const cacheKey = `${item.sectionName}\0${JSON.stringify(item.value)}`
+        historicalInstructions.set(cacheKey, item)
+        if (historicalInstructions.size > 64) {
+          const oldest = historicalInstructions.keys().next().value
+          if (oldest !== undefined) historicalInstructions.delete(oldest)
+        }
+      }
+      workSupply = {
+        sessionId: session.id,
+        currentBlocks,
+        invocationInputs: { key: runtimeKey('turn-inputs'), value: invocationInputs },
+        instructions: currentInstructionSupplies,
+        instructionSections: [renderedProjectInstructions, renderedSessionInstructions].filter(Boolean),
+        historicalInstructions: priorHistoricalInstructions,
+      }
       const communication = options.communication === undefined ? undefined : await prepareCommunicationRequest(agent, project.id, options.communication, payload.signal)
       return { ...previous, refresh: true as const, inputPolicy: 'identified-only' as const,
         sourcedHistory: imported,
@@ -136,7 +174,7 @@ export function prepareProjectCandidateProjection(agent: Agent, projectId: strin
   return async input => {
     const overrides = new Map<import('@deepseek-ai/dsh-llm').MessageId, RequestContentProjection>()
     const apply = (changes: readonly RequestContentProjection[]) => { for (const change of changes) overrides.set(change.messageId, change) }
-    const candidate = (): RequestDispatchCandidate => ({ ...input.candidate, messages: input.candidate.messages.map(item => {
+    const candidate = (): RequestDispatchCandidate => overrides.size === 0 ? input.candidate : ({ ...input.candidate, messages: input.candidate.messages.map(item => {
       const change = item.message.id === undefined ? undefined : overrides.get(item.message.id)
       return change === undefined ? item : { ...item, message: { ...item.message, content: change.content } }
     }) })
@@ -154,7 +192,7 @@ export function prepareProjectCandidateProjection(agent: Agent, projectId: strin
       apply(changes)
     }
     const active = producers.filter(producer => producer.first !== undefined).sort((a, b) => a.first! - b.first!)
-    if (active.length === 0) return jsonFrozen([...overrides.values()])
+    if (active.length === 0) return overrides.size === 0 ? [] : jsonFrozen([...overrides.values()])
     const meter = agent.ctx.get('tokenMeter'), window = input.contextWindow
     if (meter === undefined || window === undefined || !Number.isSafeInteger(window) || window <= 0 || !Number.isSafeInteger(input.reservedOutputTokens) || input.reservedOutputTokens < 0) throw communicationError('PROJECT_REQUEST_CAPACITY_UNKNOWN', 'The actual complete Project request capacity cannot be measured')
     const measure = prepareProjectRequestMeter(agent, input.candidate.envelope, { images: input.imageRequestPricing })
@@ -175,8 +213,8 @@ function instructionBlock(context: ProjectInstructionContext | SessionInstructio
   const body = local ? renderSessionInstructions(context as SessionInstructionContext) : renderProjectInstructions(context)
   if (body.length === 0) return ''
   const scope = local ? { projectId: context.projectId, sessionId: (context as SessionInstructionContext).sessionId } : { projectId: context.projectId }
-  const source = context.available && context.value !== undefined ? '以下为用户补充的保存原文，用于本项目要求与具体分工，不覆盖开发者内置职责、边界和工作标准；承载位置不产生新授权'
-    : '以下为系统读取状态，来源为当前指令设置读取；不是用户保存原文，也不表示指令已清空'
+  if (context.available && context.value !== undefined) return formatAvailableInstructionSection(scope, body, local, context.value.revision)
+  const source = '以下为系统读取状态，来源为当前指令设置读取；不是用户保存原文，也不表示指令已清空'
   return `${local ? '当前单会话用户补充指令' : '当前项目用户补充指令/共享约定'}（适用对象：${JSON.stringify(scope)}；${source}）：\n${body}`
 }
 function runtimeConditions(agent: Agent, config?: LlmCallConfig, purpose?: 'conversation' | 'compaction'): Readonly<Record<string, unknown>> {
@@ -189,9 +227,9 @@ function runtimeConditions(agent: Agent, config?: LlmCallConfig, purpose?: 'conv
   return {
     model: { provider: route.provider, model: route.model, reasoningEffort },
     ...(agent.session.header.cwd === undefined ? {} : { cwd: agent.session.header.cwd }),
-    configuredToolSchemaNames: agent.ctx.tools.schemas(agent).map(tool => tool.name).sort(),
+    configuredToolCount: agent.ctx.tools.getAll(agent).length,
     resourceLimits: { ...(maxTokens === undefined ? {} : { maxOutputTokens: maxTokens }), otherLimits: '仅提供实际已知配置；未列出的容量或资源限制未知。' },
-    permissions: '所列工具名来自当前会话范围配置；最终tools、DSH策略和逐次工具检查决定实际能力，本次动作仍须有授权。',
+    permissions: '工具定义已随本次请求提供；最终tools、DSH策略和逐次工具检查决定实际能力，本次动作仍须有授权。',
   }
 }
 function failureText(error: unknown): string { return error instanceof Error ? error.message : String(error) }

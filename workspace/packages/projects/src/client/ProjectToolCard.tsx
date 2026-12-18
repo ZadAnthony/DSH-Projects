@@ -1,7 +1,7 @@
-import { useState, type ReactNode } from 'react'
-import { Button, DisclosureRow, ErrorState, IconCodeOutlineRegular, JsonBlock, MarkdownText, StateDot, Tag, ToolCard } from './ui/index.ts'
+import { useMemo, useState, type ReactNode } from 'react'
+import { Button, DisclosureRow, ErrorBoundary, ErrorState, IconCodeOutlineRegular, JsonBlock, MarkdownText, StateDot, Tag, ToolCard } from './ui/index.ts'
 import type { ToolResultNode } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ProjectNavigationTarget } from '../public-types.ts'
 
 /** Plain action supplied by the Projects controller and layout owner. */
@@ -191,17 +191,38 @@ function ToolContent({ label, text, className, t }: {
   readonly label: string; readonly text: string; readonly className?: string; readonly t: ProjectToolCardProps['t'];
 }): ReactNode {
   const [rawOpen, setRawOpen] = useState(false)
-  let payload: unknown
-  let json = false
-  try {
-    payload = JSON.parse(text)
-    json = JSON.stringify(payload, null, 2).length <= 20_000
-  } catch { /* Plain text and incomplete input retain their exact original representation. */ }
+  const { payload, json } = useMemo(() => {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      return { payload: parsed, json: JSON.stringify(parsed, null, 2).length <= 20_000 }
+    } catch {
+      /* Plain text and incomplete input retain their exact original representation. */
+      return { payload: undefined, json: false }
+    }
+  }, [text])
+  const formattedContent = useMemo(
+    () =>
+      json ? (
+        <JsonBlock label={label} payload={payload} defaultOpen truncatedLabel={() => ''} />
+      ) : (
+        <>
+          <h4 className="projects-ui__tool-card-section-label">{label}</h4>
+          <div className="projects-ui__tool-card-payload">
+            <MarkdownText
+              text={text}
+              variant="compact"
+              labels={{
+                code: { copyLabel: t('p3.cards.copy'), copiedLabel: t('p3.cards.copied') },
+                footnotes: t('p3.cards.footnotes'),
+              }}
+            />
+          </div>
+        </>
+      ),
+    [json, label, payload, text, t],
+  )
   return <section className="projects-ui__tool-card-section">
-    {json ? <JsonBlock label={label} payload={payload} defaultOpen truncatedLabel={() => ''} />
-      : <><h4 className="projects-ui__tool-card-section-label">{label}</h4><div className="projects-ui__tool-card-payload">
-        <MarkdownText text={text} variant="compact" labels={{ code: { copyLabel: t('p3.cards.copy'), copiedLabel: t('p3.cards.copied') }, footnotes: t('p3.cards.footnotes') }} />
-      </div></>}
+    {formattedContent}
     <DisclosureRow icon={<IconCodeOutlineRegular />} title={t('p3.cards.rawContent')} open={rawOpen} expandable
       expandOnRowClick onToggle={() => setRawOpen(value => !value)}>
       <pre className={["projects-ui__tool-card-raw", className].filter(Boolean).join(' ')}>{text}</pre>
@@ -224,7 +245,20 @@ function targetLabel(target: ProjectNavigationTarget, t: ProjectToolCardProps['t
  * Project tools are fixed plain-text JSON calls, so their keyed view owns every
  * lifecycle state rather than replacing the generic view with an empty result.
  */
-export function ProjectsToolCard({ block, openTarget, phase, t, toolName }: ProjectToolCardProps): ReactNode {
+export function ProjectsToolCard(props: ProjectToolCardProps): ReactNode {
+  return (
+    <ErrorBoundary
+      inline
+      resetKey={props.block}
+      translate={props.t}
+      scope={`tool-card:${props.toolName}`}
+    >
+      <ProjectsToolCardInner {...props} />
+    </ErrorBoundary>
+  )
+}
+
+function ProjectsToolCardInner({ block, openTarget, phase, t, toolName }: ProjectToolCardProps): ReactNode {
   const [opening, setOpening] = useState<string>()
   const [failed, setFailed] = useState(false)
   const result = phase === 'result' && !block.isError ? projectToolResult(block.content) : undefined

@@ -1,8 +1,64 @@
-import { lstat, readFile, realpath } from 'node:fs/promises'
+import { lstat, realpath } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { durableMutationDetails, ensureDirectoryDurable, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../shared/metadata-files.ts'
+import { StatCachedJsonStore, durableMutationDetails, ensureDirectoryDurable, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../shared/metadata-files.ts'
 import type { ScheduleMetadataFailure, SchedulePendingEffect } from './contract.ts'
 import { stateSchema, type ScheduleState } from './validation.ts'
+
+export const MAX_RETAINED_RUNS_PER_SCHEDULE = 200
+
+const scheduleStateCache = new StatCachedJsonStore<ScheduleState>({
+  rejectSymlink: true,
+  onNonRegular: () => new Error('定时记录不是项目内的普通文件。'),
+})
+
+function runRetentionEpoch(run: ScheduleState['runs'][number]): number {
+  const planned = Date.parse(run.plannedAt)
+  let latest = Number.isNaN(planned) ? 0 : planned
+  const boundaryAt = run.observation?.boundaryAt
+  if (boundaryAt !== undefined) {
+    const boundary = Date.parse(boundaryAt)
+    if (!Number.isNaN(boundary) && boundary > latest) latest = boundary
+  }
+  return latest
+}
+
+/**
+ * Cap historical runs per schedule while preserving the latest runs, any
+ * active/recent runs, and the highest deduplication/boundary watermarks.
+ */
+export function pruneScheduleRuns(state: ScheduleState, maxPerSchedule: number = MAX_RETAINED_RUNS_PER_SCHEDULE): void {
+  if (state.runs.length <= maxPerSchedule) return
+  const indicesBySchedule = new Map<string, number[]>()
+  for (let index = 0; index < state.runs.length; index++) {
+    const scheduleId = state.runs[index]!.scheduleId
+    let list = indicesBySchedule.get(scheduleId)
+    if (list === undefined) {
+      list = []
+      indicesBySchedule.set(scheduleId, list)
+    }
+    list.push(index)
+  }
+  let anyExceeded = false
+  for (const list of indicesBySchedule.values()) {
+    if (list.length > maxPerSchedule) {
+      anyExceeded = true
+      break
+    }
+  }
+  if (!anyExceeded) return
+  const keep = new Set<number>()
+  for (const list of indicesBySchedule.values()) {
+    if (list.length <= maxPerSchedule) {
+      for (const index of list) keep.add(index)
+      continue
+    }
+    const ranked = list
+      .map(index => ({ index, epoch: runRetentionEpoch(state.runs[index]!) }))
+      .sort((left, right) => right.epoch - left.epoch || right.index - left.index)
+    for (let i = 0; i < maxPerSchedule; i++) keep.add(ranked[i]!.index)
+  }
+  state.runs = state.runs.filter((_, index) => keep.has(index))
+}
 
 // 本地读写顺序保持；完整 mutation 另共用 records root 的跨进程短写锁。
 const writes = new Map<string, Promise<void>>()
@@ -69,6 +125,7 @@ export class ProjectScheduleStore {
     const state = await this.load()
     const previous = JSON.stringify(state)
     const result = operation(state)
+    pruneScheduleRuns(state)
     stateSchema.parse(state)
     const intended = JSON.stringify(state)
     let configuration: 'confirmed' | 'unconfirmed' | 'unchanged' = intended === previous ? 'unchanged' : 'confirmed'
@@ -101,6 +158,7 @@ export class ProjectScheduleStore {
     signal?.throwIfAborted()
     const state = await this.load(); const previous = JSON.stringify(state)
     const result = operation(state)
+    pruneScheduleRuns(state)
     stateSchema.parse(state)
     if (JSON.stringify(state) !== previous) { await this.assertScope(scope); await this.save(state, signal) }
     return structuredClone(result)
@@ -141,20 +199,30 @@ export class ProjectScheduleStore {
   private async load(): Promise<ScheduleState> {
     const directory = await this.directory(false)
     if (directory === undefined) return this.empty()
-    try {
-      const path = join(directory, 'state.json'); await regular(path)
-      const state = stateSchema.parse(JSON.parse(await readFile(path, 'utf8')))
+    const path = join(directory, 'state.json')
+    const cacheKey = `${path}\0${this.projectId}`
+    const cached = await scheduleStateCache.read(path, raw => {
+      const state = stateSchema.parse(raw)
       if (state.projectId !== this.projectId) throw new Error('定时文件的项目归属不匹配。')
       return state
-    } catch (error) { if (missing(error)) return this.empty(); throw error }
+    }, cacheKey)
+    return cached === undefined ? this.empty() : structuredClone(cached)
   }
   private empty(): ScheduleState { return { version: 3, projectId: this.projectId, schedules: [], runs: [] } }
   private async save(state: ScheduleState, signal?: AbortSignal): Promise<void> {
     const directory = (await this.directory(true))!
     const path = join(directory, 'state.json')
+    const cacheKey = `${path}\0${this.projectId}`
     try { await regular(path) } catch (error) { if (!missing(error)) throw error }
     signal?.throwIfAborted()
-    await writeFileDurable(path, JSON.stringify(state, null, 2) + '\n', { beforePublish: () => signal?.throwIfAborted() })
+    let written = false
+    try {
+      await writeFileDurable(path, JSON.stringify(state, null, 2) + '\n', { beforePublish: () => signal?.throwIfAborted() })
+      written = true
+    } finally {
+      if (!written) scheduleStateCache.invalidate(cacheKey)
+    }
+    await scheduleStateCache.prime(path, structuredClone(state), cacheKey)
   }
 }
 export interface ScheduleCommitResult<T> {

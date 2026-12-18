@@ -13,15 +13,92 @@ export type ExactAttachment =
   | { readonly kind: 'image'; readonly ref: ImageAttachmentRef; readonly data: Uint8Array }
   | { readonly kind: 'file'; readonly ref: FileAttachmentRef; readonly data: Uint8Array | AsyncIterable<Uint8Array> }
 
+export const MAX_IDLE_CARRIER_BACKENDS = 24
+
+export interface CarrierAttachmentOwnerOptions {
+  readonly maxIdleBackends?: number
+  readonly isPinned?: (id: SessionId) => boolean
+}
+
 /** The UI, communication and history import all share this owner in the private graph. */
 export class CarrierAttachmentOwner {
   private readonly contexts = new Map<SessionId, Context>()
   private readonly backends = new Map<SessionId, Promise<LocalAttachmentStore>>()
+  private readonly lruOrder = new Set<SessionId>()
   private readonly pending = new Map<SessionId, Set<Promise<unknown>>>()
+  private readonly pins = new Map<SessionId, number>()
+  private readonly evictions = new Set<Promise<void>>()
+  private readonly carrierEvictions = new Map<SessionId, Promise<void>>()
   private readonly unavailable = new Set<SessionId>()
+  private readonly maxIdleBackends: number
+  private readonly isPinned?: (id: SessionId) => boolean
   private closing?: Promise<void>
 
-  constructor(private readonly persistence: ProjectSessionPersistence) {}
+  constructor(private readonly persistence: ProjectSessionPersistence, options: CarrierAttachmentOwnerOptions = {}) {
+    this.maxIdleBackends = options.maxIdleBackends ?? MAX_IDLE_CARRIER_BACKENDS
+    this.isPinned = options.isPinned
+  }
+
+  get cachedCarrierCount(): number { return this.contexts.size }
+  hasCachedCarrier(id: SessionId): boolean { return this.contexts.has(id) }
+
+  pin(id: SessionId): () => void {
+    this.pins.set(id, (this.pins.get(id) ?? 0) + 1)
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      const next = (this.pins.get(id) ?? 0) - 1
+      if (next > 0) this.pins.set(id, next)
+      else {
+        this.pins.delete(id)
+        this.evictIdle()
+      }
+    }
+  }
+
+  private touch(id: SessionId): void {
+    this.lruOrder.delete(id)
+    this.lruOrder.add(id)
+  }
+
+  private isIdle(id: SessionId): boolean {
+    if (!this.backends.has(id) || !this.contexts.has(id)) return false
+    if ((this.pending.get(id)?.size ?? 0) > 0) return false
+    if ((this.pins.get(id) ?? 0) > 0) return false
+    if (this.isPinned?.(id) === true) return false
+    return true
+  }
+
+  private evictIdle(): void {
+    if (this.closing !== undefined) return
+    const idle: SessionId[] = []
+    for (const id of this.lruOrder) {
+      if (this.isIdle(id)) idle.push(id)
+    }
+    let excess = idle.length - this.maxIdleBackends
+    for (let index = 0; index < idle.length && excess > 0; index++, excess--) {
+      const id = idle[index]!
+      const ctx = this.contexts.get(id)
+      this.contexts.delete(id)
+      this.backends.delete(id)
+      this.lruOrder.delete(id)
+      if (ctx !== undefined) {
+        const previous = this.carrierEvictions.get(id)
+        const disposing = (previous ?? Promise.resolve()).then(
+          () => ctx.fiber.dispose(),
+          () => ctx.fiber.dispose(),
+        )
+        this.carrierEvictions.set(id, disposing)
+        this.evictions.add(disposing)
+        const done = () => {
+          this.evictions.delete(disposing)
+          if (this.carrierEvictions.get(id) === disposing) this.carrierEvictions.delete(id)
+        }
+        void disposing.then(done, done)
+      }
+    }
+  }
 
   async home(id: SessionId): Promise<string> {
     const owner = await this.persistence.resolveOwner(id)
@@ -31,9 +108,12 @@ export class CarrierAttachmentOwner {
 
   forCarrier(id: SessionId): Promise<LocalAttachmentStore> {
     this.assertOpen(id)
+    this.touch(id)
     let backend = this.backends.get(id)
     if (backend === undefined) {
       backend = this.track(id, async () => {
+        const priorEviction = this.carrierEvictions.get(id)
+        if (priorEviction !== undefined) await priorEviction.catch(() => {})
         const home = await this.home(id)
         // A distinct Context gives each native provider its own service slot,
         // event domain, compression queue and request-image cache.
@@ -42,10 +122,22 @@ export class CarrierAttachmentOwner {
         try {
           await ctx.plugin(LocalAttachmentStore, { dshHome: home })
           return ctx.attachments as LocalAttachmentStore
-        } catch (error) { this.contexts.delete(id); await ctx.fiber.dispose(); throw error }
+        } catch (error) {
+          this.contexts.delete(id)
+          this.lruOrder.delete(id)
+          await ctx.fiber.dispose()
+          throw error
+        }
       })
       this.backends.set(id, backend)
-      void backend.catch(() => { if (this.backends.get(id) === backend) this.backends.delete(id) })
+      void backend.catch(() => {
+        if (this.backends.get(id) === backend) {
+          this.backends.delete(id)
+          this.lruOrder.delete(id)
+        }
+      })
+    } else {
+      this.evictIdle()
     }
     return backend
   }
@@ -57,7 +149,13 @@ export class CarrierAttachmentOwner {
     if (tasks === undefined) { tasks = new Set(); this.pending.set(id, tasks) }
     const operation = typeof action === 'function' ? Promise.resolve().then(action) : action
     tasks.add(operation)
-    const done = () => { tasks!.delete(operation); if (tasks!.size === 0) this.pending.delete(id) }
+    const done = () => {
+      tasks!.delete(operation)
+      if (tasks!.size === 0) {
+        this.pending.delete(id)
+        this.evictIdle()
+      }
+    }
     void operation.then(done, done)
     return operation
   }
@@ -154,25 +252,34 @@ export class CarrierAttachmentOwner {
   /** Cuts new work first, then waits every actually accepted native operation. */
   async drainForCarrier(id: SessionId): Promise<void> {
     while (this.pending.get(id)?.size) await Promise.allSettled([...this.pending.get(id)!])
+    const priorEviction = this.carrierEvictions.get(id)
+    if (priorEviction !== undefined) await priorEviction.catch(() => {})
   }
 
   async removeCarrier(id: SessionId): Promise<{ readonly status: 'removed'; readonly path: string }> {
     const home = await this.home(id)
     this.unavailable.add(id)
     await this.drainForCarrier(id)
-    await this.contexts.get(id)?.fiber.dispose()
+    const ctx = this.contexts.get(id)
     this.contexts.delete(id)
     this.backends.delete(id)
+    this.lruOrder.delete(id)
+    await ctx?.fiber.dispose()
     await rm(home, { recursive: true, force: true })
     return { status: 'removed', path: home }
   }
 
   close(): Promise<void> {
     return this.closing ??= (async () => {
-      while (this.pending.size) await Promise.allSettled([...this.pending.values()].flatMap(tasks => [...tasks]))
+      while (this.pending.size || this.evictions.size) {
+        await Promise.allSettled([
+          ...[...this.pending.values()].flatMap(tasks => [...tasks]),
+          ...this.evictions,
+        ])
+      }
       const settled = await Promise.allSettled([...this.contexts.values()].map(ctx => ctx.fiber.dispose()))
       const errors = settled.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
-      this.contexts.clear(); this.backends.clear()
+      this.contexts.clear(); this.backends.clear(); this.lruOrder.clear()
       if (errors.length) throw new AggregateError(errors, 'Projects attachment close failed')
     })()
   }

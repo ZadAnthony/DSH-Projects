@@ -1,8 +1,8 @@
-import { readFile, realpath, stat } from 'node:fs/promises'
+import { realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { decodeNativeProjectSource } from '../../shared/native-source.ts'
-import { withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../shared/metadata-files.ts'
+import { StatCachedJsonStore, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../shared/metadata-files.ts'
 
 import type { OverviewBlockInput, OverviewDocument, OverviewDocumentRead, OverviewSourceRef } from './contract.ts'
 
@@ -40,6 +40,8 @@ const documentSchema = z.object({
 export function parseOverviewBlock(input: OverviewBlockInput): OverviewBlockInput { return inputSchema.parse(input) }
 export function parseOverviewSource(input: OverviewSourceRef): OverviewSourceRef { return source.parse(input) }
 
+const overviewCache = new StatCachedJsonStore<OverviewDocument>()
+
 /** 当前正文的完整读改写共用 Core 的跨进程元数据事务；普通读取无锁。 */
 export class OverviewStore {
   #tail: Promise<void> = Promise.resolve()
@@ -61,7 +63,16 @@ export class OverviewStore {
     const next = documentSchema.parse(transform((await this.#read(projectId)).document))
     if (next.projectId !== projectId) throw new Error('Overview update cannot change its project')
     await this.#assertScope(scope)
-    await writeFileDurable(this.#path(projectId), JSON.stringify(next, null, 2) + '\n')
+    const path = this.#path(projectId)
+    const cacheKey = `${path}\0${projectId}`
+    let written = false
+    try {
+      await writeFileDurable(path, JSON.stringify(next, null, 2) + '\n')
+      written = true
+    } finally {
+      if (!written) overviewCache.invalidate(cacheKey)
+    }
+    await overviewCache.prime(path, structuredClone(next), cacheKey)
     return next
   }
 
@@ -71,14 +82,15 @@ export class OverviewStore {
   }
 
   async #read(projectId: string): Promise<OverviewDocumentRead> {
-    let raw: string
-    try { raw = await readFile(this.#path(projectId), 'utf8') } catch (error) {
-      if (hasCode(error, 'ENOENT')) return { status: 'missing', document: { schemaVersion: 2, projectId, blocks: [] } }
-      throw error
-    }
-    const document = documentSchema.parse(JSON.parse(raw))
-    if (document.projectId !== projectId) throw new Error('Overview belongs to another project')
-    return { status: 'available', document }
+    const path = this.#path(projectId)
+    const cacheKey = `${path}\0${projectId}`
+    const cached = await overviewCache.read(path, raw => {
+      const document = documentSchema.parse(raw)
+      if (document.projectId !== projectId) throw new Error('Overview belongs to another project')
+      return document
+    }, cacheKey)
+    if (cached === undefined) return { status: 'missing', document: { schemaVersion: 2, projectId, blocks: [] } }
+    return { status: 'available', document: structuredClone(cached) }
   }
 
   #serial<T>(operation: () => Promise<T>): Promise<T> {
@@ -89,8 +101,4 @@ export class OverviewStore {
 
   #path(projectId: string): string { return join(this.dataRoot, id.parse(projectId), 'overview.json') }
 
-}
-
-function hasCode(error: unknown, code: string): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === code
 }

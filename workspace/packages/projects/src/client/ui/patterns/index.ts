@@ -5,3 +5,5 @@ export * from "./SettingsShell.tsx";
 export * from "./ListRow.tsx";
 export * from "./WorkspaceDirectoryFlow.tsx";
 export * from "./ToolCard.tsx";
+export * from "./DiscardConfirmModal.tsx";
+export * from "./StatusSegmentedTabs.tsx";

@@ -7,6 +7,7 @@ import type { ProjectHistoryReader, ProjectHistoryContentRequest, ProjectHistory
 import type { ProjectHistorySearchRequest, ProjectHistorySearchResult, ProjectHistoryReadRequest, ProjectHistoryReadResult } from '../sources/project-history-types.ts'
 import type { CommunicationContentBudget } from '../communication/content-types.ts'
 import type { NativeProjectSourceItem, NativeProjectMessageSource } from '../shared/source-types.ts'
+import type { NativeEventSource } from '../shared/source-reference-types.ts'
 import type { SourceRef } from '../records/records-types.ts'
 import type { SettledTurnKey } from './types.ts'
 
@@ -55,7 +56,7 @@ export interface MainHistoryTurn {
   readonly complete: boolean
 }
 
-/** A real unfinished/non-normal turn; it is never counted toward the three-turn window. */
+/** A real unfinished/non-normal turn; it is never counted toward the recent-turn window. */
 export interface MainHistoryUnsettledTurn {
   readonly hostSessionId: string
   readonly sessionCreatedAt: number
@@ -79,14 +80,32 @@ export interface MainHistoryOperation {
   readonly read: readonly { readonly source: SourceRef; readonly before: 0; readonly after: 0 }[]
 }
 
+/** Options for selecting the recent history handoff window. */
+export interface MainHistorySelectOptions {
+  /** Continuation classification from Session Manager (`same_work` allows carrying the latest prior compaction summary checkpoint). */
+  readonly continuation?: 'same_work' | 'other_work' | null
+}
+
+/** Historical compaction summary checkpoint carried only across same_work handoffs. */
+export interface MainHistoryCompactionCheckpoint {
+  readonly hostSessionId: string
+  readonly sessionCreatedAt: number
+  readonly carrierSequence: number
+  readonly eventSeq: number
+  readonly compactionId: string
+  readonly text: string
+  readonly source: NativeEventSource
+}
+
 /** Selected turns stay intact when capacity causes partial delivery; source receipts track delivered bodies. */
 export interface MainHistoryWindow {
-  readonly requestedTurns: 3
+  readonly requestedTurns: 6
   readonly turns: readonly MainHistoryTurn[]
   readonly selectionComplete: boolean
   readonly unsettledTurns: readonly MainHistoryUnsettledTurn[]
   readonly operations: readonly MainHistoryOperation[]
   readonly pendingInputs: readonly MainHistoryItem[]
+  readonly compactionCheckpoint?: MainHistoryCompactionCheckpoint
   readonly directory: MainHistoryDirectory
   readonly sources: readonly SourceRef[]
   readonly sourcedHistory: readonly RequestSourcedHistory[]

@@ -1,7 +1,7 @@
 /** Per-session Conversation store shared by the shell body and header. */
 import { defineStore, type EngineStoreHandle } from '@deepseek-ai/dsh-client-store'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { ConversationStoreState, DraftInput } from '@deepseek-ai/dsh-client-ui-conversation/client'
+import type { ConversationFocus, ConversationStoreState, DraftInput } from '@deepseek-ai/dsh-client-ui-conversation/client'
 
 const CONVERSATION_STORE_KEY = 'dsh.conversation'
 
@@ -9,7 +9,7 @@ const CONVERSATION_STORE_KEY = 'dsh.conversation'
 type ConversationActions = {
   setDraft: (draft: ConversationStoreState, document: DraftInput) => void
   setView: (draft: ConversationStoreState, view: string) => void
-  openView: (draft: ConversationStoreState, view: string, focus: string) => void
+  openView: (draft: ConversationStoreState, view: string, focus: ConversationFocus) => void
   completeViewRequest: (draft: ConversationStoreState) => void
 }
 
@@ -24,7 +24,7 @@ export function createConversationStore(): EngineStoreHandle<ConversationStoreSt
     actions: {
       setDraft: (d, document: DraftInput) => { d.draft = document },
       setView: (d, view: string) => { d.view = view },
-      openView: (d, view: string, focus: string) => {
+      openView: (d, view: string, focus: ConversationFocus) => {
         d.view = view
         d.viewRequest = { view, focus }
       },

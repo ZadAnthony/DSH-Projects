@@ -7,11 +7,11 @@ import { flushSync } from "react-dom";
 import {
   Button, IconChevronDownOutlineRegular, Menu, Tooltip as HostTooltip,
   type MenuEntry,
-} from "@deepseek-ai/dsh-client-ui-primitives";
+} from "@deepseek-ai/dsh-client-ui-primitives/client";
 import { projectDocumentCopy } from "./copy.ts";
 
 /** Keep host controls, public types, icons, native events and refs unchanged. */
-export * from "@deepseek-ai/dsh-client-ui-primitives";
+export * from "@deepseek-ai/dsh-client-ui-primitives/client";
 
 export type IconActionProps = Omit<ComponentProps<typeof Button>, "ref" | "variant" | "size"> & {
   readonly tone?: "secondary" | "primary";
@@ -35,7 +35,6 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<H
     return <textarea {...props} ref={ref} className={["projects-ui__textarea", className].filter(Boolean).join(" ")} />;
   },
 );
-export const TextArea = Textarea;
 
 export type SelectProps = Omit<SelectHTMLAttributes<HTMLSelectElement>, "value" | "defaultValue" | "multiple" | "onChange"> & (
   | { multiple?: false; value: string; onValueChange: (value: string) => void }

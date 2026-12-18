@@ -3,7 +3,7 @@ import type { ConversationViewsProps } from "@deepseek-ai/dsh-client-ui-conversa
 import type {
   PropsRenderFactories,
   PropsRuntime,
-} from "@deepseek-ai/dsh-client-ui-slots";
+} from "@deepseek-ai/dsh-client-ui-slots/client";
 
 type EmbeddedConversationProps = PropsRuntime<"projects.main.conversation"> &
   PropsRenderFactories;
@@ -11,6 +11,8 @@ type EmbeddedConversationProps = PropsRuntime<"projects.main.conversation"> &
 function FixedChatView({ renderSlot }: ConversationViewsProps): ReactNode {
   return <>{renderSlot("conversation.session", { view: "chat" })}</>;
 }
+
+const ignoreWorkspaceSelected = async (): Promise<void> => {};
 
 /** One stable embedded factory occurrence using DSH's ordinary chat view. */
 export function EmbeddedConversation({
@@ -43,7 +45,12 @@ export function EmbeddedConversation({
       : "active";
   return renderFactorySlot(
     "conversation.content",
-    { variant: "embedded", phase, hero: false },
+    {
+      variant: "embedded",
+      phase,
+      hero: false,
+      onWorkspaceSelected: ignoreWorkspaceSelected,
+    },
     {
       slots: { views: FixedChatView },
     },

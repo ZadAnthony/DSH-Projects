@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { Fragment, useEffect, useSyncExternalStore } from 'react'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
-import type { HostObservable, PropsRenderSlots, SlotComponent, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots'
+import type { HostObservable, PropsRenderSlots, SlotComponent, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client'
 
@@ -86,14 +86,18 @@ export function createWorkspaceDirectoryFlow(ctx: Context): WorkspaceDirectoryFl
       const spec = slots.spec(next.key)
       const entry = next.entry
       if (spec?.kind !== 'single' || spec.scope !== 'root' || typeof entry.component !== 'function'
-        || typeof entry.inject !== 'function' || Object.keys(entry.children ?? {}).length !== 0
+        || (entry.inject !== undefined && typeof entry.inject !== 'function')
+        || Object.keys(entry.children ?? {}).length !== 0
         || entry.store !== undefined || entry.locale !== undefined || entry.select !== undefined) {
         unavailable = new Error(`Unsupported workspace directory flow registration: ${next.key}`)
         return
       }
       // The public ledger erases these types. Original registration already
-      // proves its injected face; only the exact shared owner props are reused.
-      removeEntry = slots.register({ name: WORKSPACE_DIRECTORY_FLOW_SLOT, inject: entry.inject }, entry.component as SlotComponent<DirectoryFlowOwner>)
+      // proves its injected face (if any); only the exact shared owner props are reused.
+      const component = entry.component as SlotComponent<DirectoryFlowOwner>
+      removeEntry = typeof entry.inject === 'function'
+        ? slots.register({ name: WORKSPACE_DIRECTORY_FLOW_SLOT, inject: entry.inject }, component)
+        : slots.register({ name: WORKSPACE_DIRECTORY_FLOW_SLOT }, component)
       source = next
     }
     reconcile = sync

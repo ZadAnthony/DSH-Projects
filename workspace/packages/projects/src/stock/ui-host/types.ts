@@ -9,7 +9,7 @@ import type { WorkspaceChangedFile } from '@deepseek-ai/dsh-workspace-changes/ty
 import type { JobKillRequest } from '@deepseek-ai/dsh-api-job-controller/types'
 import type { WorkspaceFileRange, WorkspaceByteReadOptions } from '@deepseek-ai/dsh-api-workspace-files/types'
 import type { CommandSubmitAttachment } from '@deepseek-ai/dsh-commands/types'
-import type { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand'
+import type { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { ApprovalOutcome } from '@deepseek-ai/dsh-user-approval/types'
 import type { AskUserQuestionAnswer, AskUserQuestionItem } from '@deepseek-ai/dsh-user-questions/types'

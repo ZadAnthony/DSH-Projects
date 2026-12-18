@@ -1,5 +1,5 @@
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import { defineTool, type ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { defineTool, ToolArgsError, type ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { ProjectSettingsService } from '../features/settings/service.ts'
 import { settingsMutationFailure } from '../features/settings/types.ts'
 import { jsonOutputSpec, jsonValue, retainCompletedToolResult } from '../sources/tool-result-retention.ts'
@@ -25,18 +25,18 @@ const projectTarget = { type: 'object', additionalProperties: false,
   properties: { kind: { type: 'string', required: true, const: 'project' } } } as const
 const sessionTarget = { type: 'object', additionalProperties: false, properties: {
   kind: { type: 'string', required: true, const: 'session' },
-  session_id: { type: 'string', required: true, description: 'Exact Project session id, not a title or native host session id. Use project_read to discover it when needed.' },
+  session_id: { type: 'string', required: true, description: 'Logical Project session id from project_read.' },
 } } as const
 const saveProperties = {
-  instructions: { type: 'string', required: true, description: 'Complete next user supplement based on the current target body: Project requirements or a session assignment, within built-in responsibilities, boundaries and work standards. Preserve unrelated paragraphs and independent local agreements; empty or whitespace-only text clears only this supplement.' },
-  expected_revision: { type: 'integer', required: true, description: 'Revision of this exact target read before forming this change. On conflict reconsider the returned current body; do not force an old replacement.' },
+  instructions: { type: 'string', required: true, description: 'Complete replacement supplement (empty/blank clears only this supplement).' },
+  expected_revision: { type: 'integer', required: true, description: 'Target revision read prior to edit.' },
 } as const
 const saveTarget = {
   type: 'object',
   additionalProperties: false,
   properties: {
     kind: { type: 'string', required: true, enum: ['project', 'session'] },
-    session_id: { type: 'string', description: 'Required when kind is "session" (omit for "project"). Exact Project session id, not a title or native host session id; use project_read to discover it.' },
+    session_id: { type: 'string', description: 'Required for "session" (omit for "project"); logical session id.' },
     ...saveProperties,
   },
 } as const
@@ -56,16 +56,22 @@ export function installInstructionTools(agent: Agent, port: InstructionToolPort)
   try {
     disposers.push(agent.ctx.tools.register(defineTool({
       name: 'project_instructions_read',
-      description: 'Read current user-supplement instructions and revision for explicit Project or session targets (same Settings value as UI; not editable built-in duties, Memory, or chat). Failures return per target without waking any Agent.',
-      parameters: { targets: { type: 'array', required: true, items: { oneOf: [projectTarget, sessionTarget] },
-        description: 'Explicit targets to read (never infer session_id from title).' } },
+      description: 'Read user-supplement instructions and revision for explicit Project/session targets without waking Agents.',
+      parameters: { targets: { type: 'array', required: true, items: { oneOf: [projectTarget, sessionTarget] } } },
       output: jsonOutputSpec(),
+      isConcurrencySafe: () => true,
       execute: async (args, exec) => {
+        if (!Array.isArray(args.targets) || args.targets.length === 0) {
+          throw new ToolArgsError(['targets: 至少需要一个目标对象（{ kind: "project" } 或 { kind: "session", session_id: "..." }）。'])
+        }
         const current = await request(exec)
         const results = []
         for (const target of args.targets as InstructionTarget[]) {
           try {
             exec.signal.throwIfAborted()
+            if (target.kind === 'session' && (!target.session_id || !target.session_id.trim())) {
+              throw new ToolArgsError(['session 目标必须提供非空 session_id（可从 project_read 获取逻辑会话 ID）。'])
+            }
             const value = target.kind === 'project'
               ? await port.service.readProjectInstructions(current)
               : await port.service.readSessionInstructions({ ...current, sessionId: target.session_id })
@@ -77,19 +83,28 @@ export function installInstructionTools(agent: Agent, port: InstructionToolPort)
     })))
     disposers.push(agent.ctx.tools.register(retainCompletedToolResult(defineTool({
       name: 'project_instructions_save',
-      description: 'Replace or clear saved Project/session user-supplement instructions using each target’s current body and `expected_revision` (empty text clears only that supplement). Does not alter built-in duties, Permissions, or Memory, nor wake/interrupt running work (takes effect on next request preparation). Returns per-target saved/conflict/failed/unknown outcomes; reread on unknown or conflict rather than forcing old text.',
-      parameters: { targets: { type: 'array', required: true, items: saveTarget,
-        description: 'Per-target full replacements with current expected_revision.' } },
+      description: 'Replace/clear Project or session user-supplement instructions with `expected_revision` (empty clears only that supplement). Does not alter built-in duties/Memory or wake work. Reread on conflict/unknown.',
+      parameters: { targets: { type: 'array', required: true, items: saveTarget } },
       output: jsonOutputSpec(),
       execute: async (args, exec) => {
+        if (!Array.isArray(args.targets) || args.targets.length === 0) {
+          throw new ToolArgsError(['targets: 至少需要一个保存目标对象（含 kind、instructions、expected_revision；kind="session" 时须提供 session_id）。'])
+        }
         const current = await request(exec)
         const results = []
         for (const change of args.targets as Array<{ kind: 'project' | 'session'; session_id?: string; instructions: string; expected_revision: number }>) {
           const target: InstructionTarget = change.kind === 'project' ? { kind: 'project' } : { kind: 'session', session_id: change.session_id ?? '' }
           try {
             exec.signal.throwIfAborted()
-            if (change.kind === 'project' && change.session_id !== undefined) throw new Error('project 目标不能提供 session_id。')
-            if (change.kind === 'session' && (!change.session_id || !change.session_id.trim())) throw new Error('session 目标必须提供 session_id。')
+            if (change.kind === 'project' && change.session_id !== undefined) {
+              throw new ToolArgsError(['project 目标不能提供 session_id；请移除 session_id 或改用 kind: "session"。'])
+            }
+            if (change.kind === 'session' && (!change.session_id || !change.session_id.trim())) {
+              throw new ToolArgsError(['session 目标必须提供非空 session_id（可从 project_read 获取逻辑会话 ID）。'])
+            }
+            if (typeof change.expected_revision !== 'number' || !Number.isSafeInteger(change.expected_revision) || change.expected_revision < 0) {
+              throw new ToolArgsError(['expected_revision 必须为非负整数；请先调用 project_instructions_read 获取当前 revision。'])
+            }
             const result = target.kind === 'project'
               ? await port.service.saveProjectInstructions(current, change.instructions, change.expected_revision)
               : await port.service.saveSessionInstructions({ ...current, sessionId: target.session_id }, change.instructions, change.expected_revision)

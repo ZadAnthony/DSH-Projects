@@ -24,7 +24,7 @@ export function ConversationContent(props: ConversationContentProps) {
   const {
     sessionId, phase, hero, useSession, useSessions, useSessionStatus,
     useWorkspaces, useInput, useComposerBlock, renderSlot, renderSlotChain,
-    selectWorkspace, t, useFactorySlot,
+    moveDraft, t, useFactorySlot,
   } = props
   const session = useSession(snapshot => snapshot)
   const projectWelcome = useContext(ProjectMainWelcomeContext)
@@ -57,15 +57,28 @@ export function ConversationContent(props: ConversationContentProps) {
     seatObserver.current = null
     const scroller = seat?.parentElement ?? null
     if (seat === null || scroller === null) return
+    const content = scroller.closest<HTMLElement>('[data-conversation-content]') ?? scroller.parentElement
+    let width: number | undefined
+    let seatHeight: number | undefined
+    let viewportHeight: number | undefined
     seatObserver.current = new ResizeObserver(() => {
+      if (seat.offsetHeight !== seatHeight) {
+        seatHeight = seat.offsetHeight
+        scroller.style.setProperty('--dsh-composer-height', `${seatHeight}px`)
+      }
+      if (scroller.clientHeight !== viewportHeight) {
+        viewportHeight = scroller.clientHeight
+        scroller.style.setProperty(
+          '--dsh-conversation-viewport-height',
+          `${viewportHeight}px`,
+        )
+      }
+      if (scroller.clientWidth === width) return
+      width = scroller.clientWidth
       // Embedded project heroes share the native adaptive width axis without
       // installing the main shell's draggable width controls.
-      scroller.parentElement?.style.setProperty('--dsh-conversation-column-width', `${scroller.clientWidth}px`)
-      scroller.style.setProperty('--dsh-composer-height', `${seat.offsetHeight}px`)
-      scroller.style.setProperty(
-        '--dsh-conversation-viewport-height',
-        `${scroller.clientHeight}px`,
-      )
+      content?.style.setProperty('--dsh-conversation-column-width', `${width}px`)
+      content?.style.setProperty('--dsh-conversation-viewport-width', `${width}px`)
     })
     seatObserver.current.observe(seat)
     seatObserver.current.observe(scroller)
@@ -128,7 +141,7 @@ export function ConversationContent(props: ConversationContentProps) {
         onPick: (workspaceId) => {
           setPickerOpen(false)
           setPendingWorkspaceId(workspaceId)
-          void selectWorkspace(workspaceId).catch(() => {
+          void props.onWorkspaceSelected(workspaceId, moveDraft).catch(() => {
             setPendingWorkspaceId(current => current === workspaceId ? undefined : current)
           })
         },
@@ -196,6 +209,7 @@ export function ConversationContent(props: ConversationContentProps) {
       ref={setBody}
       className={clsx(css.body, props.variant === 'embedded' && css.embeddedBody)}
       data-conversation-content=""
+      data-conversation-variant={props.variant}
       data-conversation-session={sessionId}
       data-conversation-region="chat"
       data-content-phase={phase}

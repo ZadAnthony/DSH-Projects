@@ -1,6 +1,6 @@
 import { currentProjectDispatchCapture } from '../stock/request/records.ts'
-import { ProjectNativeToolExecutor } from '../stock/tools/index.ts'
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition, ToolRegistry } from '@deepseek-ai/dsh-tools'
+import { NativeToolRegistry } from '@deepseek-ai/dsh-tools/pipeline'
 /** One finite evaluation on a real, isolated session-manager Agent. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -23,15 +23,35 @@ import type { EvaluationEnvelope, SessionManagerDecision } from './types.ts'
 import { MAIN_SESSION_MANAGER_PROMPT } from './prompt.ts'
 import { isMainBusinessInput } from './business-input.ts'
 import { visibleSourceItemText } from '../sources/model-visible-content.ts'
-import { deliveredManagerSources, managerReadDelivery, ManagerHistoryResultPages, parseSessionManagerDecision, SessionManagerEvaluationError } from './manager-parser.ts'
-import { installMainManagerTools, MAIN_SESSION_MANAGER_TOOLS, type MainManagerContextPorts, type MainManagerHistoryReader, type MainManagerObservations } from './manager-tools.ts'
+import { deliveredManagerSources, managerReadDelivery, ManagerHistoryResultPages, parseSessionManagerDecision, parseSessionManagerDecisionValue, SessionManagerEvaluationError } from './manager-parser.ts'
+import { installMainManagerTools, MAIN_SESSION_MANAGER_TOOLS, SESSION_MANAGER_DECISION_TOOL, type MainManagerContextPorts, type MainManagerHistoryReader, type MainManagerObservations } from './manager-tools.ts'
 
-/** 工具声明由executor持有；presentation waterfall不再有权改写Schema。 */
-class MainManagerToolExecutor extends ProjectNativeToolExecutor {
-  override describe(tools: readonly ToolDefinition[]) {
-    return super.describe(tools.filter(tool => MAIN_SESSION_MANAGER_TOOLS.has(tool.name)).map(tool => tool.name === 'project_history'
-      ? { ...tool, description: '本会话管理评估仅可读取绑定的稳定主会话及其合法历史carrier，不能读取执行会话、其它项目或Bot日志；公共背景中的引用不扩权。' + tool.description }
-      : tool))
+/** 工具声明由独立根注册表持有，仅暴露允许集合并保持同一定义引用以通过 ToolStep 校验。 */
+function createMainManagerToolRegistry(): ToolRegistry {
+  const root = new NativeToolRegistry('projects-session-manager')
+  const wrapped = new WeakMap<ToolDefinition, ToolDefinition>()
+  const wrap = (tool: ToolDefinition): ToolDefinition => {
+    if (tool.name !== 'project_history') return tool
+    let cached = wrapped.get(tool)
+    if (cached === undefined) {
+      cached = {
+        ...tool,
+        origin: tool,
+        description: '本会话管理评估仅可读取绑定的稳定主会话及其合法历史carrier，不能读取执行会话、其它项目或Bot日志；公共背景中的引用不扩权。' + tool.description,
+      }
+      wrapped.set(tool, cached)
+    }
+    return cached
+  }
+  return {
+    register: root.register.bind(root),
+    include: root.include.bind(root),
+    get: (name, scope) => {
+      if (!MAIN_SESSION_MANAGER_TOOLS.has(name)) return undefined
+      const tool = root.get(name, scope)
+      return tool === undefined ? undefined : wrap(tool)
+    },
+    getAll: scope => root.getAll(scope).filter(tool => MAIN_SESSION_MANAGER_TOOLS.has(tool.name)).map(wrap),
   }
 }
 export { SessionManagerEvaluationError } from './manager-parser.ts'
@@ -40,11 +60,13 @@ export type { MainManagerContextPorts, MainManagerHistoryReader, MainManagerObse
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     'project-session-evaluation': { readonly kind: 'project-session-evaluation'; readonly projectId: string; readonly attemptId: string }
+    'project-session-evaluation-repair': { readonly kind: 'project-session-evaluation-repair'; readonly projectId: string; readonly attemptId: string }
     'project-session-evaluation-prune': { readonly kind: 'project-session-evaluation-prune'; readonly projectId: string }
   }
 }
 
 const MANAGER_SURFACE_PRUNE_THRESHOLD = 200
+export const DEFAULT_MANAGER_MAX_STEPS = 24
 
 interface ObservedTurnStart { readonly seq: number; readonly turn: number }
 interface ObservedInput {
@@ -56,12 +78,22 @@ interface ObservedEnd { readonly seq: number; readonly reason: SessionEvent<'tur
 interface ObservedAssistant { readonly seq: number; readonly content: readonly ContentBlock[] }
 interface PendingToolCall { readonly seq: number; readonly turn: number; readonly name: string }
 interface ObservedSettlement { readonly turn: number; readonly startSeq: number; readonly endSeq: number }
+interface RepairAttemptState {
+  readonly messageId: string
+  inputCount: number
+  input?: ObservedInput
+  end?: ObservedEnd
+  settled?: ObservedSettlement
+  nativeError?: { readonly turn: number; readonly error: unknown }
+  finalAssistant?: ObservedAssistant
+}
 interface ActiveEvaluation {
   readonly envelope: EvaluationEnvelope
   readonly window: MainManagerInput
   readonly startSeq: number
   readonly sources: Map<string, SourceRef>
   readonly calls: Set<symbol>
+  readonly pendingDecisions: Map<symbol, SessionManagerDecision>
   readonly readBodies: Set<string>
   readonly readDeliveries: Set<string>
   readonly historyPages: ManagerHistoryResultPages
@@ -77,9 +109,12 @@ interface ActiveEvaluation {
   settled?: ObservedSettlement
   nativeError?: { readonly turn: number; readonly error: unknown }
   finalAssistant?: ObservedAssistant
+  toolDecision?: SessionManagerDecision
+  repair?: RepairAttemptState
   messageId?: string
   observations?: MainManagerObservations
   cancelled: boolean
+  abortedByLimit?: boolean
   rejectCancellation(error: SessionManagerEvaluationError): void
 }
 interface ManagerSlot { readonly agent: Agent; readonly membership: ProjectMembership; active?: ActiveEvaluation; disposed: boolean }
@@ -90,12 +125,16 @@ function isManagerInput(kind: string): boolean { return kind === 'project-sessio
 /** Installs only the dedicated manager Harness; runtime retains Agent creation, route and switching. */
 export class MainSessionManager {
   private readonly slots = new Map<string, ManagerSlot>()
+  private readonly maxSteps: number
 
   constructor(private readonly ctx: Context, private readonly core: ProjectsCoreAccess,
     private readonly history: (projectId: string, mainSessionId: string) => MainManagerHistoryReader,
     private readonly context: MainManagerContextPorts,
     _fitHistory: (window: MainHistoryWindow, capacity: MainHistoryCapacity, signal?: AbortSignal) => Promise<MainHistoryWindow>,
-    private readonly ports: Pick<ProjectsRuntimePorts, 'invocations'>) {}
+    private readonly ports: Pick<ProjectsRuntimePorts, 'invocations'>,
+    options?: { readonly maxSteps?: number }) {
+    this.maxSteps = options?.maxSteps ?? DEFAULT_MANAGER_MAX_STEPS
+  }
 
   /** Install before work or Memory scopes and return immediately from the runtime's role branch.
    * @param agent - The exact project-owned hidden manager Agent.
@@ -116,13 +155,14 @@ export class MainSessionManager {
     }
     try {
       disposers.push(agent.ctx.effect(() => dispose))
+      disposers.push(agent.ctx.tools.setRoot(createMainManagerToolRegistry()))
       disposers.push(installProjectRoleHarness(agent, {
         guard: exec => {
           if (!MAIN_SESSION_MANAGER_TOOLS.has(exec.name)) return '会话管理Bot只允许读取本主会话历史及必要公共背景。'
           const active = slot.active
           if (active === undefined || active.cancelled || slot.disposed || exec.agent !== agent || exec.parent !== undefined
             || agent.status !== 'running' || this.ctx.agents.get(agent.id) !== agent || this.ctx.agents.currentInitiator() !== agent) return '此工具不属于当前真实会话管理评估。'
-          const input = active.input, call = active.pendingCalls.get(String(exec.callId))
+          const input = active.repair?.input ?? active.input, call = active.pendingCalls.get(String(exec.callId))
           if (input?.start === undefined || call === undefined || call.name !== exec.name || call.seq <= input.seq || call.turn !== input.start.turn
             || this.ports.invocations.get(exec)?.startEventSeq !== call.seq) return '工具调用不属于本次评估原生输入。'
           active.pendingCalls.delete(String(exec.callId))
@@ -130,7 +170,6 @@ export class MainSessionManager {
           active.callSeqs.add(call.seq); active.calls.add(exec.token)
           return undefined
         },
-        executor: new MainManagerToolExecutor(agent.ctx),
         systemPromptSection: {
           name: `projects:session-manager:${membership.session.id}`,
           order: agent.ctx.systemPrompt.getSectionOrder('TEAM_POLICY'),
@@ -142,6 +181,11 @@ export class MainSessionManager {
         prepareRequest: async (payload, _previous) => {
           const active = this.active(slot)
           payload.signal?.throwIfAborted()
+          if (payload.purpose !== 'compaction' && payload.step > this.maxSteps) {
+            active.abortedByLimit = true
+            agent.cancel({ kind: 'user' }, { keepInbox: false })
+            throw new SessionManagerEvaluationError('failed', `会话管理Bot单次评估步数超过上限（${this.maxSteps}）。`)
+          }
           const surfaceNodes = new Set(agent.session.surface.nodes)
           return { role: 'manager' as const, inputPolicy: 'identified-only' as const,
             currentBlocks: [], sourcedHistory: [],
@@ -151,12 +195,6 @@ export class MainSessionManager {
         },
         compaction: { name: 'Manager', checkpoint: () => this.checkpoint(this.active(slot), 'compaction') },
       }))
-      // Prepend outside WorkingDirectoryService's prepended system-prompt/assemble hook
-      // so runtime-context:working-directory:current is never injected into Manager requests.
-      disposers.push(agent.ctx.on('system-prompt/assemble', async (_assembly, input, next) => {
-        const assembly = await next()
-        return input.agent !== agent ? assembly : { ...assembly, contexts: [] }
-      }, { prepend: true }))
       disposers.push(agent.ctx.on('session/event', (session, event) => {
         const active = slot.active
         if (session !== agent.session || active === undefined || active.cancelled || event.seq < active.startSeq) return
@@ -165,6 +203,18 @@ export class MainSessionManager {
       disposers.push(onProjectTurnSettled(agent, fact => {
         const active = slot.active
         if (fact.agent !== agent || fact.signal.aborted || active === undefined || active.cancelled) return
+        const repair = active.repair
+        if (repair !== undefined) {
+          const admitted = fact.consumedInputs.filter(input => isManagerInput(input.source.kind) || input.source.kind === 'project-session-evaluation-repair')
+          const input = repair.input, end = repair.end, consumed = admitted[0]
+          if (input?.start === undefined || end === undefined || fact.turn !== input.start.turn || fact.startSeq !== input.start.seq
+            || fact.endSeq !== end.seq || fact.reason.kind !== 'completed' || end.reason.kind !== 'completed' || admitted.length !== 1
+            || consumed === undefined || String(consumed.messageId) !== repair.messageId || consumed.eventSeq !== input.seq
+            || consumed.source.kind !== 'project-session-evaluation-repair' || consumed.source.projectId !== active.envelope.projectId
+            || consumed.source.attemptId !== active.envelope.attemptId) return
+          repair.settled = { turn: fact.turn, startSeq: fact.startSeq, endSeq: fact.endSeq }
+          return
+        }
         const admitted = fact.consumedInputs.filter(input => isManagerInput(input.source.kind))
         const input = active.input, end = active.end, consumed = admitted[0]
         if (input?.start === undefined || end === undefined || fact.turn !== input.start.turn || fact.startSeq !== input.start.seq
@@ -177,6 +227,12 @@ export class MainSessionManager {
       disposers.push(agent.ctx.on('agent/error', fact => {
         const active = slot.active
         if (fact.agent !== agent || active === undefined || active.cancelled) return
+        const repair = active.repair
+        if (repair !== undefined) {
+          const turn = repair.input?.start?.turn ?? active.openTurn?.turn
+          if (fact.turn === turn) repair.nativeError ??= { turn: fact.turn, error: fact.error }
+          return
+        }
         const turn = active.input?.start?.turn ?? active.openTurn?.turn
         if (fact.turn === turn) active.nativeError ??= { turn: fact.turn, error: fact.error }
       }))
@@ -185,9 +241,17 @@ export class MainSessionManager {
         const active = slot.active
         if (active === undefined) return
         const accepted = active.calls.delete(exec.token)
+        const pendingDecision = active.pendingDecisions.get(exec.token)
+        active.pendingDecisions.delete(exec.token)
         const pending = active.pendingCalls.get(String(exec.callId))
         if (pending !== undefined && this.ports.invocations.get(exec)?.startEventSeq === pending.seq) active.pendingCalls.delete(String(exec.callId))
         if (active.cancelled || !accepted || result.isError) return
+        if (exec.name === SESSION_MANAGER_DECISION_TOOL) {
+          if (pendingDecision !== undefined && result.concludesTurn === true && active.toolDecision === undefined) {
+            active.toolDecision = pendingDecision
+          }
+          return
+        }
         for (const delivery of managerReadDelivery(result.content)) if (!active.readDeliveries.has(delivery.key)) {
           active.readDeliveries.add(delivery.key); active.readPoints += delivery.points
         }
@@ -214,17 +278,20 @@ export class MainSessionManager {
     if (slot.active !== undefined || agent.status !== 'idle') throw new SessionManagerEvaluationError('busy', '会话管理Bot上次活动尚未停稳。')
     let rejectCancellation!: (error: SessionManagerEvaluationError) => void
     const cancelled = new Promise<never>((_resolve, reject) => { rejectCancellation = reject })
-    const active: ActiveEvaluation = { envelope, window, startSeq: Number(agent.session.seq), sources: new Map(), calls: new Set(), readBodies: new Set(),
+    const active: ActiveEvaluation = { envelope, window, startSeq: Number(agent.session.seq), sources: new Map(), calls: new Set(), pendingDecisions: new Map(), readBodies: new Set(),
       readDeliveries: new Set(), historyPages: new ManagerHistoryResultPages(MANAGER_INPUT_POINTS), callSeqs: new Set(),
       pendingCalls: new Map(), historySeqs: [], inputReplacements: new Set(), inputCount: 0, readPoints: 0, cancelled: false, rejectCancellation }
     slot.active = active
     const abort = () => this.cancel(slot, active, '本次会话管理评估已取消。')
     signal.addEventListener('abort', abort, { once: true })
     const startedAtMs = Date.now()
-    const settlement = this.run(slot, active, signal).finally(() => {
+    const settlement = this.run(slot, active, signal).finally(async () => {
       if (slot.active === active) {
         delete slot.active
-        this.pruneSurfaceIfNeeded(slot)
+        if (this.pruneSurfaceIfNeeded(slot) && !signal.aborted) {
+          try { await this.ctx.sessions.flush(slot.agent.session) }
+          catch (error) { this.ctx.logger.warn(`会话管理Bot表面节点收敛flush失败：${error instanceof Error ? error.message : String(error)}`) }
+        }
       }
     })
     input.onSettlement?.(settlement)
@@ -285,17 +352,66 @@ export class MainSessionManager {
     signal.throwIfAborted(); this.active(slot)
     if (!await this.ctx.sessions.flush(agent.session)) throw new SessionManagerEvaluationError('failed', '会话管理Bot原生日志flush未确认。')
     signal.throwIfAborted(); this.active(slot)
-    const { input, end, settled, nativeError, finalAssistant: final } = active
+    try {
+      return this.settleDecision(active, active)
+    } catch (firstError) {
+      if (!(firstError instanceof SessionManagerEvaluationError) || firstError.code !== 'invalid-output' || !firstError.repairable
+        || signal.aborted || active.cancelled || slot.disposed) {
+        throw firstError
+      }
+      active.pendingCalls.clear()
+      active.pendingDecisions.clear()
+      const repairMessage = createUserMessage({
+        source: { kind: 'project-session-evaluation-repair', projectId: envelope.projectId, attemptId: envelope.attemptId },
+        content: [{ type: 'text', text: formatRepairPrompt(firstError.message) }],
+      })
+      const repair: RepairAttemptState = { messageId: String(repairMessage.id), inputCount: 0 }
+      active.repair = repair
+      agent.send(repairMessage, 'next-turn', true)
+      if (signal.aborted || active.cancelled) this.cancel(slot, active, '本次会话管理评估已取消。')
+      await agent.whenIdle()
+      signal.throwIfAborted(); this.active(slot)
+      if (!await this.ctx.sessions.flush(agent.session)) throw firstError
+      signal.throwIfAborted(); this.active(slot)
+      try {
+        return this.settleDecision(active, repair)
+      } catch (repairError) {
+        if (signal.aborted || active.cancelled || (repairError instanceof SessionManagerEvaluationError && repairError.code === 'cancelled')) {
+          throw repairError
+        }
+        if (repairError instanceof SessionManagerEvaluationError && repairError.code === 'invalid-output') {
+          throw repairError
+        }
+        throw firstError
+      }
+    }
+  }
+
+  private settleDecision(active: ActiveEvaluation, turn: {
+    readonly inputCount: number
+    readonly input?: ObservedInput
+    readonly end?: ObservedEnd
+    readonly settled?: ObservedSettlement
+    readonly nativeError?: { readonly turn: number; readonly error: unknown }
+    readonly finalAssistant?: ObservedAssistant
+  }): SessionManagerDecision {
+    const { input, end, settled, nativeError, finalAssistant: final } = turn
+    if (active.abortedByLimit) {
+      throw new SessionManagerEvaluationError('failed', `会话管理Bot单次评估步数超过上限（${this.maxSteps}）。`)
+    }
     this.assertReadBudget(active)
     if (nativeError !== undefined) throw new SessionManagerEvaluationError('failed',
       `会话管理Bot原生轮结算失败：${nativeError.error instanceof Error ? nativeError.error.message : String(nativeError.error)}`, { cause: nativeError.error })
-    if (active.inputCount !== 1 || input?.start === undefined || end === undefined || end.seq <= input.seq
-      || end.reason.kind !== 'completed') throw new SessionManagerEvaluationError('failed', `本次评估没有唯一实际输入及正常完成的原生turn（inputs=${active.inputCount}, input=${input?.seq ?? 'missing'}, start=${input?.start?.seq ?? 'missing'}, end=${end?.seq ?? 'missing'}, reason=${end?.reason.kind ?? 'missing'}）。`)
+    if (turn.inputCount !== 1 || input?.start === undefined || end === undefined || end.seq <= input.seq
+      || end.reason.kind !== 'completed') throw new SessionManagerEvaluationError('failed', `本次评估没有唯一实际输入及正常完成的原生turn（inputs=${turn.inputCount}, input=${input?.seq ?? 'missing'}, start=${input?.start?.seq ?? 'missing'}, end=${end?.seq ?? 'missing'}, reason=${end?.reason.kind ?? 'missing'}）。`)
     if (settled === undefined || settled.turn !== input.start.turn || settled.startSeq !== input.start.seq || settled.endSeq !== end.seq) {
       throw new SessionManagerEvaluationError('failed', '本次会话管理评估未取得准确原生轮的持久结算通知。')
     }
+    if (active.toolDecision !== undefined) return active.toolDecision
     if (final === undefined || final.seq <= input.seq || final.seq >= end.seq || final.content.length === 0
-      || final.content.some(block => block.type !== 'text' && block.type !== 'reasoning')) throw new SessionManagerEvaluationError('invalid-output', '本次评估缺少最终assistant单一JSON。')
+      || final.content.some(block => block.type !== 'text' && block.type !== 'reasoning')) {
+      throw new SessionManagerEvaluationError('invalid-output', '本次评估缺少最终assistant单一JSON。', { repairable: true })
+    }
     return parseSessionManagerDecision(final.content.map(block => block.type === 'text' ? block.text : '').join(''), [...active.sources.values()])
   }
 
@@ -312,6 +428,16 @@ export class MainSessionManager {
           if (session === undefined || !this.observeReplacement(active, event, session)) break
         }
         active.historySeqs.push(event.seq)
+        if (active.repair !== undefined) {
+          if (!isManagerInput(event.data.source.kind) && event.data.source.kind !== 'project-session-evaluation-repair') break
+          active.repair.inputCount += 1
+          if (String(event.data.id) === active.repair.messageId && active.repair.input === undefined
+            && event.data.source.kind === 'project-session-evaluation-repair' && event.data.source.projectId === active.envelope.projectId
+            && event.data.source.attemptId === active.envelope.attemptId) {
+            active.repair.input = { seq: event.seq, start: active.openTurn, sources: [] }
+          }
+          break
+        }
         if (!isManagerInput(event.data.source.kind)) break
         active.inputCount += 1
         if (String(event.data.id) === active.messageId && active.input === undefined
@@ -322,7 +448,11 @@ export class MainSessionManager {
         break
       case 'assistant/message':
         active.historySeqs.push(event.seq)
-        if (active.input !== undefined && event.seq > active.input.seq && event.data.turn === active.input.start?.turn && active.end === undefined) {
+        if (active.repair !== undefined) {
+          if (active.repair.input !== undefined && event.seq > active.repair.input.seq && event.data.turn === active.repair.input.start?.turn && active.repair.end === undefined) {
+            active.repair.finalAssistant = { seq: event.seq, content: event.data.message.content }
+          }
+        } else if (active.input !== undefined && event.seq > active.input.seq && event.data.turn === active.input.start?.turn && active.end === undefined) {
           active.finalAssistant = { seq: event.seq, content: event.data.message.content }
         }
         break
@@ -335,7 +465,11 @@ export class MainSessionManager {
         active.pendingCalls.set(String(event.data.callId), { seq: event.seq, turn: event.data.turn, name: event.data.name })
         break
       case 'turn/end':
-        if (active.input !== undefined && event.data.turn === active.input.start?.turn && event.seq > active.input.seq && active.end === undefined) {
+        if (active.repair !== undefined) {
+          if (active.repair.input !== undefined && event.data.turn === active.repair.input.start?.turn && event.seq > active.repair.input.seq && active.repair.end === undefined) {
+            active.repair.end = { seq: event.seq, reason: event.data.reason }
+          }
+        } else if (active.input !== undefined && event.data.turn === active.input.start?.turn && event.seq > active.input.seq && active.end === undefined) {
           active.end = { seq: event.seq, reason: event.data.reason }
         }
         if (active.openTurn?.turn === event.data.turn) delete active.openTurn
@@ -432,7 +566,8 @@ export class MainSessionManager {
     const summary = related.find(item => item?.type === 'compaction/summary' && item.data.compactionId === compactionId)
     const start = related.find(item => item?.type === 'compaction/start' && item.data.compactionId === compactionId)
     if (summary?.type !== 'compaction/summary' || start?.type !== 'compaction/start' || start.seq < active.startSeq
-      || start.data.turn !== active.input.start.turn || summary.data.shadowedRange.start !== event.surfaceOp.startSeq
+      || (start.data.turn !== active.input.start.turn && start.data.turn !== active.repair?.input?.start?.turn)
+      || summary.data.shadowedRange.start !== event.surfaceOp.startSeq
       || summary.data.shadowedRange.end !== event.surfaceOp.endSeq) return false
     if (summary.data.shadowedSeqs.some(seq => seq === active.input!.seq || active.inputReplacements.has(seq))) active.inputReplacements.add(event.seq)
     return true
@@ -483,6 +618,13 @@ export class MainSessionManager {
           .filter(delivery => !active.readDeliveries.has(delivery.key)).reduce((sum, delivery) => sum + delivery.points, 0)
         if (active.readPoints + additions > MANAGER_INPUT_POINTS) throw new Error('本次会话管理补读累计已达有限预算。')
         return bounded
+      },
+      submitDecision: (raw: unknown) => {
+        if (this.active(slot) !== active) throw new SessionManagerEvaluationError('cancelled', '本次会话管理评估已失效。')
+        if (active.toolDecision !== undefined) throw new Error('本轮评估已提交最终决策，不可重复提交。')
+        const decision = parseSessionManagerDecisionValue(raw, [...active.sources.values()])
+        active.pendingDecisions.set(exec.token, decision)
+        return decision
       } }
   }
 
@@ -550,12 +692,12 @@ export class MainSessionManager {
     }
   }
 
-  private pruneSurfaceIfNeeded(slot: ManagerSlot): void {
-    if (slot.disposed || slot.active !== undefined || slot.agent.status !== 'idle') return
+  private pruneSurfaceIfNeeded(slot: ManagerSlot): boolean {
+    if (slot.disposed || slot.active !== undefined || slot.agent.status !== 'idle') return false
     const session = slot.agent.session, nodes = session.surface.nodes
-    if (nodes.length <= MANAGER_SURFACE_PRUNE_THRESHOLD) return
+    if (nodes.length <= MANAGER_SURFACE_PRUNE_THRESHOLD) return false
     const startIdx = session.eventAt(nodes[0]!)?.type === 'system/message' ? 1 : 0
-    if (nodes.length - startIdx < 2) return
+    if (nodes.length - startIdx < 2) return false
     const shadowed = [...nodes.slice(startIdx)]
     const startSeq = shadowed[0]!, endSeq = shadowed[shadowed.length - 1]!
     let shadowedTokenCount = 0
@@ -578,8 +720,10 @@ export class MainSessionManager {
         surfaceOp: { op: 'replace', startSeq, endSeq },
         sourceEventSeqs: shadowed,
       })
+      return true
     } catch (error) {
       this.ctx.logger.warn(`会话管理Bot表面节点收敛跳过：${error instanceof Error ? error.message : String(error)}`)
+      return false
     }
   }
 
@@ -590,6 +734,10 @@ export class MainSessionManager {
     try { slot.agent.cancel({ kind: 'user' }, { keepInbox: false }) }
     catch (error) { this.ctx.logger.warn(`会话管理Bot取消未完成：${error instanceof Error ? error.message : String(error)}`) }
   }
+}
+
+function formatRepairPrompt(errorMessage: string): string {
+  return `上一次评估输出未通过格式校验：${errorMessage}\n请直接调用工具 ${SESSION_MANAGER_DECISION_TOOL} 提交合法决策（decision、reason、continuation、evidence），或仅输出单个包含这四个字段的合法 JSON 对象（evidence 优先使用本次输入 sources 的 0 基短索引如 0 或 "S0"；switch 时 reason 须非空、continuation 不能为 null 且至少提供一项已提供来源）。`
 }
 
 function projectCandidate(candidate: RequestDispatchCandidate, overrides: readonly RequestContentProjection[]): RequestDispatchCandidate {
@@ -664,8 +812,9 @@ function backgroundBodyKey(name: string, value: Record<string, unknown>, project
     || Object.keys(document).some(key => !['schemaVersion', 'projectId', 'blocks', 'updatedAt', 'updatedBySessionId'].includes(key))) return
   for (const raw of document.blocks) {
     const block = record(raw), content = record(block?.content)
-    if (block === undefined || content === undefined || Object.keys(block).some(key => !['id', 'title', 'content', 'sources', 'updatedAt', 'updatedBySessionId'].includes(key))
-      || !['id', 'title', 'updatedAt', 'updatedBySessionId'].every(key => typeof block[key] === 'string') || !Array.isArray(block.sources)) return
+    if (block === undefined || content === undefined || Object.keys(block).some(key => !['id', 'title', 'summary', 'content', 'sources', 'updatedAt', 'updatedBySessionId'].includes(key))
+      || !['id', 'title', 'updatedAt', 'updatedBySessionId'].every(key => typeof block[key] === 'string')
+      || (block.summary !== undefined && typeof block.summary !== 'string') || !Array.isArray(block.sources)) return
     if (content.type === 'text' && (Object.keys(content).length !== 2 || typeof content.text !== 'string')
       || content.type === 'list' && (Object.keys(content).length !== 2 || !Array.isArray(content.items) || !content.items.every(item => typeof item === 'string'))
       || content.type === 'table' && (Object.keys(content).length !== 3 || !Array.isArray(content.columns) || !content.columns.every(item => typeof item === 'string')

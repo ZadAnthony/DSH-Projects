@@ -14,6 +14,7 @@ import type {
 
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent-preset-registry'
+import type { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import z from '@deepseek-ai/schemastery'
 import { Remote, RemoteError, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 
@@ -24,6 +25,7 @@ import type {
   CreateProjectResult,
   CreateProjectSessionRequest,
   GetProjectRequest,
+  ProjectBackgroundBotStatus,
   ProjectDetail,
   ProjectNativeSourceRead,
   ProjectSummary,
@@ -44,8 +46,9 @@ import type { ProjectUsageQuery, ProjectUsageResult } from '../features/usage/co
 import type { MemorySnapshot, ProjectMemory, ProjectMemoryNotice, MemoryWriteResult } from '../memory/memory-types.ts'
 import type { ControlledScheduleDependencies } from '../features/schedule/runtime.ts'
 
+import type { ModelCatalog as NativeModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types'
 import type {
-  ModelCatalog as NativeModelCatalog, SessionCancelRequest, SessionCancelValue, SessionFollowFrame,
+  SessionCancelRequest, SessionCancelValue, SessionFollowFrame,
   SessionFollowRequest, SessionPage, SessionPageRequest, SessionPromptRequest,
   SessionPromptValue, SessionSelectModelRequest, SessionSelectModelValue,
   SessionUpdateQueueRequest, SessionUpdateQueueValue,
@@ -77,8 +80,8 @@ export const Config: z<Config> = z.object({
   sessionManagerTimeoutMs: z.number().min(1).max(2147483647).step(1).default(60000),
   sessionManagerDebounceMs: z.number().min(0).max(2147483647).step(1).default(2000),
   sessionManagerSkipFirstTurnWhenSingleCarrier: z.boolean().default(true),
-  memoryModel: z.union([z.object({ provider: z.string().min(1).required(), model: z.string().min(1).required(), maxTokens: z.number().min(1) }), z.const(undefined)]),
-  sessionManagerModel: z.union([z.object({ provider: z.string().min(1).required(), model: z.string().min(1).required(), maxTokens: z.number().min(1) }), z.const(undefined)]),
+  memoryModel: z.union([z.object({ provider: z.string().min(1).required(), model: z.string().min(1).required(), maxTokens: z.number().min(1), reasoningEffort: z.string().min(1) as z<ReasoningEffortId> }), z.const(undefined)]),
+  sessionManagerModel: z.union([z.object({ provider: z.string().min(1).required(), model: z.string().min(1).required(), maxTokens: z.number().min(1), reasoningEffort: z.string().min(1) as z<ReasoningEffortId> }), z.const(undefined)]),
   originalRecording: z.object({ streamCheckpointBytes: z.number().min(1).default(4096), streamCheckpointIntervalMs: z.number().min(1).default(1000) }).default({ streamCheckpointBytes: 4096, streamCheckpointIntervalMs: 1000 }),
 })
 /** Only configuration and transport owners are injected from the ordinary root. */
@@ -248,7 +251,7 @@ export class ProjectsController extends TypertRemoteService {
     // 原Runtime持有本次已接纳请求到所有读取句柄/写入真实结算。
     return this.runtime.acceptProjectOperation(request.projectId,async () => {
     signal.throwIfAborted()
-    return this.runtime.library.add(request)
+    return this.runtime.library.add(request, signal)
   
     })
   }
@@ -267,7 +270,7 @@ export class ProjectsController extends TypertRemoteService {
     // 原Runtime持有本次已接纳请求到所有读取句柄/写入真实结算。
     return this.runtime.acceptProjectOperation(request.projectId,async () => {
     signal.throwIfAborted()
-    await this.runtime.library.remove(request)
+    await this.runtime.library.remove(request, signal)
   
     })
   }
@@ -277,7 +280,7 @@ export class ProjectsController extends TypertRemoteService {
     // 原Runtime持有本次已接纳请求到所有读取句柄/写入真实结算。
     return this.runtime.acceptProjectOperation(request.projectId,async () => {
     signal.throwIfAborted()
-    return this.runtime.features.overview().read(request)
+    return this.runtime.features.overview(undefined, signal).read(request, signal)
   
     })
   }
@@ -287,7 +290,7 @@ export class ProjectsController extends TypertRemoteService {
     // 原Runtime持有本次已接纳请求到所有读取句柄/写入真实结算。
     return this.runtime.acceptProjectOperation(request.projectId,async () => {
     signal.throwIfAborted()
-    return this.runtime.features.overviewSource(request)
+    return this.runtime.features.overviewSource(request, signal)
   
     })
   }
@@ -342,7 +345,7 @@ export class ProjectsController extends TypertRemoteService {
   @Remote('projectInstructionsSave')
   async projectInstructionsSave(request: ProjectInstructionsSaveRequest, signal: AbortSignal): Promise<SettingsWriteResult<ProjectInstructions>> {
     return this.runtime.acceptProjectOperation(request.projectId, () =>
-      this.runtime.features.settings.saveProjectInstructions({ projectId: request.projectId, signal }, request.text, request.expectedRevision))
+      this.facade.saveProjectInstructions(request, signal))
   }
 
   @Remote('sessionInstructionsRead')
@@ -358,7 +361,7 @@ export class ProjectsController extends TypertRemoteService {
   async sessionInstructionsSave(request: SessionInstructionsSaveRequest, signal: AbortSignal): Promise<SettingsWriteResult<SessionInstructions>> {
     // 原Runtime持有本次已接纳请求到所有读取句柄/写入真实结算。
     return this.runtime.acceptProjectOperation(request.projectId,async () => {
-    return this.runtime.features.settings.saveSessionInstructions({ projectId: request.projectId, sessionId: request.sessionId, signal }, request.text, request.expectedRevision)
+    return this.facade.saveSessionInstructions(request, signal)
   
     })
   }
@@ -484,6 +487,16 @@ export class ProjectsController extends TypertRemoteService {
     return this.runtime.acceptProjectOperation(request.projectId, () => this.runtime.readMemorySourceContent(request, signal))
   }
 
+  @Remote('backgroundBotStatus')
+  backgroundBotStatus(request: GetProjectRequest, signal: AbortSignal): Promise<ProjectBackgroundBotStatus> {
+    return this.facade.readBackgroundBotStatus(request, signal)
+  }
+
+  @Remote('backgroundMemoryRetry')
+  backgroundMemoryRetry(request: GetProjectRequest, signal: AbortSignal): Promise<ProjectBackgroundBotStatus> {
+    return this.facade.retryBackgroundMemoryBot(request, signal)
+  }
+
   @Remote({ mode: 'stream' })
   uiControl(signal: AbortSignal): AsyncIterable<ProjectsUiControlFrame> { return this.facade.uiControl(signal) }
   @Remote({ mode: 'stream' })
@@ -501,14 +514,16 @@ export class ProjectsController extends TypertRemoteService {
   @Remote('uiSelectModel')
   uiSelectModel(request: ProjectUiSelectModelRequest): Promise<SessionSelectModelValue> { return this.facade.uiSelectModel(request) }
 
-  @Remote('projectInstructions')
-  projectInstructions(request: GetProjectRequest, signal: AbortSignal): Promise<ProjectInstructions> { return this.facade.readProjectInstructions(request, signal) }
   @Remote('saveProjectInstructions')
-  saveProjectInstructions(request: ProjectInstructionsSaveRequest, signal: AbortSignal): Promise<SettingsWriteResult<ProjectInstructions>> { return this.facade.saveProjectInstructions(request, signal) }
+  saveProjectInstructions(request: ProjectInstructionsSaveRequest, signal: AbortSignal): Promise<SettingsWriteResult<ProjectInstructions>> {
+    return this.runtime.acceptProjectOperation(request.projectId, () => this.facade.saveProjectInstructions(request, signal))
+  }
   @Remote('sessionInstructions')
   sessionInstructions(request: SessionInstructionsRequest, signal: AbortSignal): Promise<SessionInstructions> { return this.facade.readSessionInstructions(request, signal) }
   @Remote('saveSessionInstructions')
-  saveSessionInstructions(request: SessionInstructionsSaveRequest, signal: AbortSignal): Promise<SettingsWriteResult<SessionInstructions>> { return this.facade.saveSessionInstructions(request, signal) }
+  saveSessionInstructions(request: SessionInstructionsSaveRequest, signal: AbortSignal): Promise<SettingsWriteResult<SessionInstructions>> {
+    return this.runtime.acceptProjectOperation(request.projectId, () => this.facade.saveSessionInstructions(request, signal))
+  }
   @Remote('uiCarrierAddress')
   uiCarrierAddress(request: ProjectUiTarget): Promise<ProjectUiCarrierAddress> { return this.facade.uiCarrierAddress(request) }
   @Remote({ mode: 'stream' })

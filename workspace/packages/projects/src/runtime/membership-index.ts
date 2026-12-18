@@ -54,11 +54,37 @@ export class MembershipIndex {
 
   replaceAllMemberships(memberships: readonly ProjectMembership[]): void {
     this.membershipsByHostSessionId.clear()
-    for (const snapshot of this.snapshotsByProjectId.values()) this.cacheCarrierMemberships(snapshot)
+    this.ownershipByHost.clear()
+    for (const snapshot of this.snapshotsByProjectId.values()) this.insertCarrierMemberships(snapshot)
     for (const membership of memberships) {
       if (!this.membershipsByHostSessionId.has(membership.session.hostSessionId)) {
         this.membershipsByHostSessionId.set(membership.session.hostSessionId, membership)
       }
+    }
+    this.publishCatalogSnapshot()
+  }
+
+  /** Replace multiple Project snapshots in one O(P*S) pass and publish the catalog snapshot once. */
+  replaceAllProjectMemberships(snapshots: readonly ProjectSnapshot[]): void {
+    if (snapshots.length === 0) {
+      this.publishCatalogSnapshot()
+      return
+    }
+    const unique = new Map<string, ProjectSnapshot>()
+    for (const snapshot of snapshots) unique.set(snapshot.project.id, snapshot)
+    if (this.membershipsByHostSessionId.size > 0) {
+      for (const [hostSessionId, membership] of this.membershipsByHostSessionId) {
+        if (unique.has(membership.project.id)) this.membershipsByHostSessionId.delete(hostSessionId)
+      }
+    }
+    if (this.ownershipByHost.size > 0) {
+      for (const [host, ownership] of this.ownershipByHost) {
+        if (unique.has(ownership.project.id)) this.ownershipByHost.delete(host)
+      }
+    }
+    for (const snapshot of unique.values()) {
+      this.snapshotsByProjectId.set(snapshot.project.id, snapshot)
+      this.insertCarrierMemberships(snapshot)
     }
     this.publishCatalogSnapshot()
   }
@@ -76,6 +102,10 @@ export class MembershipIndex {
     for (const [host, ownership] of this.ownershipByHost) {
       if (ownership.project.id === snapshot.project.id) this.ownershipByHost.delete(host)
     }
+    this.insertCarrierMemberships(snapshot)
+  }
+
+  private insertCarrierMemberships(snapshot: ProjectRecordSnapshot): void {
     for (const session of snapshot.sessions) {
       for (const carrier of session.carriers ?? []) {
         this.ownershipByHost.set(carrier.hostSessionId, {

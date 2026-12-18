@@ -67,10 +67,49 @@ export type { ProjectEventValidator, ProjectSessionOwner } from './codec.ts'
 export { PROJECT_DATA_FORMAT, PROJECT_JOURNAL_FORMAT, STOCK_SESSION_VERSION } from './codec.ts'
 export { sameJournalValue } from './codec.ts'
 
-export interface ProjectSessionPersistenceConfig { readonly dataRoot: string; readonly maxPendingPayloadBytes?: number }
+export interface ProjectSessionPersistenceConfig {
+  readonly dataRoot: string
+  readonly maxPendingPayloadBytes?: number
+  readonly maxColdDirectoryEntries?: number
+  readonly maxColdDirectoryLocators?: number
+}
 
 const DATA_HEADER = Object.freeze({ format: PROJECT_DATA_FORMAT, journalFormat: PROJECT_JOURNAL_FORMAT, nativeVersion: STOCK_SESSION_VERSION })
 const JOURNAL_FILENAME = 'journal.v1.jsonl'
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true })
+const CHUNK_READ_BYTES = 256 * 1024
+const HEAD_SCAN_CHUNK_BYTES = 16 * 1024
+const SCAN_CONCURRENCY = 16
+const DEFAULT_MAX_COLD_DIRECTORY_ENTRIES = 64
+const DEFAULT_MAX_COLD_DIRECTORY_LOCATORS = 100_000
+
+async function mapConcurrent<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return []
+  const results = new Array<R>(items.length)
+  let nextIndex = 0
+  let hasFailure = false
+  let firstFailure: unknown
+  const count = Math.min(concurrency, items.length)
+  await Promise.all(Array.from({ length: count }, async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex++
+      try {
+        results[index] = await worker(items[index]!, index)
+      } catch (error) {
+        if (!hasFailure) {
+          hasFailure = true
+          firstFailure = error
+        }
+      }
+    }
+  }))
+  if (hasFailure) throw firstFailure
+  return results
+}
 // Kept on this one open operation, never on a long-lived SessionHandle.
 const captureReadSnapshot = Symbol('Projects read snapshot')
 type SnapshotOpenOptions = SessionPersistenceOpenOptions & { [captureReadSnapshot]?: (events: readonly SessionEvent[]) => void }
@@ -112,14 +151,19 @@ function identityFromSegment(value: string): string {
 export class ProjectSessionPersistence extends SessionPersistence {
   override readonly name = 'projects-session-persistence'
   readonly dataRoot: string
+  /** Stable identity across Cordis service Proxies for per-store WeakMap state. */
+  readonly backpressureOwner: object = Object.freeze({})
   private readonly schemas = new Map<string, ProjectEventValidator>()
   private readonly owners = new Map<string, ProjectSessionOwner>()
+  private readonly carrierPaths = new Map<SessionId, string>()
   private readonly writers = new Map<string, ProjectSessionHandle | null>()
   private readonly handles = new Set<ProjectSessionHandle>()
+  private readonly openHandleCounts = new Map<SessionId, number>()
   private readonly opening = new Map<Promise<unknown>, ReadonlySet<SessionId>>()
   private readonly writeAcquisitions = new Map<SessionId, Promise<void>>()
   private readonly revisionScope = randomUUID()
   private initialization?: Promise<void>
+  private formatConfirmed = false
   private closing?: Promise<void>
   private readonly removed = new Set<SessionId>()
   private readonly directoryStates = new Map<SessionId, DirectoryState>()
@@ -129,6 +173,8 @@ export class ProjectSessionPersistence extends SessionPersistence {
   private readonly issuedRanges = new WeakSet<object>()
   private readonly reads = new Map<SessionId, Set<Promise<void>>>()
   private readonly payloads: ProjectPayloadStore
+  private readonly maxColdDirectoryEntries: number
+  private readonly maxColdDirectoryLocators: number
 
   constructor(ctx: Context, config: ProjectSessionPersistenceConfig) {
     super(ctx)
@@ -136,6 +182,10 @@ export class ProjectSessionPersistence extends SessionPersistence {
     this.dataRoot = resolve(config.dataRoot)
     const maximum = config.maxPendingPayloadBytes ?? 64 * 1024 * 1024
     if (!Number.isSafeInteger(maximum) || maximum < 1) throw new TypeError('invalid maxPendingPayloadBytes')
+    this.maxColdDirectoryEntries = config.maxColdDirectoryEntries ?? DEFAULT_MAX_COLD_DIRECTORY_ENTRIES
+    this.maxColdDirectoryLocators = config.maxColdDirectoryLocators ?? DEFAULT_MAX_COLD_DIRECTORY_LOCATORS
+    if (!Number.isSafeInteger(this.maxColdDirectoryEntries) || this.maxColdDirectoryEntries < 1) throw new TypeError('invalid maxColdDirectoryEntries')
+    if (!Number.isSafeInteger(this.maxColdDirectoryLocators) || this.maxColdDirectoryLocators < 1) throw new TypeError('invalid maxColdDirectoryLocators')
     this.payloads = new ProjectPayloadStore(maximum)
     // The complete explicit vocabulary exists before any cold stat/open/read,
     // independently of whether an Agent factory has been installed yet.
@@ -175,10 +225,86 @@ export class ProjectSessionPersistence extends SessionPersistence {
     this.assertOpen()
     if (this.removed.has(id)) return undefined
     await this.ensureFormat(false)
-    const path = this.directoryStates.get(id)?.path ?? (this.owners.has(id) ? this.journalPath(id, this.owners.get(id)!) : await this.findPath(id))
+    const path = this.getDirectoryState(id)?.path ?? (this.owners.has(id) ? this.journalPath(id, this.owners.get(id)!) : await this.findPath(id))
     if (path === undefined) return undefined
     try { const directory = await this.ensureDirectory(id, path); return structuredClone(this.rememberOwner(id, directory.storage)) }
     catch (error) { if (hasCode(error, 'ENOENT')) return undefined; throw error }
+  }
+
+  /** Fast head-scan: checks whether the journal contains any event in `types` without full decode or directory retention. */
+  async hasInitialEventType(id: SessionId, types: ReadonlySet<string>, signal?: AbortSignal): Promise<boolean> {
+    signal?.throwIfAborted()
+    this.assertOpen()
+    this.assertCarrierOpen(id)
+    if (types.size === 0) return false
+    const route = this.routes.get(id)
+    if (route !== undefined) await route.acknowledgeThrough(Number(route.session.seq), signal)
+    const cached = this.getDirectoryState(id)
+    let resolvedPath = cached?.path
+    if (cached !== undefined) {
+      const active = this.writers.get(id)
+      if (active !== undefined && active !== null) {
+        return cached.records.some(record => types.has(record.type))
+      }
+      try {
+        const status = await stat(cached.path, { bigint: true })
+        signal?.throwIfAborted()
+        if (cached.fileIdentity === fileIdentity(status) && cached.stamp === fileStamp(status)) {
+          return cached.records.some(record => types.has(record.type))
+        }
+      } catch (error) {
+        if (!hasCode(error, 'ENOENT')) throw error
+        this.carrierPaths.delete(id)
+        resolvedPath = undefined
+      }
+    }
+    await this.ensureFormat(false)
+    const path = resolvedPath ?? await this.findPath(id)
+    if (path === undefined) throw new SessionPersistenceNotFoundError(id)
+    signal?.throwIfAborted()
+    this.assertCarrierOpen(id)
+    const release = this.beginRead(id)
+    let file: FileHandle
+    try { file = await open(path, 'r') } catch (error) { release(); throw error }
+    try {
+      const initial = await file.stat({ bigint: true })
+      const size = Number(initial.size)
+      if (!Number.isSafeInteger(size)) throw new SessionPersistenceCorruptionError(`journal size is outside the supported range: ${path}`, { cause: new Error('unsafe byte count') })
+      let matched = false
+      let headerChecked = false
+      const scanner = new ProjectJournalScanner(id, this.schemas, path, (event) => {
+        const storage = scanner.header!
+        if (!headerChecked) {
+          headerChecked = true
+          if (this.journalPath(id, { projectId: storage.projectId, logicalSessionId: storage.logicalSessionId }) !== path) {
+            throw new SessionPersistenceCorruptionError(`journal Project path does not match owner: ${path}`, { cause: new Error('owner path mismatch') })
+          }
+        }
+        assertPayloadHolder(storage, event)
+        if (types.has(event.type)) {
+          matched = true
+          scanner.stop()
+        }
+      })
+      const buffer = Buffer.allocUnsafe(HEAD_SCAN_CHUNK_BYTES)
+      let position = 0
+      while (position < size && !matched) {
+        signal?.throwIfAborted()
+        const { bytesRead } = await file.read(buffer, 0, Math.min(buffer.length, size - position), position)
+        if (bytesRead === 0) throw new SessionPersistenceCorruptionError(`journal shrank during read: ${path}`, { cause: new Error('unexpected end of file') })
+        scanner.write(buffer.subarray(0, bytesRead))
+        position += bytesRead
+      }
+      signal?.throwIfAborted()
+      const storage = matched ? scanner.header! : scanner.finish().storage
+      if (!headerChecked) {
+        if (this.journalPath(id, { projectId: storage.projectId, logicalSessionId: storage.logicalSessionId }) !== path) {
+          throw new SessionPersistenceCorruptionError(`journal Project path does not match owner: ${path}`, { cause: new Error('owner path mismatch') })
+        }
+      }
+      if (!this.removed.has(id)) this.rememberOwner(id, storage)
+      return matched
+    } finally { try { await file.close() } finally { release() } }
   }
 
   /** Exact live routing is registered by the factory, never inferred from a same-id Session. */
@@ -197,6 +323,16 @@ export class ProjectSessionPersistence extends SessionPersistence {
     return this.payloads.stage({ ...writer.owner, carrierId: id, createdAt: writer.header.createdAt }, { codec: input.codec, value: input.value, capture: input.capture })
   }
 
+  /** Inspect staged payload backlog and budget for capacity-aware backpressure. */
+  payloadQueueBudget(carrierId?: SessionId): { readonly pendingBytes: number; readonly carrierPendingBytes: number; readonly maxPendingBytes: number } {
+    const pendingBytes = this.payloads.queuedBytes
+    return {
+      pendingBytes,
+      carrierPendingBytes: carrierId === undefined ? pendingBytes : this.payloads.pendingBytesFor(carrierId),
+      maxPendingBytes: this.payloads.maxPendingBytes,
+    }
+  }
+
   /** Verified native inheritance owns independent payload copies; provenance points only one hop back. */
   copyInheritedSeed(childId: SessionId, parentId: SessionId, seed: readonly SessionEvent[], options: { signal?: AbortSignal } = {}): Promise<readonly SessionEvent[]> {
     return this.trackOpening([childId, parentId], () => this.copyInheritedSeedOwned(childId, parentId, seed, options))
@@ -211,6 +347,7 @@ export class ProjectSessionPersistence extends SessionPersistence {
     const cut = await this.confirmThrough(parentId, seed.length, options)
     const owner = { ...child.owner, carrierId: childId, createdAt: child.header.createdAt }
     const copied: SessionEvent[] = []
+    const isConversationDispatch = (type: string): boolean => type === 'projects/request-dispatch' || type === 'projects/request-dispatch-v2'
     for (const event of seed) {
       options.signal?.throwIfAborted(); child.assertStaging(); this.assertCarrierOpen(parentId)
       const row = source.records[event.seq]
@@ -220,9 +357,38 @@ export class ProjectSessionPersistence extends SessionPersistence {
       const reference = data.payload as ProjectPayloadRef | undefined
       if (reference === undefined) { copied.push(event); continue }
       if (reference.kind !== 'projects-payload' || reference.owner.carrierId !== parentId || reference.owner.createdAt !== source.header.createdAt) throw new Error('PROJECT_INHERITED_SOURCE_NOT_CONFIRMED')
-      const value = await this.readPayload(parentId, reference, options)
-      const payload = this.payloads.stage(owner, { codec: reference.codec, value,
-        inheritedFrom: { carrierId: parentId, createdAt: source.header.createdAt, seq: Number(event.seq), eventDigest: row.eventDigest, payloadDigest: reference.digest } })
+      const inheritedFrom = { carrierId: parentId, createdAt: source.header.createdAt, seq: Number(event.seq), eventDigest: row.eventDigest, payloadDigest: reference.digest }
+      let value: unknown
+      let prunedDispatch = isConversationDispatch(event.type) && data.representation === 'pruned'
+      if (!prunedDispatch) {
+        try {
+          value = await this.readPayload(parentId, reference, options)
+        } catch (error) {
+          if (isConversationDispatch(event.type) && hasCode(error, 'ENOENT')) {
+            prunedDispatch = true
+          } else {
+            throw error
+          }
+        }
+      }
+      if (prunedDispatch) {
+        await child.assertOwned()
+        const payload = freeze({
+          kind: 'projects-payload' as const,
+          version: 1 as const,
+          codec: reference.codec,
+          id: randomUUID(),
+          digest: reference.digest,
+          bytes: reference.bytes,
+          owner: { ...owner },
+          inheritedFrom,
+        })
+        const rebound = { ...event, data: { ...data, representation: 'pruned', payload } } as SessionEvent
+        this.validateBatch(child.header, [rebound], child.journalPath, Number(event.seq))
+        copied.push(rebound)
+        continue
+      }
+      const payload = this.payloads.stage(owner, { codec: reference.codec, value, inheritedFrom })
       await child.assertOwned()
       await this.payloads.publish(dirname(child.journalPath), payload, owner)
       await child.assertOwned()
@@ -367,25 +533,50 @@ export class ProjectSessionPersistence extends SessionPersistence {
       || through.owner.projectId !== directory.storage.projectId || through.owner.logicalSessionId !== directory.storage.logicalSessionId
       || toSeqExclusive > through.nextSeq)) throw new Error('PROJECT_COMMITTED_RANGE_MISMATCH')
     const end = Math.min(toSeqExclusive, directory.records.length)
+    const count = end - fromSeq
     const file = await open(directory.path, 'r')
     try {
       await this.assertDirectoryFile(directory, file)
-      for (let seq = fromSeq; seq < end; seq++) {
+      let seq = fromSeq
+      let chunkIndex = 0
+      while (seq < end) {
         options.signal?.throwIfAborted(); this.assertCarrierOpen(id)
-        const row = directory.records[seq]!
-        const raw = Buffer.allocUnsafe(row.byteEnd - row.byteStart)
-        let offset = 0
-        while (offset < raw.length) { const part = await file.read(raw, offset, raw.length - offset, row.byteStart + offset); if (!part.bytesRead) throw new Error('PROJECT_RECORD_RANGE_TRUNCATED'); offset += part.bytesRead }
-        if (raw.at(-1) !== 0x0a || rowDigest(raw.subarray(0, -1)) !== row.rawLineDigest) {
-          const error = new SessionPersistenceCorruptionError('Projects record bytes changed', { cause: new Error('record digest mismatch') })
-          this.invalidate(id, error); throw error
+        const firstRow = directory.records[seq]!
+        const chunkStart = firstRow.byteStart
+        let chunkByteEnd = firstRow.byteEnd
+        let chunkEndSeq = seq + 1
+        while (chunkEndSeq < end) {
+          const nextRow = directory.records[chunkEndSeq]!
+          if (nextRow.byteStart !== chunkByteEnd) break
+          if (nextRow.byteEnd - chunkStart > CHUNK_READ_BYTES) break
+          chunkByteEnd = nextRow.byteEnd
+          chunkEndSeq++
         }
-        const event = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw.subarray(0, -1))) as SessionEvent
-        this.validateBatch(directory.storage.header, [event], directory.path, seq)
-        assertPayloadHolder(directory.storage, event)
-        await this.assertDirectoryFile(directory, file)
-        this.assertCarrierOpen(id)
-        yield event
+        const chunkBuf = Buffer.allocUnsafe(chunkByteEnd - chunkStart)
+        let offset = 0
+        while (offset < chunkBuf.length) {
+          const part = await file.read(chunkBuf, offset, chunkBuf.length - offset, chunkStart + offset)
+          if (!part.bytesRead) throw new Error('PROJECT_RECORD_RANGE_TRUNCATED')
+          offset += part.bytesRead
+        }
+        if (chunkIndex > 0) await this.assertDirectoryFile(directory, file)
+        chunkIndex++
+        for (let current = seq; current < chunkEndSeq; current++) {
+          options.signal?.throwIfAborted(); this.assertCarrierOpen(id)
+          const row = directory.records[current]!
+          const raw = chunkBuf.subarray(row.byteStart - chunkStart, row.byteEnd - chunkStart)
+          if (raw.at(-1) !== 0x0a || rowDigest(raw.subarray(0, -1)) !== row.rawLineDigest) {
+            const error = new SessionPersistenceCorruptionError('Projects record bytes changed', { cause: new Error('record digest mismatch') })
+            this.invalidate(id, error); throw error
+          }
+          const event = JSON.parse(UTF8_DECODER.decode(raw.subarray(0, -1))) as SessionEvent
+          this.validateBatch(directory.storage.header, [event], directory.path, current)
+          assertPayloadHolder(directory.storage, event)
+          if (count <= 2) await this.assertDirectoryFile(directory, file)
+          this.assertCarrierOpen(id)
+          yield event
+        }
+        seq = chunkEndSeq
       }
       await this.assertDirectoryFile(directory, file)
       this.assertCarrierOpen(id)
@@ -415,7 +606,8 @@ export class ProjectSessionPersistence extends SessionPersistence {
     if (owner === undefined) throw new Error(`Project owner must be registered before creating session "${snapshot.id}"`)
     await this.ensureFormat(true)
     options?.signal?.throwIfAborted()
-    if (this.writers.has(snapshot.id) || await this.findPath(snapshot.id) !== undefined) throw new SessionAlreadyExistsError(snapshot.id)
+    const journalPath = this.journalPath(snapshot.id, owner)
+    if (this.writers.has(snapshot.id) || await this.hasKnownCarrierPath(snapshot.id, journalPath)) throw new SessionAlreadyExistsError(snapshot.id)
     this.claim(snapshot.id)
     let lock: ProjectWriterLock | undefined
     let file: FileHandle | undefined
@@ -423,11 +615,11 @@ export class ProjectSessionPersistence extends SessionPersistence {
       lock = await ProjectWriterLock.acquire(this.dataRoot, snapshot.id)
       options?.signal?.throwIfAborted()
       if (await this.findPath(snapshot.id) !== undefined) throw new SessionAlreadyExistsError(snapshot.id)
-      const journalPath = this.journalPath(snapshot.id, owner)
       const storage: JournalHeader = { format: PROJECT_JOURNAL_FORMAT, nativeVersion: STOCK_SESSION_VERSION, ...owner, carrierId: snapshot.id, header: snapshot, inheritedEventCount }
       file = await this.publishHeader(journalPath, storage)
       const status = await file.stat({ bigint: true })
-      this.directoryStates.set(snapshot.id, { path: journalPath, storage: freeze(storage), identity: randomUUID(), fileIdentity: fileIdentity(status), stamp: fileStamp(status),
+      this.carrierPaths.set(snapshot.id, journalPath)
+      this.setDirectoryState(snapshot.id, { path: journalPath, storage: freeze(storage), identity: randomUUID(), fileIdentity: fileIdentity(status), stamp: fileStamp(status),
         records: [], byteEnd: Number(status.size), sizeBytes: Number(status.size), revision: 0 })
       const handle = new ProjectSessionHandle(this, storage, 'write', journalPath, 0, file, lock)
       this.install(handle)
@@ -477,15 +669,20 @@ export class ProjectSessionPersistence extends SessionPersistence {
     pathSegment(id)
     options?.signal?.throwIfAborted()
     await this.ensureFormat(false)
-    if (await this.findPath(id) === undefined) throw new SessionPersistenceNotFoundError(id)
+    let path = await this.findPath(id)
+    if (path === undefined) throw new SessionPersistenceNotFoundError(id)
     if (access === 'write') this.claim(id)
     let lock: ProjectWriterLock | undefined
     let file: FileHandle | undefined
     try {
-      if (access === 'write') lock = await ProjectWriterLock.acquire(this.dataRoot, id)
-      options?.signal?.throwIfAborted()
-      const path = await this.findPath(id)
-      if (path === undefined) throw new SessionPersistenceNotFoundError(id)
+      if (access === 'write') {
+        lock = await ProjectWriterLock.acquire(this.dataRoot, id)
+        options?.signal?.throwIfAborted()
+        path = await this.findPath(id)
+        if (path === undefined) throw new SessionPersistenceNotFoundError(id)
+      } else {
+        options?.signal?.throwIfAborted()
+      }
       const capture = (options as RunOpenOptions | undefined)?.[captureReadSnapshot]
       const through = (options as RunOpenOptions | undefined)?.through
       const events: SessionEvent[] | undefined = capture === undefined ? undefined : []
@@ -499,6 +696,7 @@ export class ProjectSessionPersistence extends SessionPersistence {
       if (through !== undefined && decoded.eventCount !== through.nextSeq) throw new Error('PROJECT_COMMITTED_RANGE_MISMATCH')
       if (cached !== undefined) records = cached.records
       this.rememberOwner(id, decoded.storage)
+      this.carrierPaths.set(id, path)
       if (access === 'write') {
         file = await open(path, 'a+')
         // Only the claimed writer repairs a partial physical tail. Readers ignore it.
@@ -507,7 +705,7 @@ export class ProjectSessionPersistence extends SessionPersistence {
       }
       const status = file === undefined ? await stat(path, { bigint: true }) : await file.stat({ bigint: true })
       if (fileIdentity(status) !== decoded.fileIdentity) throw new SessionOwnershipLostError(id)
-      const previous = this.directoryStates.get(id)
+      const previous = this.getDirectoryState(id)
       const currentWriter = this.writers.get(id)
       if (access === 'read' && previous !== undefined && (through !== undefined || currentWriter !== undefined && currentWriter !== null)) {
         if (!sameJournalValue(previous.storage, decoded.storage)) {
@@ -518,7 +716,7 @@ export class ProjectSessionPersistence extends SessionPersistence {
         for (const row of records) if (previous.records[row.seq] !== undefined && previous.records[row.seq]!.rawLineDigest !== row.rawLineDigest) {
           const error = new SessionPersistenceCorruptionError('Projects strict read observed a changed writer-owned prefix', { cause: new Error('record digest mismatch') }); this.invalidate(id, error); throw error
         }
-      } else this.directoryStates.set(id, { path, storage: freeze(decoded.storage), identity: previous?.fileIdentity === decoded.fileIdentity && previous.stamp === decoded.stamp ? previous.identity : randomUUID(), fileIdentity: decoded.fileIdentity,
+      } else this.setDirectoryState(id, { path, storage: freeze(decoded.storage), identity: previous?.fileIdentity === decoded.fileIdentity && previous.stamp === decoded.stamp ? previous.identity : randomUUID(), fileIdentity: decoded.fileIdentity,
         stamp: fileStamp(status), records, byteEnd: decoded.committedBytes, sizeBytes: access === 'write' ? decoded.committedBytes : decoded.sizeBytes, revision: (previous?.revision ?? 0) + 1 })
       const handle = new ProjectSessionHandle(this, decoded.storage, access, path, decoded.eventCount, file, lock)
       if (access === 'write') await this.reclaimPayloads(handle)
@@ -558,17 +756,22 @@ export class ProjectSessionPersistence extends SessionPersistence {
     options?.signal?.throwIfAborted()
     await this.ensureFormat(false)
     const paths = await this.allPaths()
+    options?.signal?.throwIfAborted()
     const seen = new Set<string>()
-    const snapshots: SessionPersistenceSnapshot[] = []
-    for (const { id, path } of paths) {
-      options?.signal?.throwIfAborted()
-      if (this.removed.has(id)) continue
-      if (seen.has(id)) throw new SessionPersistenceCorruptionError(`duplicate Projects carrier identity "${id}"`, { cause: new Error('multiple journals') })
-      seen.add(id)
-      const snapshot = await this.collectionSnapshotAt(path, id, options?.signal)
-      if (snapshot !== undefined) snapshots.push(snapshot)
+    const targets: { id: SessionId; path: string }[] = []
+    for (const item of paths) {
+      if (this.removed.has(item.id)) continue
+      if (seen.has(item.id)) throw new SessionPersistenceCorruptionError(`duplicate Projects carrier identity "${item.id}"`, { cause: new Error('multiple journals') })
+      seen.add(item.id)
+      targets.push(item)
     }
-    return snapshots.filter(snapshot => !this.removed.has(snapshot.header.id))
+    const resolved = await mapConcurrent(targets, SCAN_CONCURRENCY, async ({ id, path }) => {
+      options?.signal?.throwIfAborted()
+      if (this.removed.has(id)) return undefined
+      return this.collectionSnapshotAt(path, id, options?.signal)
+    })
+    options?.signal?.throwIfAborted()
+    return resolved.filter((snapshot): snapshot is SessionPersistenceSnapshot => snapshot !== undefined && !this.removed.has(snapshot.header.id))
   }
 
   /** The lifecycle owner has published source-unavailable and drained short reads first. */
@@ -590,6 +793,7 @@ export class ProjectSessionPersistence extends SessionPersistence {
     // Discover its actual result only after that operation and handle settled.
     const path = await this.findPath(id)
     this.owners.delete(id)
+    this.carrierPaths.delete(id)
     this.directoryStates.delete(id); this.routes.delete(id); this.confirmedCuts.delete(id); this.payloads.discard(id)
     if (path === undefined) return { status: 'removed' }
     const carrierPath = dirname(path)
@@ -612,7 +816,8 @@ export class ProjectSessionPersistence extends SessionPersistence {
       const routed = await Promise.allSettled([...this.routes.values()].map(route => route.acknowledgeThrough(Number(route.session.seq))))
       const settled = await Promise.allSettled([...this.handles].map(handle => handle.close()))
       for (const id of this.directoryStates.keys()) this.payloads.discard(id)
-      this.directoryStates.clear(); this.routes.clear(); this.confirmedCuts.clear()
+      this.directoryStates.clear(); this.carrierPaths.clear(); this.openHandleCounts.clear(); this.routes.clear(); this.confirmedCuts.clear()
+      this.formatConfirmed = false; this.initialization = undefined
       const errors = [...routed, ...settled].flatMap(result => result.status === 'rejected' ? [result.reason] : [])
       if (errors.length > 0) throw new AggregateError(errors, 'Projects persistence close failed')
     })()
@@ -630,9 +835,55 @@ export class ProjectSessionPersistence extends SessionPersistence {
 
   /** @internal */
   release(handle: ProjectSessionHandle): void {
-    this.handles.delete(handle)
+    if (this.handles.delete(handle)) {
+      const remaining = (this.openHandleCounts.get(handle.id) ?? 1) - 1
+      if (remaining > 0) this.openHandleCounts.set(handle.id, remaining)
+      else this.openHandleCounts.delete(handle.id)
+    }
     if (this.writers.get(handle.id) === handle) this.writers.delete(handle.id)
     if (handle.access === 'write') this.payloads.discard(handle.id)
+    if (!this.isDirectoryPinned(handle.id)) this.evictColdDirectories()
+  }
+
+  private getDirectoryState(id: SessionId): DirectoryState | undefined {
+    const state = this.directoryStates.get(id)
+    if (state !== undefined) {
+      this.directoryStates.delete(id)
+      this.directoryStates.set(id, state)
+    }
+    return state
+  }
+
+  private setDirectoryState(id: SessionId, state: DirectoryState): void {
+    this.directoryStates.delete(id)
+    this.directoryStates.set(id, state)
+    this.evictColdDirectories(id)
+  }
+
+  private isDirectoryPinned(id: SessionId, ignoreLoadingId?: SessionId): boolean {
+    return this.writers.has(id)
+      || (this.openHandleCounts.get(id) ?? 0) > 0
+      || this.routes.has(id)
+      || this.reads.has(id)
+      || (id !== ignoreLoadingId && this.directoryLoading.has(id))
+  }
+
+  private evictColdDirectories(keepId?: SessionId): void {
+    let coldEntries = 0
+    let coldLocators = 0
+    for (const [id, state] of this.directoryStates) {
+      if (this.isDirectoryPinned(id, keepId)) continue
+      coldEntries++
+      coldLocators += state.records.length
+    }
+    if (coldEntries <= this.maxColdDirectoryEntries && coldLocators <= this.maxColdDirectoryLocators) return
+    for (const [id, state] of this.directoryStates) {
+      if (coldEntries <= this.maxColdDirectoryEntries && coldLocators <= this.maxColdDirectoryLocators) break
+      if (id === keepId || this.isDirectoryPinned(id, keepId)) continue
+      this.directoryStates.delete(id)
+      coldEntries--
+      coldLocators -= state.records.length
+    }
   }
 
   private directoryRevision(directory: DirectoryState): string { return `${this.revisionScope}:${directory.identity}:${directory.records.length}:${directory.byteEnd}` }
@@ -647,7 +898,14 @@ export class ProjectSessionPersistence extends SessionPersistence {
     let reads = this.reads.get(id)
     if (reads === undefined) { reads = new Set(); this.reads.set(id, reads) }
     reads.add(done.promise)
-    return () => { reads!.delete(done.promise); if (!reads!.size) this.reads.delete(id); done.resolve() }
+    return () => {
+      reads!.delete(done.promise)
+      if (!reads!.size) {
+        this.reads.delete(id)
+        if (!this.isDirectoryPinned(id)) this.evictColdDirectories()
+      }
+      done.resolve()
+    }
   }
   private ensureDirectory(id: SessionId, requestedPath?: string, signal?: AbortSignal): Promise<DirectoryState> {
     signal?.throwIfAborted()
@@ -657,7 +915,12 @@ export class ProjectSessionPersistence extends SessionPersistence {
       // must neither abort another caller nor release close/removal's read duty.
       operation = this.loadDirectory(id, requestedPath)
       this.directoryLoading.set(id, operation)
-      const done = () => { if (this.directoryLoading.get(id) === operation) this.directoryLoading.delete(id) }
+      const done = () => {
+        if (this.directoryLoading.get(id) === operation) {
+          this.directoryLoading.delete(id)
+          if (!this.isDirectoryPinned(id)) this.evictColdDirectories()
+        }
+      }
       void operation.then(done, done)
     }
     if (signal === undefined) return operation
@@ -669,7 +932,7 @@ export class ProjectSessionPersistence extends SessionPersistence {
   }
   private async loadDirectory(id: SessionId, requestedPath?: string): Promise<DirectoryState> {
     this.assertOpen(); this.assertCarrierOpen(id)
-    const known = this.directoryStates.get(id)
+    const known = this.getDirectoryState(id)
     // 只比较本次 stat 开始前已接纳的前缀；等待 I/O 时 writer 可以确认更大的前缀。
     const byteEnd = known?.byteEnd ?? 0
     const path = requestedPath ?? known?.path ?? (this.owners.has(id) ? this.journalPath(id, this.owners.get(id)!) : await this.findPath(id))
@@ -687,7 +950,7 @@ export class ProjectSessionPersistence extends SessionPersistence {
     this.rememberOwner(id, decoded.storage)
     const directory: DirectoryState = { path, storage: freeze(decoded.storage), identity: randomUUID(), fileIdentity: decoded.fileIdentity,
       stamp: decoded.stamp, records, byteEnd: decoded.committedBytes, sizeBytes: decoded.sizeBytes, revision: (known?.revision ?? 0) + 1 }
-    this.directoryStates.set(id, directory)
+    this.setDirectoryState(id, directory)
     return directory
   }
   private async assertDirectoryFile(directory: DirectoryState, file: FileHandle): Promise<void> {
@@ -699,10 +962,27 @@ export class ProjectSessionPersistence extends SessionPersistence {
   }
   /** @internal Same-owner payloads are made durable before their referring event. */
   async publishEventPayload(handle: ProjectSessionHandle, event: SessionEvent): Promise<void> {
-    const payload = (event.data as unknown as Record<string, unknown>)?.payload
+    const data = event.data as unknown as Record<string, unknown> | undefined
+    if ((event.type === 'projects/request-dispatch' || event.type === 'projects/request-dispatch-v2') && data?.representation === 'pruned') return
+    const payload = data?.payload
     if (payload === undefined) return
     const ref = payload as ProjectPayloadReference
     if (ref.kind === 'projects-payload') await this.payloads.publish(dirname(handle.journalPath), ref, { ...handle.owner, carrierId: handle.id, createdAt: handle.header.createdAt })
+  }
+  /** @internal Publish every payload referenced by a batch before appending its journal rows. */
+  async publishBatchPayloads(handle: ProjectSessionHandle, events: readonly SessionEvent[]): Promise<boolean> {
+    const refs: ProjectPayloadReference[] = []
+    for (const event of events) {
+      const data = event.data as unknown as Record<string, unknown> | undefined
+      if ((event.type === 'projects/request-dispatch' || event.type === 'projects/request-dispatch-v2') && data?.representation === 'pruned') continue
+      const payload = data?.payload
+      if (payload === undefined) continue
+      const ref = payload as ProjectPayloadReference
+      if (ref.kind === 'projects-payload') refs.push(ref)
+    }
+    if (refs.length === 0) return false
+    await this.payloads.publishBatch(dirname(handle.journalPath), refs, { ...handle.owner, carrierId: handle.id, createdAt: handle.header.createdAt })
+    return true
   }
   /** @internal Failed batches release unpublished payload intentions, not canonical references. */
   abandonEventPayloads(handle: ProjectSessionHandle, events: readonly SessionEvent[]): void {
@@ -728,6 +1008,62 @@ export class ProjectSessionPersistence extends SessionPersistence {
         if (ref?.kind === 'projects-payload') referenced.add(ref.id)
       } })
       if (actual.fileIdentity !== directory.fileIdentity || !sameJournalValue(actual.storage, directory.storage)) throw new SessionOwnershipLostError(handle.id)
+    }
+    return this.payloads.reclaim(dirname(handle.journalPath), handle.id, referenced, () => handle.assertOwnedForCleanup())
+  }
+  /**
+   * Reclaim unreferenced orphan payloads AND superseded conversation dispatch payloads
+   * older than the latest `retainLatest` dispatches (preserving 100% of non-dispatch
+   * payloads and any historical dispatch introducing a first-adopted communication delivery).
+   */
+  async pruneSupersededDispatchPayloads(handle: ProjectSessionHandle, retainLatest = 10): Promise<number> {
+    if (!Number.isSafeInteger(retainLatest) || retainLatest < 1) throw new TypeError('retainLatest must be a positive safe integer')
+    await handle.assertOwnedForCleanup()
+    await this.payloads.drain(handle.id)
+    const directory = this.directoryStates.get(handle.id)
+    if (directory === undefined) throw new Error('PROJECT_PAYLOAD_RECLAIM_DIRECTORY_MISSING')
+    const status = await stat(handle.journalPath, { bigint: true })
+    if (fileIdentity(status) !== directory.fileIdentity || Number(status.size) < directory.byteEnd) throw new SessionOwnershipLostError(handle.id)
+    const isConversationDispatch = (type: string): boolean => type === 'projects/request-dispatch-v2' || type === 'projects/request-dispatch'
+    const referenced = new Set<string>()
+    const stampMatches = Number(status.size) === directory.byteEnd && fileStamp(status) === directory.stamp
+    let dispatchCount = 0
+    if (stampMatches) {
+      for (const record of directory.records) {
+        if (typeof record.facts.payloadId === 'string' && isConversationDispatch(record.type)) dispatchCount++
+      }
+    }
+    if (stampMatches && dispatchCount <= retainLatest) {
+      for (const record of directory.records) if (typeof record.facts.payloadId === 'string') referenced.add(record.facts.payloadId)
+    } else {
+      const dispatches: Array<{ readonly payloadId: string; readonly introducesDelivery: boolean }> = []
+      const seenDeliveryIds = new Set<string>()
+      const actual = await this.scanAt(handle.journalPath, handle.id, { onEvent: event => {
+        const data = event.data as unknown as Record<string, unknown> | undefined
+        const ref = data?.payload as ProjectPayloadReference | undefined
+        if (ref?.kind !== 'projects-payload') return
+        if (!isConversationDispatch(event.type)) {
+          referenced.add(ref.id)
+          return
+        }
+        const facts = data?.facts as { deliveries?: readonly { id?: unknown }[] } | undefined
+        let introducesDelivery = false
+        if (Array.isArray(facts?.deliveries)) {
+          for (const row of facts.deliveries) {
+            if (typeof row?.id === 'string' && !seenDeliveryIds.has(row.id)) {
+              seenDeliveryIds.add(row.id)
+              introducesDelivery = true
+            }
+          }
+        }
+        dispatches.push({ payloadId: ref.id, introducesDelivery })
+      } })
+      if (actual.fileIdentity !== directory.fileIdentity || !sameJournalValue(actual.storage, directory.storage)) throw new SessionOwnershipLostError(handle.id)
+      const retainFrom = Math.max(0, dispatches.length - retainLatest)
+      for (let index = 0; index < dispatches.length; index++) {
+        const entry = dispatches[index]!
+        if (index >= retainFrom || entry.introducesDelivery) referenced.add(entry.payloadId)
+      }
     }
     return this.payloads.reclaim(dirname(handle.journalPath), handle.id, referenced, () => handle.assertOwnedForCleanup())
   }
@@ -794,7 +1130,10 @@ export class ProjectSessionPersistence extends SessionPersistence {
 
   private install(handle: ProjectSessionHandle): void {
     this.assertOpen()
-    this.handles.add(handle)
+    if (!this.handles.has(handle)) {
+      this.handles.add(handle)
+      this.openHandleCounts.set(handle.id, (this.openHandleCounts.get(handle.id) ?? 0) + 1)
+    }
     if (handle.access === 'write') this.writers.set(handle.id, handle)
   }
 
@@ -809,6 +1148,7 @@ export class ProjectSessionPersistence extends SessionPersistence {
     const value = { projectId: owner.projectId, logicalSessionId: owner.logicalSessionId }
     this.assertSameOwner(id, value)
     this.owners.set(id, freeze(value))
+    this.carrierPaths.set(id, this.journalPath(id, value))
     return value
   }
 
@@ -869,7 +1209,7 @@ export class ProjectSessionPersistence extends SessionPersistence {
     // appeared while this finite scan was pending. Later use still checks the
     // current file identity/stamp through loadDirectory.
     if (writer === undefined && this.writers.get(id) === undefined && this.directoryStates.get(id) === known) {
-      this.directoryStates.set(id, { path, storage: freeze(decoded.storage),
+      this.setDirectoryState(id, { path, storage: freeze(decoded.storage),
         identity: known?.fileIdentity === decoded.fileIdentity && known.stamp === decoded.stamp ? known.identity : randomUUID(),
         fileIdentity: decoded.fileIdentity, stamp: decoded.stamp, records, byteEnd: decoded.committedBytes,
         sizeBytes: decoded.sizeBytes, revision: (known?.revision ?? 0) + 1 })
@@ -909,35 +1249,77 @@ export class ProjectSessionPersistence extends SessionPersistence {
   }
 
   private async allPaths(): Promise<{ id: SessionId; path: string }[]> {
-    const results: { id: SessionId; path: string }[] = []
-    const projects = join(this.dataRoot, 'projects')
-    for (const project of await this.directories(projects)) {
-      const sessions = join(projects, project, 'sessions')
-      for (const carrier of await this.directories(sessions)) {
-        const path = join(sessions, carrier, JOURNAL_FILENAME)
-        try { await stat(path) } catch (error) { if (hasCode(error, 'ENOENT')) continue; throw error }
-        results.push({ id: SessionId(identityFromSegment(carrier)), path })
+    const projectsRoot = join(this.dataRoot, 'projects')
+    const projects = await this.directories(projectsRoot)
+    const perProject = await mapConcurrent(projects, SCAN_CONCURRENCY, async project => {
+      const sessions = join(projectsRoot, project, 'sessions')
+      const carriers = await this.directories(sessions)
+      return carriers.map(carrier => ({ carrier, path: join(sessions, carrier, JOURNAL_FILENAME) }))
+    })
+    const candidates = perProject.flat()
+    const verified = await mapConcurrent(candidates, SCAN_CONCURRENCY, async ({ carrier, path }) => {
+      try { await stat(path) } catch (error) { if (hasCode(error, 'ENOENT')) return undefined; throw error }
+      return { id: SessionId(identityFromSegment(carrier)), path }
+    })
+    return verified.filter((item): item is { id: SessionId; path: string } => item !== undefined)
+  }
+
+  private async hasKnownCarrierPath(id: SessionId, expectedPath: string): Promise<boolean> {
+    const cached = this.carrierPaths.get(id)
+    const candidates = cached !== undefined && cached !== expectedPath ? [cached, expectedPath] : [expectedPath]
+    for (const candidate of candidates) {
+      try {
+        const status = await stat(candidate)
+        if (status.isFile()) {
+          this.carrierPaths.set(id, candidate)
+          return true
+        }
+      } catch (error) {
+        if (!hasCode(error, 'ENOENT')) throw error
+        if (candidate === cached) this.carrierPaths.delete(id)
       }
     }
-    return results
+    return false
   }
 
   private async findPath(id: SessionId): Promise<string | undefined> {
     pathSegment(id)
+    const cached = this.carrierPaths.get(id)
+    const owned = cached === undefined && this.owners.has(id) ? this.journalPath(id, this.owners.get(id)!) : undefined
+    const candidate = cached ?? owned
+    if (candidate !== undefined) {
+      try {
+        const status = await stat(candidate)
+        if (status.isFile()) {
+          this.carrierPaths.set(id, candidate)
+          return candidate
+        }
+      } catch (error) {
+        if (!hasCode(error, 'ENOENT')) throw error
+        if (cached !== undefined) this.carrierPaths.delete(id)
+      }
+    }
     const paths = (await this.allPaths()).filter(item => item.id === id)
     if (paths.length > 1) throw new SessionPersistenceCorruptionError(`duplicate Projects carrier identity "${id}"`, { cause: new Error('multiple journals') })
-    return paths[0]?.path
+    const found = paths[0]?.path
+    if (found !== undefined && !this.removed.has(id)) this.carrierPaths.set(id, found)
+    return found
   }
 
   private async ensureFormat(create: boolean): Promise<void> {
+    if (this.formatConfirmed) return
     if (this.initialization !== undefined) return this.initialization
-    if (!create) return this.checkFormat(false)
-    const operation = this.checkFormat(true)
+    if (!create) {
+      const confirmed = await this.checkFormat(false)
+      if (confirmed) this.formatConfirmed = true
+      return
+    }
+    const operation = this.checkFormat(true).then(() => { this.formatConfirmed = true })
     this.initialization = operation
     try { await operation } catch (error) { this.initialization = undefined; throw error }
   }
 
-  private async checkFormat(create: boolean): Promise<void> {
+  private async checkFormat(create: boolean): Promise<boolean> {
     const formatPath = join(this.dataRoot, 'FORMAT.json')
     const check = async (): Promise<boolean> => {
       let raw: string
@@ -953,13 +1335,13 @@ export class ProjectSessionPersistence extends SessionPersistence {
       }
       return true
     }
-    if (await check()) return
+    if (await check()) return true
     let entries: string[]
     try { entries = await readdir(this.dataRoot) } catch (error) { if (!hasCode(error, 'ENOENT')) throw error; entries = [] }
     if (entries.some(entry => !entry.startsWith('.projects-format-'))) {
       throw new SessionFormatUnsupportedError(`Projects dataRoot is nonempty without FORMAT.json; choose a new directory or explicitly migrate: ${this.dataRoot}`)
     }
-    if (!create) return
+    if (!create) return false
     await durableMkdir(this.dataRoot)
     const temporary = join(this.dataRoot, `.projects-format-${randomUUID()}`)
     const file = await open(temporary, 'wx', 0o600)
@@ -967,6 +1349,7 @@ export class ProjectSessionPersistence extends SessionPersistence {
     try { await link(temporary, formatPath) } catch (error) { if (!hasCode(error, 'EEXIST')) throw error } finally { await unlink(temporary) }
     await syncDirectory(this.dataRoot)
     if (!await check()) throw new Error('Projects data format publication disappeared')
+    return true
   }
 
   private async publishHeader(path: string, storage: JournalHeader): Promise<FileHandle> {
@@ -1101,18 +1484,31 @@ export class ProjectSessionHandle implements SessionHandle {
       if (batch.length === 0) return
       try {
         await this.assertWriter()
-        // The detached batch is the acknowledged input. Serialize only one row
-        // at a time instead of also retaining whole-batch strings and a buffer.
+        const publishedPayloads = await this.provider.publishBatchPayloads(this, batch)
+        if (publishedPayloads) await this.assertWriter()
+        // The detached batch is the acknowledged input. Coalesce small rows into
+        // bounded write chunks instead of per-row write syscalls or unbounded buffers.
         const rows: ProjectRecordLocator[] = []
         let byteEnd = this.byteEnd
+        const chunkLimit = 64 * 1024
+        let pendingChunks: Buffer[] = []
+        let pendingBytes = 0
+        const flushChunks = async (): Promise<void> => {
+          if (pendingChunks.length === 0) return
+          const out = pendingChunks.length === 1 ? pendingChunks[0]! : Buffer.concat(pendingChunks, pendingBytes)
+          pendingChunks = []
+          pendingBytes = 0
+          await writeAll(this.file!, out)
+        }
         for (const event of batch) {
-          await this.provider.publishEventPayload(this, event)
-          await this.assertWriter()
           const raw = Buffer.from(`${JSON.stringify(event)}\n`)
-          await writeAll(this.file!, raw)
           rows.push(recordLocator(event, byteEnd, byteEnd + raw.length, raw.subarray(0, -1)))
           byteEnd += raw.length
+          if (pendingBytes > 0 && pendingBytes + raw.length > chunkLimit) await flushChunks()
+          if (raw.length >= chunkLimit) await writeAll(this.file!, raw)
+          else { pendingChunks.push(raw); pendingBytes += raw.length }
         }
+        await flushChunks()
         const status = await this.file!.stat({ bigint: true })
         if (Number(status.size) !== byteEnd) throw new SessionOwnershipLostError(this.id)
         this.cursor += batch.length
@@ -1166,8 +1562,7 @@ export class ProjectSessionHandle implements SessionHandle {
     // the prefix accepted at entry, not a later ACK after these stats sampled.
     const byteEnd = this.byteEnd
     await this.lock.assertOwned()
-    const current = await stat(this.journalPath, { bigint: true })
-    const held = await this.file.stat({ bigint: true })
+    const [current, held] = await Promise.all([stat(this.journalPath, { bigint: true }), this.file.stat({ bigint: true })])
     if (current.ino !== held.ino || current.dev !== held.dev) throw new SessionOwnershipLostError(this.id)
     if (Number(held.size) < byteEnd) throw new SessionPersistenceCorruptionError('Projects journal stored prefix shrank', { cause: new Error('writer byte cursor regression') })
     return held

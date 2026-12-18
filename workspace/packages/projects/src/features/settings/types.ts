@@ -1,10 +1,10 @@
 import type { RootWriteScope } from '../../shared/metadata-contract.ts'
 import { durableMutationDetails } from '../../shared/metadata-errors.ts'
-import type { ModelCatalog, ModelSelection } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { ModelSelection } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { ModelCatalog, ModelCatalogModel } from '@deepseek-ai/dsh-api-settings-controller/types'
 
 /** 直接消费 DSH 目录；本模块不维护自己的模型目录或当前会话模型。 */
-export type { ModelCatalog, ModelSelection }
-export type { ModelCatalogModel } from '@deepseek-ai/dsh-api-session-controller/types'
+export type { ModelCatalog, ModelCatalogModel, ModelSelection }
 
 export interface SettingsProjectRequest {
   projectId: string
@@ -133,7 +133,7 @@ export interface SettingsCorePort {
 }
 
 export interface SettingsModelPort {
-  /** 对接真实 sessionController.modelCatalog()；不调用 selectModel/saveSelection。 */
+  /** 对接真实 modelController.catalog()；不调用 selectModel/saveSelection。 */
   modelCatalog(signal?: AbortSignal): Promise<ModelCatalog>
 }
 

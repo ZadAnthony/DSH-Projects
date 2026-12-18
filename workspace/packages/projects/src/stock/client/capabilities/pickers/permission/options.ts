@@ -1,7 +1,7 @@
 /** Slash popup projection of upstream ui-permission-presets/index.ts. */
 import type { PermissionCatalog } from '@deepseek-ai/dsh-permission-presets/client'
 import type { SelectOption } from '@deepseek-ai/dsh-client-ui-commands/client'
-import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots'
+import type { TranslateNS } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { PERMISSION_ACCESS_NS } from './locales.ts'
 import { AUTO_REVIEW_PRESET, displayPermissionPreset, FULL_ACCESS_PRESET } from './presentation.ts'
 

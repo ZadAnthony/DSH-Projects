@@ -37,8 +37,10 @@ declare module '@deepseek-ai/dsh-llm' {
 /** Current value; null is an owner-confirmed absence, never a read failure. */
 export interface RequestCurrentBlock extends RequestCurrentBlockKey {
   readonly value: null | { readonly content: readonly ContentBlock[]; readonly source: MessageSource }
-  /** Retain prior historical occurrences in place when the block updates, instead of retiring them. */
+  /** Retain prior historical occurrences in place even across prefix consolidation. */
   readonly retainHistory?: boolean
+  /** Explicitly retire prior historical occurrences of this key (e.g., fail-closed unreadable/withdrawal). */
+  readonly retireHistory?: boolean
 }
 /** One read-only external history message; it never enters the native Inbox or surface. */
 export interface RequestSourcedHistory {
@@ -128,6 +130,8 @@ export interface RequestDispatchPlanInput {
   readonly historySeqs?: readonly SessionSeq[]
   readonly sourcedHistory?: readonly RequestSourcedHistory[]
   readonly system?: SystemMessage
+  /** Uncommitted in-history system update appended before suffix while preserving earlier system messages. */
+  readonly systemUpdate?: SystemMessage
   readonly suffix?: readonly RequestMessage[]
   readonly currentBlocks?: readonly RequestCurrentBlock[]
   readonly historyProjection?: RequestHistoryProjection
@@ -135,6 +139,8 @@ export interface RequestDispatchPlanInput {
   readonly contentProjection?: readonly RequestContentProjection[]
   readonly inputPolicy?: RequestInputPolicy
   readonly allowNewOmissions?: 'front-change' | 'pressure'
+  /** Explicitly starts a fresh request prefix series, allowing consolidation of superseded currentBlocks. */
+  readonly startsSeries?: boolean
 }
 /** Read-only candidate, including prospective current appends but no durable changes. */
 export interface RequestDispatchCandidate {

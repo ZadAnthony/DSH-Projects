@@ -8,19 +8,36 @@ import {
   Button, EmptyState, ErrorState, IconChevronLeftOutlineRegular,
   LoadingState, MarkdownDelegateProvider, MarkdownText, type ProjectsTranslate,
 } from '../ui/index.ts'
-import { formatUiDate } from '../ui/date-format.ts'
+import { formatIsoDateTime, formatUiDate } from '../ui/date-format.ts'
+
+type ChatSourceItem = NativeProjectSourceItem & {
+  readonly chat: NonNullable<NativeProjectSourceItem['chat']>
+}
+
+function hasChat(item: NativeProjectSourceItem): item is ChatSourceItem {
+  return item.chat !== undefined
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
 
 export function HistoryTextMatch({ text, keyword = '' }: { readonly text: string; readonly keyword?: string }): ReactNode {
-  const needle = keyword.trim().toLocaleLowerCase()
-  if (needle === '') return text
-  const lower = text.toLocaleLowerCase(), parts: ReactNode[] = []
-  let at = 0, found = lower.indexOf(needle)
-  while (found >= 0) {
-    parts.push(text.slice(at, found), <mark key={found}>{text.slice(found, found + needle.length)}</mark>)
-    at = found + needle.length
-    found = lower.indexOf(needle, at)
+  const trimmed = keyword.trim()
+  if (trimmed === '') return text
+  const pattern = new RegExp(escapeRegExp(trimmed), 'giu')
+  const parts: ReactNode[] = []
+  let at = 0
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index
+    const matched = match[0]
+    if (start === undefined || matched.length === 0) break
+    if (start > at) parts.push(text.slice(at, start))
+    parts.push(<mark key={start}>{matched}</mark>)
+    at = start + matched.length
   }
-  parts.push(text.slice(at))
+  if (parts.length === 0) return text
+  if (at < text.length) parts.push(text.slice(at))
   return <>{parts}</>
 }
 
@@ -31,16 +48,17 @@ function owner(detail: ProjectDetail, source: NativeProjectSource) {
       || session.carriers?.some(carrier => carrier.hostSessionId === source.hostSessionId))
 }
 
-function canonicalAssistant(item: NativeProjectSourceItem): boolean {
+function canonicalAssistant(item: ChatSourceItem): boolean {
   const chat = item.chat
-  return chat?.kind === 'message' && item.role === 'assistant'
+  return chat.kind === 'message' && item.role === 'assistant'
     && item.nativeSource?.kind === 'native-event' && item.nativeSource.eventType === 'assistant/message'
     && item.recordPhase === 'message-settled' && item.visibleComplete === true
     && chat.excerpt.start === 0 && chat.excerpt.end === chat.excerpt.total
 }
 
-function CommunicationText({ item, t, keyword }: { readonly item: NativeProjectSourceItem; readonly t: ProjectsTranslate; readonly keyword?: string }): ReactNode {
-  const chat = item.chat!, parts = chat.communication?.parts
+function CommunicationText({ item, t, keyword }: { readonly item: ChatSourceItem; readonly t: ProjectsTranslate; readonly keyword?: string }): ReactNode {
+  const chat = item.chat
+  const parts = chat.communication?.parts
   if (parts === undefined || parts.length === 0) return <>
     <p className="dsh-projects__history-meta">{t('project.history.communicationIdentityUnknown')}</p>
     <HistoryTextMatch text={chat.text} keyword={item.isTarget ? keyword : undefined} />
@@ -58,9 +76,10 @@ function CommunicationText({ item, t, keyword }: { readonly item: NativeProjectS
 }
 
 function ChatText({ item, detail, t, keyword }: {
-  readonly item: NativeProjectSourceItem; readonly detail: ProjectDetail; readonly t: ProjectsTranslate; readonly keyword?: string
+  readonly item: ChatSourceItem; readonly detail: ProjectDetail; readonly t: ProjectsTranslate; readonly keyword?: string
 }): ReactNode {
-  const chat = item.chat!, canonical = canonicalAssistant(item)
+  const chat = item.chat
+  const canonical = canonicalAssistant(item)
   const session = item.nativeSource === undefined ? undefined : owner(detail, item.nativeSource)
   const legalRole = session?.role === 'main' || session?.role === 'execution' ? session.role : undefined
   const active = canonical && legalRole !== undefined && item.nativeSource?.kind === 'native-event'
@@ -83,8 +102,8 @@ function ChatText({ item, detail, t, keyword }: {
   </div>
 }
 
-function Speaker({ item, detail, t }: { readonly item: NativeProjectSourceItem; readonly detail: ProjectDetail; readonly t: ProjectsTranslate }): ReactNode {
-  const communication = item.chat?.communication
+function Speaker({ item, detail, t }: { readonly item: ChatSourceItem; readonly detail: ProjectDetail; readonly t: ProjectsTranslate }): ReactNode {
+  const communication = item.chat.communication
   const title = (endpoint: { readonly sessionId: string; readonly title?: string }): string => endpoint.title?.trim()
     || detail.sessions.find(session => session.id === endpoint.sessionId && session.projectId === detail.project.id)?.title
     || t('p3.history.originalConversation')
@@ -94,7 +113,7 @@ function Speaker({ item, detail, t }: { readonly item: NativeProjectSourceItem; 
       from: title(communication.sender), to: title(communication.recipient),
     })}</span>
   </>
-  if (item.chat?.kind === 'communication') return <span>{t('project.history.speaker.project-delivery')}</span>
+  if (item.chat.kind === 'communication') return <span>{t('project.history.speaker.project-delivery')}</span>
   return <span>{t(item.speaker === 'user' || item.role === 'user' ? 'project.history.speaker.user' : 'project.history.speaker.assistant')}</span>
 }
 
@@ -116,26 +135,28 @@ function sameSource(expected: NativeProjectSource, actual: NativeProjectSource |
 type ViewAttachments = (source: NativeEventSource, opener: HTMLElement) => void
 
 function ChatMessage({ item, detail, t, readPage, keyword, onViewAttachments }: {
-  readonly item: NativeProjectSourceItem; readonly detail: ProjectDetail; readonly t: ProjectsTranslate; readonly readPage: ReadChatPage; readonly keyword?: string; readonly onViewAttachments?: ViewAttachments
+  readonly item: ChatSourceItem; readonly detail: ProjectDetail; readonly t: ProjectsTranslate; readonly readPage: ReadChatPage; readonly keyword?: string; readonly onViewAttachments?: ViewAttachments
 }): ReactNode {
   const [continuation, setContinuation] = useState<{ text: string; end: number; total: number }>()
   const [busy, setBusy] = useState(false), [failure, setFailure] = useState(false)
-  const abort = useRef<AbortController>()
+  const abort = useRef<AbortController | undefined>(undefined)
   useEffect(() => {
     setContinuation(undefined); setBusy(false); setFailure(false)
     return () => { abort.current?.abort() }
   }, [item])
-  const original = item.chat!, chat = continuation === undefined ? original : { ...original, text: continuation.text,
+  const original = item.chat
+  const chat = continuation === undefined ? original : { ...original, text: continuation.text,
     excerpt: { ...original.excerpt, end: continuation.end, total: continuation.total } }
   const incomplete = chat.excerpt.start > 0 || chat.excerpt.end < chat.excerpt.total
   const next = async (): Promise<void> => {
-    if (busy || item.nativeSource === undefined || chat.excerpt.end >= chat.excerpt.total) return
+    const nativeSource = item.nativeSource
+    if (busy || nativeSource === undefined || chat.excerpt.end >= chat.excerpt.total) return
     const controller = new AbortController(); abort.current?.abort(); abort.current = controller
     setBusy(true); setFailure(false)
     try {
-      const response = await readPage(item.nativeSource, chat.excerpt.end, controller.signal)
+      const response = await readPage(nativeSource, chat.excerpt.end, controller.signal)
       if (controller.signal.aborted) return
-      const target = response.items.find(value => value.isTarget && value.chat !== undefined && sameSource(item.nativeSource!, value.nativeSource))
+      const target = response.items.find(value => value.isTarget && value.chat !== undefined && sameSource(nativeSource, value.nativeSource))
       const more = target?.chat
       if (!response.found || response.status === 'unavailable' || more === undefined || more.kind !== original.kind
         || more.excerpt.start !== chat.excerpt.end || more.excerpt.end <= more.excerpt.start || more.excerpt.total !== chat.excerpt.total
@@ -146,12 +167,12 @@ function ChatMessage({ item, detail, t, readPage, keyword, onViewAttachments }: 
       console.error('[dsh-projects] history continuation failed', error); setFailure(true)
     } finally { if (!controller.signal.aborted) setBusy(false) }
   }
-  const visibleItem = continuation === undefined ? item : { ...item, chat }
+  const visibleItem: ChatSourceItem = continuation === undefined ? item : { ...item, chat }
   return <article className={`dsh-projects__history-message${item.role === 'user' && chat.kind !== 'communication' ? ' dsh-projects__history-message--user' : ''}${item.isTarget ? ' dsh-projects__history-message--target' : ''}`}
     data-history-target={item.isTarget || undefined}>
     <header className="dsh-projects__history-message-meta">
       <Speaker item={item} detail={detail} t={t} />
-      <time dateTime={new Date(item.time).toISOString()}>{formatUiDate(item.time, t)}</time>
+      <time dateTime={formatIsoDateTime(item.time)}>{formatUiDate(item.time, t)}</time>
       {item.isTarget && <span className="dsh-projects__history-target-label">{t('project.history.selectedMessage')}</span>}
     </header>
     {chat.kind === 'incomplete-reply' && <p className="dsh-projects__history-record-notice" role="status">{t('project.history.savedReplyFragment')}</p>}
@@ -189,13 +210,16 @@ export function HistoryConversationReader({ source, result, loading, failed, det
   useEffect(() => { generation.current++; setEntering(false); setEnterFailed(false); return () => { generation.current++ } }, [source, result])
   const session = owner(detail, source)
   const invalid = detail.unavailableSources.find(item => item.hostSessionId === source.hostSessionId)
-  const readable = !loading && !failed && invalid === undefined && result?.status !== 'unavailable' && result?.found === true
-    && result.items.some(item => item.isTarget && item.chat !== undefined)
-  const target = readable ? result?.items.find(item => item.isTarget && item.chat !== undefined) : undefined
-  const messages = readable ? result!.items.filter(item => item.chat !== undefined) : []
-  const tools = readable ? result!.items.filter(item => item.chat === undefined && item.role === 'tool') : []
+  const activeResult = !loading && !failed && invalid === undefined && result !== undefined && result.status !== 'unavailable' && result.found
+    ? result
+    : undefined
+  const target = activeResult?.items.find((item): item is ChatSourceItem => item.isTarget && hasChat(item))
+  const readableResult = target !== undefined ? activeResult : undefined
+  const readable = readableResult !== undefined && target !== undefined
+  const messages = readableResult !== undefined ? readableResult.items.filter(hasChat) : []
+  const tools = readableResult !== undefined ? readableResult.items.filter(item => item.chat === undefined && item.role === 'tool') : []
   // UI result limitations describe real missing coverage; raw per-event exclusions keep their original meaning.
-  const restrictions = readable ? [...new Set(result!.limitations)] : []
+  const restrictions = readableResult !== undefined ? [...new Set(readableResult.limitations)] : []
   const enter = async (): Promise<void> => {
     if (session === undefined || entering) return
     const request = ++generation.current
@@ -213,12 +237,12 @@ export function HistoryConversationReader({ source, result, loading, failed, det
     </nav>
     {loading ? <LoadingState label={t('project.history.readingContext')} />
       : failed || invalid !== undefined || result?.status === 'unavailable' ? <ErrorState title={invalid === undefined ? t('project.history.contextUnavailable') : t(`project.sources.${invalid.kind}`)} retry={onRetry} retryLabel={t('list.retry')} />
-      : !readable ? <EmptyState title={t('project.history.contextMissing')} /> : <>
+      : readableResult === undefined || target === undefined ? <EmptyState title={t('project.history.contextMissing')} /> : <>
         <header className="dsh-projects__history-context-heading">
           <h3>{session?.title ?? t('p3.history.originalConversation')}</h3>
-          <p className="dsh-projects__history-meta">{formatUiDate(target!.time, t)} · {t('project.history.readonlyContext')}</p>
+          <p className="dsh-projects__history-meta">{formatUiDate(target.time, t)} · {t('project.history.readonlyContext')}</p>
         </header>
-        {result!.status === 'partial' && <p className="dsh-projects__history-meta" role="status">{t('project.history.partial')}</p>}
+        {readableResult.status === 'partial' && <p className="dsh-projects__history-meta" role="status">{t('project.history.partial')}</p>}
         {enterFailed && <ErrorState inline title={t('project.history.enterFailed')} retry={() => { void enter() }} retryLabel={t('list.retry')} />}
         <div className="dsh-projects__history-thread">{messages.map(item => <ChatMessage key={`${item.seq}:${item.kind}:${item.messageId ?? ''}`} item={item} detail={detail} t={t} readPage={readPage} keyword={keyword} onViewAttachments={onViewAttachments} />)}</div>
         {tools.length > 0 && <details className="dsh-projects__history-process">
@@ -228,7 +252,7 @@ export function HistoryConversationReader({ source, result, loading, failed, det
             <pre>{item.text}</pre>
           </article>)}
         </details>}
-        {(result!.status === 'partial' || restrictions.length > 0) && <details className="dsh-projects__history-record-details">
+        {(readableResult.status === 'partial' || restrictions.length > 0) && <details className="dsh-projects__history-record-details">
           <summary>{t('project.history.readingRange')}</summary>
           {restrictions.map((limitation, index) => <p key={index} className="dsh-projects__history-meta">{limitation}</p>)}
         </details>}

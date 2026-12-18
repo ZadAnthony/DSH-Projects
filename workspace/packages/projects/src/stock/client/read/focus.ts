@@ -1,4 +1,5 @@
 /** Exact source focus. A nearby event is never a successful location. */
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/client'
 import { SessionSeq } from '@deepseek-ai/dsh-session/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { SessionFace, SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -129,8 +130,8 @@ export class ProjectFocusOwner {
       if ((exact.messageId ?? item.messageId) !== undefined && messageId !== (exact.messageId ?? item.messageId)) fail('native source message identity changed')
       if (item.messageId !== undefined && exact.messageId !== undefined && item.messageId !== exact.messageId) fail('backend target message identity changed')
       let loadSeq = exact.eventSeq
-      if (item.toolCallId !== undefined || exact.toolCallId !== undefined) {
-        const callId = exact.toolCallId ?? item.toolCallId!
+      const callId = exact.toolCallId ?? item.toolCallId
+      if (callId !== undefined) {
         if (item.toolCallId !== undefined && exact.toolCallId !== undefined && item.toolCallId !== exact.toolCallId) fail('backend target tool identity changed')
         const eventCallId = event.type === 'tool/result' ? raw.message?.source?.callId
           : event.type === 'tool/ptc-dispatch-start' || event.type === 'tool/ptc-dispatch' ? raw.subCallId : raw.callId

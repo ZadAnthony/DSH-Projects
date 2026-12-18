@@ -1,11 +1,11 @@
-import type {} from '@deepseek-ai/dsh-tool-executor-ptc/types'
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc/types'
 import type { Context } from "@deepseek-ai/cordis";
 import { BlockAssembler, expandAssistantStream, type AssistantStreamRecord } from "@deepseek-ai/dsh-llm";
 import { decodeNativeProjectSource } from "../shared/native-source.ts";
 import { mintNativeProjectSource, nativeSourceDigest } from "../shared/native-source-host.ts";
 import type { NativeEventSource } from "../shared/source-reference-types.ts";
 import { SessionId } from "@deepseek-ai/dsh-session";
-import { isAppendSurfaceEvent } from "@deepseek-ai/dsh-session/surface";
+import { isAppendSurfaceEvent } from "@deepseek-ai/dsh-session";
 import type { SessionEvent } from "@deepseek-ai/dsh-session";
 import { SessionPersistenceNotFoundError } from '@deepseek-ai/dsh-session-persistence';
 import type { ProjectDirectoryObservation } from '../stock/read/index.ts';

@@ -48,7 +48,7 @@ import type {
   SessionReference,
   SessionRetainOptions,
 } from "@deepseek-ai/dsh-api-session-controller/client";
-import type { HostObservable } from "@deepseek-ai/dsh-client-ui-slots";
+import type { HostObservable } from "@deepseek-ai/dsh-client-ui-slots/client";
 import type { SessionId } from "@deepseek-ai/dsh-session/types";
 
 import type {
@@ -118,6 +118,28 @@ export type ProjectSessionId = ProjectSessionRecord["id"];
 export interface ProjectWatchInterruption {
   readonly projectId: ProjectId;
   readonly message?: string;
+}
+
+export interface ProjectBackgroundBotStatus {
+  readonly projectId: string;
+  readonly memoryBot: {
+    readonly lastStatus?: 'completed' | 'partial' | 'failed' | 'interrupted';
+    readonly lastError?: string;
+    readonly pendingBatchCount: number;
+    readonly quarantinedBatches: readonly {
+      readonly batchId: string;
+      readonly kind: 'ordinary' | 'explicit';
+      readonly quarantinedAt: string;
+      readonly failures: number;
+      readonly error?: string;
+    }[];
+  };
+  readonly sessionManager: {
+    readonly lastOutcome?: 'decided' | 'failed' | 'cancelled';
+    readonly lastAction?: string;
+    readonly lastError?: string;
+    readonly updatedAt?: number;
+  };
 }
 
 interface ReadMemoryRequest {
@@ -231,6 +253,14 @@ export interface ProjectsRemote {
     input: GetProjectRequest,
     signal?: AbortSignal,
   ): RemoteStreamHandle<ProjectMemoryNotice, never>;
+  backgroundBotStatus?(
+    input: GetProjectRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<ProjectBackgroundBotStatus>>;
+  backgroundMemoryRetry?(
+    input: GetProjectRequest,
+    signal?: AbortSignal,
+  ): Promise<RemoteResult<unknown>>;
 }
 
 export interface NativeFileOpenPort {
@@ -347,6 +377,15 @@ export interface ProjectsPanelActions {
     reference: OverviewSourceRef,
   ) => Promise<OverviewSourceView>;
   readonly memoryActions: (projectId: ProjectId) => ProjectMemorySettingsActions;
+  readonly readBackgroundBotStatus?: (
+    projectId: ProjectId,
+    signal?: AbortSignal,
+  ) => Promise<ProjectBackgroundBotStatus | undefined>;
+  readonly retryBackgroundMemoryBot?: (
+    projectId: ProjectId,
+    signal?: AbortSignal,
+  ) => Promise<ProjectBackgroundBotStatus | ProjectBackgroundBotStatus['memoryBot'] | void>;
+  readonly memoryWatchDisconnected?: HostObservable<boolean>;
   readonly scheduleActions: (projectId: ProjectId) => ScheduleSettingsActions;
   readonly executionDefaultsActions: (
     projectId: ProjectId,

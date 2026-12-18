@@ -102,8 +102,17 @@ async function inheritMainNativePolicy(agent: Agent, policy: MainNativePolicy): 
   if (policy.approval !== null && policy.approval !== selected.approval) setApprovalPolicy(agent.session, policy.approval)
   if (policy.plan !== null) {
     if (plan === undefined) throw new Error('Prepared plan-mode owner is unavailable.')
+    const beforeStepCount = agent.inbox.nextStep.length
+    const beforeTurnCount = agent.inbox.nextTurn.length
     const result = plan.set(agent, policy.plan.active)
     if (result !== 'committed' && result !== 'noop') throw new Error('Prepared plan selection did not settle through its native owner.')
+    // DSH 0.3.0-rc.3 PlanModeController.set() injects a synthetic plan-mode narration notice into inbox.nextStep.
+    // Inheriting an already-active plan mode onto a freshly prepared root must not retain that transition notice as pending input.
+    if (result === 'committed' && beforeStepCount === 0 && beforeTurnCount === 0
+      && agent.inbox.nextTurn.length === 0 && agent.inbox.nextStep.length === 1
+      && agent.inbox.nextStep[0]?.source.kind === 'plan-mode') {
+      agent.inbox.clear()
+    }
   }
   const after = await readMainNativePolicy(agent)
   if (JSON.stringify(after) !== JSON.stringify(policy)) throw new Error('Prepared main effective native policy does not match current main.')

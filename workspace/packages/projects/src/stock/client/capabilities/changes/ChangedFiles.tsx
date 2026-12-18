@@ -1,9 +1,9 @@
 /** Compact stock changed-file result card, with a real private comparison preview. */
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { resolveWorkspacePath } from '@deepseek-ai/dsh-util-workspace-path'
-import { Button, FileTypeIcon, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, FileTypeIcon, IconChevronDownOutlineRegular, IconChevronUpOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { IconAction, IconCloseOutlineRegular } from '../../../../client/ui/index.ts'
-import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
+import type { PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { changesForClosing, basename } from '../deliverables/turn-deliverables.ts'
 import { FileDiff } from './FileDiff.tsx'
 import type { ProjectChangesScope } from './reads.ts'

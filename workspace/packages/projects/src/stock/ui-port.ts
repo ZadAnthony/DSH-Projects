@@ -4,10 +4,11 @@ import { Context, type Fiber } from '@deepseek-ai/cordis'
 import type { Agent, ModelSelection as AgentModelSelection } from '@deepseek-ai/dsh-agent'
 import AgentDefaultModelConfig from '@deepseek-ai/dsh-agent-default-model'
 import SessionController from '@deepseek-ai/dsh-api-session-controller'
+import { ModelController, type ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller'
 import RemoteAccessService from '@deepseek-ai/dsh-api-remote-access'
 import TypertGatewayService from '@deepseek-ai/dsh-api-gateway'
 import type {
-  ModelCatalog, SessionAttachmentRequest, SessionAttachmentValue, SessionCancelRequest,
+  SessionAttachmentRequest, SessionAttachmentValue, SessionCancelRequest,
   SessionCancelValue, SessionControlFrame, SessionFollowFrame, SessionFollowRequest,
   SessionPage, SessionPageRequest, SessionPromptRequest, SessionPromptValue,
   SessionRenameRequest, SessionRenameValue, SessionSelectModelRequest,
@@ -81,6 +82,13 @@ export interface PrivateSessionUiConfig {
   readonly isVisibleTarget: (id: SessionId, signal?: AbortSignal) => Promise<boolean>
   /** The saved source owner publishes eligibility changes after its commit. */
   readonly subscribeTargetChanges?: (listener: () => void) => () => void
+  /**
+   * Optional synchronous fast-path check for already-authorized read streams
+   * when no target disposition change has occurred since the last authoritative check.
+   */
+  readonly assertFastReadTarget?: (id: SessionId) => boolean
+  /** Optional coalescing delay for `api-session/activity` catalog refreshes (defaults to 200ms). */
+  readonly activityDebounceMs?: number
   readonly resolveTarget: (id: SessionId, operation: PrivateSessionUiOperation) => void | Promise<void>
   /** 原control同步核对实时生命周期cut和工作准入。 */
   readonly assertAdmitting: (id: SessionId, agent: Agent) => void
@@ -156,20 +164,42 @@ class PrivateDefaultModel extends AgentDefaultModelConfig {
   async drain(): Promise<void> { await Promise.allSettled([...this.pendingSelections]) }
 }
 
-class StreamQueue<T> {
-  private readonly items: T[] = []
+export class StreamQueue<T> {
+  private items: (T | undefined)[] = []
+  private head = 0
   private wake?: () => void
   private ended = false
   private error?: unknown
   push(item: T): void { if (!this.ended) { this.items.push(item); this.wake?.(); this.wake = undefined } }
-  end(error?: unknown): void { this.ended = true; this.error = error; this.wake?.(); this.wake = undefined }
+  end(error?: unknown): void {
+    if (this.error === undefined && error !== undefined) this.error = error
+    this.ended = true
+    this.wake?.()
+    this.wake = undefined
+  }
+  private shift(): { readonly hasItem: true; readonly item: T } | { readonly hasItem: false } {
+    if (this.head >= this.items.length) return { hasItem: false }
+    const item = this.items[this.head] as T
+    this.items[this.head] = undefined
+    this.head++
+    if (this.head === this.items.length) {
+      this.items.length = 0
+      this.head = 0
+    } else if (this.head > 64 && this.head * 2 >= this.items.length) {
+      this.items = this.items.slice(this.head)
+      this.head = 0
+    }
+    return { hasItem: true, item }
+  }
   async *iterate(signal: AbortSignal): AsyncIterable<T> {
     const abort = () => this.end()
     signal.addEventListener('abort', abort, { once: true })
     try {
       while (!signal.aborted) {
-        const item = this.items.shift()
-        if (item !== undefined) { yield item; continue }
+        if (this.head < this.items.length) {
+          const next = this.shift()
+          if (next.hasItem) { yield next.item; continue }
+        }
         if (this.ended) { if (this.error !== undefined) throw this.error; return }
         await new Promise<void>(resolve => { this.wake = resolve })
       }
@@ -185,7 +215,7 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
   for (const key of ['agents', 'sessions', 'sessionPersistence', 'sessionProjections', 'typert', 'llm', 'fs', 'commands', 'storageDomain', 'projectsRead', 'sandboxPolicy', 'jobs', 'sessionTitle']) {
     if (ctx.get(key) === undefined) throw new Error(`PROJECT_NOT_READY: private Session UI requires ${key}`)
   }
-  for (const key of ['sessionController', 'remoteAccess', 'typertGateway', 'attachments', 'agentDefaultModel', 'sessionQuery', 'workspaceRegistry', 'connection', 'fileUploads', 'workspaceFiles', 'jobController']) {
+  for (const key of ['sessionController', 'modelController', 'remoteAccess', 'typertGateway', 'attachments', 'agentDefaultModel', 'sessionQuery', 'workspaceRegistry', 'connection', 'fileUploads', 'workspaceFiles', 'jobController']) {
     if (ctx.get(key) !== undefined) throw new Error(`Projects private Session UI provider already exists: ${key}`)
   }
   const home = resolve(config.dataRoot)
@@ -197,12 +227,13 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
   const fibers: Fiber[] = [
     ctx.plugin(SqliteSessionQueryEngine, { path: join(home, 'ui-host', 'query.sqlite'), openAt: 'first-search' }),
     await initializeProjectsWorkspaceRegistry(ctx, home, config.startupSignal),
-    ctx.plugin(WorkspaceFiles, new WorkspaceFiles.Config()),
+    ctx.plugin(WorkspaceFiles, { ...new WorkspaceFiles.Config(), nativeOpen: false }),
     ctx.plugin(JobController, {}),
     ctx.plugin(FileUploads),
     ctx.plugin(RemoteAccessService),
     ctx.plugin(TypertGatewayService, {}),
-    ctx.plugin(SessionController, { nativeOpen: false }),
+    ctx.plugin(ModelController),
+    ctx.plugin(SessionController, {}),
   ]
   for (const fiber of fibers) await fiber.await()
   const readonlyHistory = new ReadonlySessionHistoryController(ctx)
@@ -213,6 +244,8 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
   const streams = new Set<Promise<void>>()
   const closeStreams = new Set<() => Promise<unknown>>()
   let closing: Promise<void> | undefined
+  let dispositionGeneration = 0
+  const stopTargetChanges = config.subscribeTargetChanges?.(() => { dispositionGeneration++ })
   const active = () => { if (shutdown.signal.aborted) throw new RemoteError('gateway/internal', 'PROJECT_CLOSING: Projects UI is closing', {}) }
   const lifetime = (signal?: AbortSignal) => signal === undefined ? shutdown.signal : AbortSignal.any([shutdown.signal, signal])
   const managed = <T>(source: AsyncGenerator<T>, abort: AbortController): AsyncIterable<T> => {
@@ -232,6 +265,28 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
     }
   }
   const assertTarget = async (id: SessionId, operation: PrivateSessionUiOperation = 'write') => { active(); await config.resolveTarget(id, operation); active() }
+  const createStreamReadGuard = () => {
+    let verifiedGeneration: number | undefined
+    return {
+      currentGeneration: () => dispositionGeneration,
+      markVerified(generationBeforeCheck: number): void {
+        if (config.subscribeTargetChanges !== undefined) verifiedGeneration = generationBeforeCheck
+      },
+      async assertRead(id: SessionId): Promise<void> {
+        active()
+        if (
+          config.subscribeTargetChanges !== undefined
+          && verifiedGeneration === dispositionGeneration
+          && (config.assertFastReadTarget === undefined || config.assertFastReadTarget(id))
+        ) {
+          return
+        }
+        const before = dispositionGeneration
+        await assertTarget(id, 'read')
+        if (config.subscribeTargetChanges !== undefined) verifiedGeneration = before
+      },
+    }
+  }
   const visibleTarget = async (id: SessionId, signal?: AbortSignal): Promise<boolean> => {
     const scope = lifetime(signal)
     scope.throwIfAborted()
@@ -341,8 +396,14 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
       let catalogDirty = true
       let catalogRevision = 0
       let catalogTask: Promise<void> | undefined
+      let catalogFailed = false
+      const activityDebounceMs = config.activityDebounceMs ?? 200
+      let activityTimer: ReturnType<typeof setTimeout> | undefined
+      const clearActivityTimer = (): void => {
+        if (activityTimer !== undefined) { clearTimeout(activityTimer); activityTimer = undefined }
+      }
       const startCatalog = (): void => {
-        if (catalogTask !== undefined || !catalogDirty || scope.aborted) return
+        if (catalogTask !== undefined || !catalogDirty || catalogFailed || scope.aborted) return
         // Assign the owner before any native list callback can request another
         // refresh. Only this producer performs collection I/O for the stream.
         const reading = Promise.resolve().then(async () => {
@@ -362,13 +423,26 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
         })
         catalogTask = reading.then(() => {
           catalogTask = undefined
-          if (catalogDirty && !scope.aborted) startCatalog()
-        }, error => { queue.end(error) })
+          if (catalogDirty && !catalogFailed && !scope.aborted) startCatalog()
+        }, error => {
+          catalogFailed = true
+          clearActivityTimer()
+          queue.end(error)
+        })
       }
       const refreshCatalog = (membershipChanged: boolean): void => {
+        clearActivityTimer()
         if (membershipChanged) catalogRevision++
         catalogDirty = true
         startCatalog()
+      }
+      const scheduleActivityRefresh = (): void => {
+        if (scope.aborted || catalogFailed || activityTimer !== undefined) return
+        activityTimer = setTimeout(() => {
+          activityTimer = undefined
+          if (!scope.aborted && !catalogFailed) refreshCatalog(false)
+        }, activityDebounceMs)
+        activityTimer.unref?.()
       }
       const disposers = [
         // Native retirement can precede the saved source commit. That commit
@@ -378,7 +452,7 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
         ctx.on('api-session/error', (sessionId, message) => queue.push({ type: 'error', sessionId, message })),
         ctx.on('api-session/added', () => refreshCatalog(true)),
         ctx.on('api-session/removed', () => refreshCatalog(true)),
-        ctx.on('api-session/activity', () => refreshCatalog(false)),
+        ctx.on('api-session/activity', () => scheduleActivityRefresh()),
         ctx.on('commands/change', () => queue.push({ type: 'refresh', event: 'commands/change', args: [] })),
         ctx.on('llm/adapters-updated', () => queue.push({ type: 'refresh', event: 'llm/adapters-updated', args: [] })),
         ctx.on('llm/models-updated', provider => queue.push({ type: 'refresh', event: 'llm/models-updated', args: [provider] })),
@@ -412,7 +486,7 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
             if (initialCatalog) {
               initialCatalog = false
               for (const item of items) {
-                if (!await visibleReadableTarget(item.sessionId, scope)) continue
+                if (frame.revision !== catalogRevision && !await visibleReadableTarget(item.sessionId, scope)) continue
                 publishedRunning.set(item.sessionId, item.running)
                 yield { type: 'status', sessionId: item.sessionId, running: item.running }
               }
@@ -431,8 +505,10 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
         }
       } finally {
         abort.abort()
+        clearActivityTimer()
         queue.end()
         for (const dispose of disposers) dispose()
+        clearActivityTimer()
         try { await Promise.all([pumping, catalogTask]); await native.return?.() }
         finally { streams.delete(completed.promise); completed.resolve() }
       }
@@ -441,14 +517,17 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
       const abort = new AbortController()
       return managed((async function* () {
       const id = request.address.kind === 'session' ? request.address.sessionId : request.address.childSessionId
+      const readGuard = createStreamReadGuard()
+      const openGeneration = readGuard.currentGeneration()
       if (request.address.kind === 'subagent') await assertTarget(request.address.parentSessionId, 'read')
       await assertTarget(id, request.address.kind === 'session' ? 'activate' : 'read')
+      readGuard.markVerified(openGeneration)
       const scope = AbortSignal.any([lifetime(signal), abort.signal])
       const completed = Promise.withResolvers<void>()
       streams.add(completed.promise)
       try {
         for await (const frame of readonlyHistory.follow(request, scope)) {
-          await assertTarget(id, 'read')
+          await readGuard.assertRead(id)
           yield projectUiHistoryFrame(frame)
           if (frame.type === 'snapshot' && request.address.kind === 'session' && ctx.agents.get(id) === undefined && !scope.aborted) {
             // Preserve ordinary cold-follow activation after its first frame.
@@ -470,12 +549,15 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
       const abort = new AbortController()
       return managed((async function* () {
         const id = request.address.kind === 'session' ? request.address.sessionId : request.address.childSessionId
+        const readGuard = createStreamReadGuard()
+        const openGeneration = readGuard.currentGeneration()
         if (request.address.kind === 'subagent') await assertTarget(request.address.parentSessionId, 'read')
         await assertTarget(id, 'read')
+        readGuard.markVerified(openGeneration)
         const scope = AbortSignal.any([lifetime(signal), abort.signal])
         const completed = Promise.withResolvers<void>()
         streams.add(completed.promise)
-        try { for await (const frame of readonlyHistory.follow(request, scope)) { await assertTarget(id, 'read'); yield projectUiHistoryFrame(frame) } }
+        try { for await (const frame of readonlyHistory.follow(request, scope)) { await readGuard.assertRead(id); yield projectUiHistoryFrame(frame) } }
         finally { streams.delete(completed.promise); completed.resolve() }
       })(), abort)
     },
@@ -490,7 +572,7 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
     prompt: (input, signal) => { const request = structuredClone(input); return write(request, () => controller.prompt(request, lifetime(signal)), signal, request.requestId) },
     cancel: input => { const request = structuredClone(input); return write(request, () => controller.cancel(request)) },
     updateQueue: input => { const request = structuredClone(input); return write(request, () => controller.updateQueue(request)) },
-    modelCatalog: () => track(() => controller.modelCatalog()),
+    modelCatalog: () => track(() => ctx.modelController.catalog()),
     selectModel: input => { const request = structuredClone(input); return write(request, () => controller.selectModel(request)) },
     rename: input => { const request = structuredClone(input); return write(request, () => controller.rename(request)) },
     attachment: request => track(async () => {
@@ -749,6 +831,7 @@ export async function installPrivateSessionUi(ctx: Context, config: PrivateSessi
     },
     close: () => closing ??= (async () => {
       shutdown.abort(new Error('Projects Session UI closed'))
+      stopTargetChanges?.()
       interactions.close()
       await Promise.allSettled([...closeStreams].map(close => close()))
       closeStreams.clear()

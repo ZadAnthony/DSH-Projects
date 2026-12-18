@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, AgentHandle, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId, type SessionHeader } from '@deepseek-ai/dsh-session'
+import { SessionId, SessionLogOffset, type Session, type SessionHeader } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-user-questions'
@@ -27,7 +27,12 @@ import { ProjectsCoreAccess } from '../core/core-access.ts'
 import { libraryCorePort, memoryCorePort } from '../core/core-modules.ts'
 import { ProjectExecutionLifecycle } from '../core/lifecycle-runtime.ts'
 import type { SchedulePendingConsumer } from '../features/schedule/contract.ts'
-import { foldScheduleNativeEvents } from '../features/schedule/native.ts'
+import {
+  createScheduleNativeFolder,
+  foldScheduleNativeEvents,
+  type ScheduleNativeFolder,
+  type ScheduleNativeObservation,
+} from '../features/schedule/native.ts'
 import { coordinateSchedulePending } from '../features/schedule/pending.ts'
 import type { ScheduleClockBoundary } from '../features/schedule/power-facts.ts'
 import { ProjectScheduleRuntime, type ScheduleRuntimeTarget } from '../features/schedule/runtime.ts'
@@ -63,6 +68,58 @@ import { BackgroundBotManager } from './background-bots.ts'
 import { MembershipIndex } from './membership-index.ts'
 import { OperationAdmission } from './operation-admission.ts'
 import { ProjectFeatureModules } from './project-features.ts'
+
+interface ScheduleSessionFoldCache {
+  readonly hostSessionId: string
+  nextSeq: number
+  readonly folder: ScheduleNativeFolder
+}
+
+const scheduleSessionFoldCache = new WeakMap<Session, ScheduleSessionFoldCache>()
+
+function foldLiveScheduleEventsIncremental(session: Session, hostSessionId: string): readonly ScheduleNativeObservation[] {
+  const sessionSeq = typeof session.seq === 'number' ? session.seq : undefined
+  let cached = scheduleSessionFoldCache.get(session)
+  if (
+    cached === undefined
+    || cached.hostSessionId !== hostSessionId
+    || (sessionSeq !== undefined && sessionSeq < cached.nextSeq)
+  ) {
+    cached = { hostSessionId, nextSeq: 0, folder: createScheduleNativeFolder(hostSessionId) }
+    scheduleSessionFoldCache.set(session, cached)
+  }
+  if (sessionSeq !== undefined && sessionSeq === cached.nextSeq) return cached.folder.observations
+  const tail = session.snapshotEvents(SessionLogOffset(cached.nextSeq))
+  let delta = tail
+  if (tail.length === 0) {
+    if (sessionSeq === undefined && cached.nextSeq > 0) {
+      const full = session.snapshotEvents()
+      if (full.length === 0 || Number(full[full.length - 1]!.seq) + 1 < cached.nextSeq) {
+        cached = { hostSessionId, nextSeq: 0, folder: createScheduleNativeFolder(hostSessionId) }
+        scheduleSessionFoldCache.set(session, cached)
+        delta = full
+      }
+    }
+  } else if (Number(tail[0]!.seq) < cached.nextSeq) {
+    if (Number(tail[tail.length - 1]!.seq) + 1 < cached.nextSeq) {
+      cached = { hostSessionId, nextSeq: 0, folder: createScheduleNativeFolder(hostSessionId) }
+      scheduleSessionFoldCache.set(session, cached)
+      delta = tail
+    } else {
+      delta = tail.filter(event => Number(event.seq) >= cached!.nextSeq)
+    }
+  }
+  if (delta.length > 0) {
+    try {
+      cached.folder.apply(delta)
+    } catch (error) {
+      scheduleSessionFoldCache.delete(session)
+      throw error
+    }
+    cached.nextSeq = Number(delta[delta.length - 1]!.seq) + 1
+  }
+  return cached.folder.observations
+}
 
 export interface ScheduleTargetStatus {
   projectArchived: boolean
@@ -319,6 +376,7 @@ export function createScheduleRuntime(deps: {
     }
   }
 
+  let lastCorruptSignature = ''
   return new ProjectScheduleRuntime({
     withMetadataWrite: (target, activity, action, signal, authorization) => deps.core.withMetadataWrite(target.projectId, fresh => {
       if (authorization !== undefined) {
@@ -341,7 +399,17 @@ export function createScheduleRuntime(deps: {
         activity,
       })
     }, scope => action(scope), signal),
-    projects: async () => (await deps.store.listProjects()).map(project => ({ projectId: project.id, projectDirectory: join(deps.dataRoot, project.id) })),
+    projects: async () => {
+      const { projects, corrupted } = await deps.store.listProjectsResilient()
+      const signature = corrupted.map(item => `${item.projectId}:${item.error}`).join('|')
+      if (signature !== lastCorruptSignature) {
+        lastCorruptSignature = signature
+        if (corrupted.length > 0) {
+          deps.ctx.logger.warn(`projects: schedule tick skipped ${corrupted.length} corrupt project record(s): ${corrupted.map(item => item.projectId).join(', ')}`)
+        }
+      }
+      return projects.map(project => ({ projectId: project.id, projectDirectory: join(deps.dataRoot, project.id) }))
+    },
     targets: async projectId => (await deps.store.listDispatchTargets(projectId)).flatMap<ScheduleRuntimeTarget>(session =>
       session.role !== 'main' && session.role !== 'execution' ? [] : [{
         projectId,
@@ -383,7 +451,7 @@ export function createScheduleRuntime(deps: {
         if (deps.isDisposed() || current.projectArchived || current.sessionArchived) throw new Error('原会话已停止接纳设置和新工作。')
       }
       return {
-        observations: () => foldScheduleNativeEvents(agent.session.snapshotEvents(), target.hostSessionId),
+        observations: () => foldLiveScheduleEventsIncremental(agent.session, target.hostSessionId),
         send: (source, prompt) => {
           const message = createUserMessage({ source, content: [{ type: 'text', text: prompt }] })
           assertCurrent()
@@ -488,7 +556,7 @@ export function createContinuityRuntime(deps: {
   readonly ensureSessionManager: (projectId: string) => Promise<Agent>
   readonly installPreparedMainScope: (agent: Agent, ownership: Extract<ProjectHostOwnership, { kind: 'preparation' }>) => Promise<void>
   readonly activatePublishedMainScope: (agent: Agent) => Promise<void>
-}): { readonly continuityNative: MainContinuityNative; readonly continuity: MainContinuityRuntime } {
+}): { readonly continuityNative: MainContinuityNative; readonly continuity: MainContinuityRuntime; readonly dispose: () => void } {
   const continuityNative = new MainContinuityNative(deps.ctx, deps.store, deps.composition.ports.control)
   const continuity = new MainContinuityRuntime(
     deps.ctx,
@@ -547,43 +615,48 @@ export function createContinuityRuntime(deps: {
     },
   )
 
-  onProjectTurnSettled(deps.ctx, fact => { continuity.onSettledTurn(fact) })
-  deps.ctx.on('session/event', (session, event) => {
-    if (
-      event.type !== 'turn/end'
-      && event.type !== 'compaction/summary'
-      && event.type !== 'compaction/end'
-      && event.type !== 'projects/model-request-usage'
-      && event.type !== 'session/title-llm-request'
-    ) return
-    const root = deps.membership.sourceDisposition.execution?.get(session.id)?.rootSessionId
-    if (root === undefined || root === session.id) return
-    const ownership = deps.membership.ownershipByHost.get(String(root))
-    if (ownership?.kind === 'preparation') deps.features.notifyUsage(ownership.project.id)
-  })
-  deps.ctx.on('session/event', (session, event) => {
-    if (
-      event.type !== 'model/selection'
-      && event.type !== 'agent-preset/selected'
-      && event.type !== 'permission/preset'
-      && event.type !== 'sandbox/mode'
-      && event.type !== 'approval/policy'
-      && event.type !== 'plan/mode'
-      && !(event.type === 'command/run' && event.data.name === 'plan')
-    ) return
-    const owner = deps.membership.ownershipByHost.get(String(session.id))
-    if (owner?.kind === 'current' && owner.session.role === 'main') {
-      continuity.invalidate(owner.project.id, owner.session.id, `native configuration: ${event.type}`)
-    }
-  })
-  onProjectCancelRequested(deps.ctx, ({ agent }) => {
-    const owner = deps.membership.ownershipByHost.get(String(agent.id))
-    if (owner?.kind === 'current' && owner.session.role === 'main') {
-      continuity.invalidate(owner.project.id, owner.session.id, 'Stop', true)
-    }
-  })
+  const disposers = [
+    onProjectTurnSettled(deps.ctx, fact => { continuity.onSettledTurn(fact) }),
+    deps.ctx.on('session/event', (session, event) => {
+      if (
+        event.type !== 'turn/end'
+        && event.type !== 'compaction/summary'
+        && event.type !== 'compaction/end'
+        && event.type !== 'projects/model-request-usage'
+        && event.type !== 'session/title-llm-request'
+      ) return
+      const root = deps.membership.sourceDisposition.execution?.get(session.id)?.rootSessionId
+      if (root === undefined || root === session.id) return
+      const ownership = deps.membership.ownershipByHost.get(String(root))
+      if (ownership?.kind === 'preparation') deps.features.notifyUsage(ownership.project.id)
+    }),
+    deps.ctx.on('session/event', (session, event) => {
+      if (
+        event.type !== 'model/selection'
+        && event.type !== 'agent-preset/selected'
+        && event.type !== 'permission/preset'
+        && event.type !== 'sandbox/mode'
+        && event.type !== 'approval/policy'
+        && event.type !== 'plan/mode'
+        && !(event.type === 'command/run' && event.data.name === 'plan')
+      ) return
+      const owner = deps.membership.ownershipByHost.get(String(session.id))
+      if (owner?.kind === 'current' && owner.session.role === 'main') {
+        continuity.invalidate(owner.project.id, owner.session.id, `native configuration: ${event.type}`)
+      }
+    }),
+    onProjectCancelRequested(deps.ctx, ({ agent }) => {
+      const owner = deps.membership.ownershipByHost.get(String(agent.id))
+      if (owner?.kind === 'current' && owner.session.role === 'main') {
+        continuity.invalidate(owner.project.id, owner.session.id, 'Stop', true)
+      }
+    }),
+  ]
+  const dispose = (): void => {
+    for (const off of disposers.splice(0)) off()
+  }
 
-  return { continuityNative, continuity }
+  return { continuityNative, continuity, dispose }
 }
 
 export function createCommunicationStack(deps: {
@@ -727,6 +800,7 @@ export interface WiredRuntimeSubsystems {
   readonly sessionManager: MainSessionManager
   readonly continuityNative: MainContinuityNative
   readonly continuity: MainContinuityRuntime
+  readonly disposeContinuityListeners: () => void
   readonly communicationTranscript: CommunicationTranscript
   readonly communicationQuery: CommunicationQuery
   readonly communicationSavedRead: CommunicationSavedRead
@@ -888,7 +962,7 @@ export function wireRuntimeSubsystems(deps: {
   )
   const continuityHistory = new MainContinuityHistory({ store: deps.store, core, history: historyReader })
   const sessionManager = createSessionManager({ ctx: deps.ctx, core, continuityHistory, features, memory, composition: deps.composition })
-  const { continuityNative, continuity } = createContinuityRuntime({
+  const { continuityNative, continuity, dispose: disposeContinuityListeners } = createContinuityRuntime({
     ctx: deps.ctx,
     store: deps.store,
     admission,
@@ -909,7 +983,10 @@ export function wireRuntimeSubsystems(deps: {
   const communicationAccess = async (exec: ToolRunContext): Promise<CommunicationAccess> => {
     const agent = exec.agent
     if (agent === undefined) throw communicationError('COMMUNICATION_PROJECT_ACCESS_REQUIRED', 'A real Project session caller is required')
-    const retained = await deps.store.findSessionSourceByHostSessionId(String(agent.id))
+    const hostId = String(agent.id)
+    const projectId = membershipIndex.ownershipByHost.get(hostId)?.project.id
+      ?? membershipIndex.membershipsByHostSessionId.get(hostId)?.project.id
+    const retained = await deps.store.findSessionSourceByHostSessionId(hostId, projectId === undefined ? undefined : { projectId })
     if (retained === undefined || retained.projectDeletion || (retained.role !== 'main' && retained.role !== 'execution')) {
       throw communicationError('COMMUNICATION_PROJECT_ACCESS_REQUIRED', 'The caller has no retained work-session binding in an available Project')
     }
@@ -979,7 +1056,7 @@ export function wireRuntimeSubsystems(deps: {
   })
   return {
     membershipIndex, admission, core, lifecycle, library, memory, backgroundBots, memoryRuntime, scheduleRuntime,
-    features, historyReader, continuityHistory, sessionManager, continuityNative, continuity,
+    features, historyReader, continuityHistory, sessionManager, continuityNative, continuity, disposeContinuityListeners,
     communicationTranscript, communicationQuery, communicationSavedRead, communication, communicationAccess,
     scopeInstaller, deletion,
   }

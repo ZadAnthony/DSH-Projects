@@ -1,5 +1,7 @@
 /** Communication representation selection from one complete, frozen request candidate. */
+import { isDeepStrictEqual } from 'node:util'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { Session } from '@deepseek-ai/dsh-session'
 import type { PreparedRequestContext, RequestContentProjection, RequestDispatchCandidate, RequestHistoryProjection } from '../stock/request/harness.ts'
 import { readRequestSourcedHistory, measureProjectRequestCandidate } from '../stock/request/harness.ts'
 import { projectDeliveryAdoptions, readProjectDispatch, type ProjectRequestPayloadStore, type ConversationDispatchEvent } from '../stock/request/records.ts'
@@ -19,15 +21,26 @@ export interface CommunicationRequestAccess {
  * @param projectId Bound Project identity.
  * @returns Pure historical content restoration; fresh communication remains unchanged.
  */
+function selectedDeliveryIds(agent: Agent): Set<string> {
+  const ids = new Set<string>()
+  for (const message of agent.session.deriveMessages()) {
+    if (message.id !== undefined && message.role === 'user' && message.source?.kind === 'project-delivery') ids.add(String(message.id))
+  }
+  for (const item of readRequestSourcedHistory(agent.session)) {
+    const { message } = item
+    if (message.id !== undefined && message.role === 'user' && message.source?.kind === 'project-delivery') ids.add(String(message.id))
+  }
+  return ids
+}
+
 export async function prepareCommunicationHistoryProjection(agent: Agent, projectId: string, signal?: AbortSignal): Promise<RequestHistoryProjection> {
-  const messages = [...agent.session.deriveMessages(), ...readRequestSourcedHistory(agent.session).map(item => item.message)]
-  const ids = new Set(messages.flatMap(message => message.id !== undefined && message.role === 'user' && message.source?.kind === 'project-delivery' ? [String(message.id)] : []))
-  return communicationHistoryProjection(projectId, await adoptedContent(agent, ids, signal))
+  return communicationHistoryProjection(projectId, await adoptedContent(agent, selectedDeliveryIds(agent), signal))
 }
 
 function communicationHistoryProjection(projectId: string, adopted: ReadonlyMap<MessageId, readonly ContentBlock[]>): RequestHistoryProjection {
   return {
     projectCurrentness(history) {
+      if (adopted.size === 0) return { overrides: [] }
       return { overrides: history.flatMap(({ message }) => {
         if (message.id === undefined) return []
         const content = adopted.get(message.id)
@@ -39,40 +52,62 @@ function communicationHistoryProjection(projectId: string, adopted: ReadonlyMap<
   }
 }
 
-/** Content retained only by this exact Harness preparation; final fitting still rereads its evidence. */
+/** Content retained only by this exact Harness preparation; fresh deliveries still revalidate saved copies before dispatch. */
 export interface PreparedCommunicationRequest {
   readonly historyProjection: RequestHistoryProjection
   readonly minimum: NonNullable<PreparedRequestContext['projectCandidate']>
   readonly fit: NonNullable<PreparedRequestContext['projectCandidate']>
 }
 
-/** Share the already restored first-adoption content with minimum metering, without retaining a read lease. */
+/** Share verified immutable historical adoption content with both minimum metering and fit; fresh deliveries still validate saved copies on fit. */
 export async function prepareCommunicationRequest(agent: Agent, projectId: string, access: CommunicationRequestAccess, signal?: AbortSignal): Promise<PreparedCommunicationRequest> {
-  const messages = [...agent.session.deriveMessages(), ...readRequestSourcedHistory(agent.session).map(item => item.message)]
-  const selected = new Set(messages.flatMap(message => message.id !== undefined && message.role === 'user' && message.source?.kind === 'project-delivery' ? [String(message.id)] : []))
-  const adopted = await adoptedContent(agent, selected, signal)
+  const adopted = await adoptedContent(agent, selectedDeliveryIds(agent), signal)
   return {
     historyProjection: communicationHistoryProjection(projectId, adopted),
     minimum: communicationRequestProjection(agent, projectId, access, { representation: 'minimum' }, adopted),
-    // This is the last producer read before dispatch. Do not replace it with the earlier body:
-    // the payload or saved recipient may have become unreadable after history preparation.
-    fit: prepareCommunicationRequestProjection(agent, projectId, access),
+    fit: communicationRequestProjection(agent, projectId, access, {}, adopted),
   }
+}
+
+/** Per-Session cache of immutable, already-verified historical first-adoption content keyed by (dispatchSeq, dispatchId, inputIndex, messageId). */
+const adoptedContentCache = new WeakMap<Session, Map<string, readonly ContentBlock[]>>()
+
+function adoptedCacheKey(event: ConversationDispatchEvent, index: number, id: string): string {
+  return `${event.seq}:${event.data.dispatchId}:${index}:${id}`
 }
 
 async function adoptedContent(agent: Agent, selected: ReadonlySet<string>, signal?: AbortSignal): Promise<Map<MessageId, readonly ContentBlock[]>> {
   const adopted = new Map<MessageId, readonly ContentBlock[]>()
+  if (selected.size === 0) return adopted
   const first = projectDeliveryAdoptions(agent.session, selected)
-  // Only requests containing selected, still-relevant communications are read; each is released before the next.
-  const groups = new Map<ConversationDispatchEvent, { id: string; index: number }[]>()
-  for (const [id, item] of first) { const rows = groups.get(item.event) ?? []; rows.push({ id, index: item.index }); groups.set(item.event, rows) }
+  if (first.size === 0) return adopted
+  let sessionCache = adoptedContentCache.get(agent.session)
+  if (sessionCache === undefined) {
+    sessionCache = new Map()
+    adoptedContentCache.set(agent.session, sessionCache)
+  }
+  // Only requests containing uncached selected, still-relevant communications are read; each is released before the next.
+  const groups = new Map<ConversationDispatchEvent, { id: string; index: number; cacheKey: string }[]>()
+  for (const [id, item] of first) {
+    const cacheKey = adoptedCacheKey(item.event, item.index, id)
+    const cached = sessionCache.get(cacheKey)
+    if (cached !== undefined) {
+      adopted.set(id as MessageId, cached)
+      continue
+    }
+    const rows = groups.get(item.event) ?? []
+    rows.push({ id, index: item.index, cacheKey })
+    groups.set(item.event, rows)
+  }
   for (const [event, rows] of groups) {
     signal?.throwIfAborted()
     const payload = await readProjectDispatch(agent.session, event, agent.ctx.sessionPersistence as unknown as ProjectRequestPayloadStore, signal)
     for (const row of rows) {
       const message = payload.request.messages[row.index]
       if (message?.role !== 'user' || message.id === undefined || String(message.id) !== row.id || message.source?.kind !== 'project-delivery') throw new Error('PROJECT_COMMUNICATION_ADOPTION_SELECTOR_INVALID')
-      adopted.set(message.id, message.content)
+      const frozen = jsonFrozen(message.content)
+      sessionCache.set(row.cacheKey, frozen)
+      adopted.set(message.id, frozen)
     }
   }
   return adopted
@@ -92,21 +127,38 @@ export function prepareCommunicationRequestProjection(agent: Agent, projectId: s
 function communicationRequestProjection(agent: Agent, projectId: string, access: CommunicationRequestAccess, options: { readonly representation?: 'minimum' }, prepared: ReadonlyMap<MessageId, readonly ContentBlock[]> = new Map()): NonNullable<PreparedRequestContext['projectCandidate']> {
   return async input => {
     input.signal.throwIfAborted()
-    const selected = new Set(input.candidate.messages.flatMap(({ message }) => message.role === 'user' && message.id !== undefined && message.source?.kind === 'project-delivery' && !prepared.has(message.id) ? [String(message.id)] : []))
-    const adopted = new Map([...prepared, ...await adoptedContent(agent, selected, input.signal)])
-    const communications = input.candidate.messages.flatMap(({ message }) => {
-      if (message.role !== 'user' || message.source?.kind !== 'project-delivery' || !('communicationFormat' in message.source)) return []
+    const selected = new Set<string>()
+    for (const { message } of input.candidate.messages) {
+      if (message.role === 'user' && message.id !== undefined && message.source?.kind === 'project-delivery' && !prepared.has(message.id)) {
+        selected.add(String(message.id))
+      }
+    }
+    const adopted = selected.size === 0 ? prepared : new Map([...prepared, ...await adoptedContent(agent, selected, input.signal)])
+    const communications: { id: MessageId; snapshot: CommunicationSnapshotV1; record: CommunicationRecordLocator; currentContent: readonly ContentBlock[] }[] = []
+    for (const { message } of input.candidate.messages) {
+      if (message.role !== 'user' || message.source?.kind !== 'project-delivery' || !('communicationFormat' in message.source)) continue
       if (message.id === undefined) throw communicationError('COMMUNICATION_INPUT_INVALID', 'Received communication has no stable native message identity')
       if (message.source.communicationFormat !== 'projects-communication/v1') throw communicationError('COMMUNICATION_FORMAT_UNSUPPORTED', 'Unsupported received communication format')
       const snapshot = validateSnapshot(message.source.snapshot)
       if (snapshot.projectId !== projectId || !adopted.has(message.id) && snapshot.recipient.hostSessionId !== String(agent.id) || snapshot.deliveryId !== message.source.deliveryId) throw communicationError('COMMUNICATION_INPUT_INVALID', 'Received communication identity does not match this session')
       const record: CommunicationRecordLocator = { kind: 'recipient-message', holder: { hostSessionId: String(agent.id), sessionCreatedAt: agent.session.header.createdAt }, messageId: String(message.id) }
-      return [{ id: message.id, snapshot, record }]
-    })
+      communications.push({ id: message.id, snapshot, record, currentContent: message.content })
+    }
     if (communications.length === 0) return []
-    const overrides = communications.map(item => ({ messageId: item.id, content: adopted.get(item.id) ?? renderCommunicationContent(item.snapshot, { record: item.record, nativeMessageId: String(item.id), context: 'entry' }) }))
     const fresh = communications.filter(item => !adopted.has(item.id))
-    if (fresh.length === 0) return jsonFrozen(overrides)
+    if (fresh.length === 0) {
+      // Adopted deliveries already projected during planRequestDispatch #1 are no-ops;
+      // returning [] avoids redundant candidate metering and skips re-planning.
+      const effective: RequestContentProjection[] = []
+      for (const item of communications) {
+        const content = adopted.get(item.id)!
+        if (item.currentContent !== content && !isDeepStrictEqual(item.currentContent, content)) {
+          effective.push({ messageId: item.id, content })
+        }
+      }
+      return effective.length === 0 ? [] : jsonFrozen(effective)
+    }
+    const overrides = communications.map(item => ({ messageId: item.id, content: adopted.get(item.id) ?? renderCommunicationContent(item.snapshot, { record: item.record, nativeMessageId: String(item.id), context: 'entry' }) }))
     // Default context entries must already resolve to this independently saved
     // recipient copy, even when the preferred representation fits immediately.
     const checked = new Set<MessageId>()

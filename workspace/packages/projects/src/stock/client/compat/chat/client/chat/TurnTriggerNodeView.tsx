@@ -6,7 +6,7 @@ import {
   IconGoalOutlineRegular, IconGlobeOutlineRegular, IconPaperPlaneOutlineRegular, IconQueueOutlineRegular,
   IconWarningOutlineRegular,
   type IconProps,
-} from '@deepseek-ai/dsh-client-ui-primitives'
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { ChatNodeViewProps, ChatViewSlotProps } from '../contract/slots.ts'
 import { STATUS_NS } from '../locale.ts'
 import { formatMessageClock } from './message-chrome.ts'

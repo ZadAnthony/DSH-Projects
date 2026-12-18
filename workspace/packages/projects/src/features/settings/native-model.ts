@@ -4,6 +4,9 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { SessionSeq, snapshotSessionEvent } from '@deepseek-ai/dsh-session'
 import type { ProjectSessionPersistence } from '../../stock/persistence/index.ts'
 
+const INITIAL_SELECTION_TYPES: ReadonlySet<string> = new Set(['model/selection', 'request/header'])
+const INIT_MODEL_CONCURRENCY = 8
+
 /**
  * 在冷启动对外就绪前固定旧空 Projects 工作会话接手时的原生默认。
  * 调用者只传入来源可用的 main/execution；不枚举普通会话，不重放项目执行默认。
@@ -16,13 +19,19 @@ export async function initializeExistingProjectModelSelections(
 ): Promise<ReadonlyMap<SessionId, Error>> {
   const initialSelection = { ...selection }
   const failures = new Map<SessionId, Error>()
-  for (const sessionId of sessionIds) {
-    try {
-      await initializeSource(ctx, sessionId, initialSelection)
-    } catch (error) {
-      failures.set(sessionId, error instanceof Error ? error : new Error(String(error), { cause: error }))
+  if (sessionIds.length === 0) return failures
+  let nextIndex = 0
+  const workerCount = Math.min(INIT_MODEL_CONCURRENCY, sessionIds.length)
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < sessionIds.length) {
+      const sessionId = sessionIds[nextIndex++]!
+      try {
+        await initializeSource(ctx, sessionId, initialSelection)
+      } catch (error) {
+        failures.set(sessionId, error instanceof Error ? error : new Error(String(error), { cause: error }))
+      }
     }
-  }
+  }))
   return failures
 }
 
@@ -39,8 +48,13 @@ async function initializeSource(
   }
   // 已明确选择或已有请求的日志不取得写能力；真正写入前由原 single-writer 再核当前事件。
   if (ctx.sessionPersistence.name === 'projects-session-persistence') {
-    const directory = await (ctx.sessionPersistence as ProjectSessionPersistence).recordDirectory(sessionId)
-    if (directory.records.some(record => record.type === 'model/selection' || record.type === 'request/header')) return
+    const persistence = ctx.sessionPersistence as ProjectSessionPersistence
+    if (typeof persistence.hasInitialEventType === 'function') {
+      if (await persistence.hasInitialEventType(sessionId, INITIAL_SELECTION_TYPES)) return
+    } else {
+      const directory = await persistence.recordDirectory(sessionId)
+      if (directory.records.some(record => INITIAL_SELECTION_TYPES.has(record.type))) return
+    }
   } else {
     await using reader = await ctx.sessionPersistence.open(sessionId, 'read')
     if (hasModelSelection((await reader.read()).events)) return

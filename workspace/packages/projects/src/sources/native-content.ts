@@ -60,7 +60,7 @@ export class NativeContentReader {
       const common = { block: descriptor.block, descriptor_range: { unit: 'unicode-code-points' as const, start: descriptor.start, end: descriptor.end, total } }
       try {
         if (this.verifyAttachment === undefined) throw new Error('Attachment access is unavailable for this reader')
-        const access = await this.verifyAttachment(descriptor.block, signal)
+        const access = await this.verifyAttachment(descriptor.block, signal, input.hostSessionId)
         signal?.throwIfAborted()
         if (canonicalJson(access.block) !== canonicalJson(descriptor.block) || !access.readonlyPath.trim()) throw new Error('Verified attachment access does not match this exact descriptor')
         attachments.push({ ...common, status: 'available', readonlyPath: access.readonlyPath })

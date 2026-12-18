@@ -63,6 +63,28 @@ export class ProjectSubagentCapture {
   dispose(): void { this.ended = true }
 }
 
+type SessionGuardedKey = {
+  [K in keyof FullProjectClientRemotePort]:
+    Parameters<FullProjectClientRemotePort[K]> extends [infer Req, ...unknown[]]
+      ? Req extends { readonly sessionId: SessionId } ? K : never
+      : never
+}[keyof FullProjectClientRemotePort]
+
+function guardSessionMethods<const Keys extends readonly SessionGuardedKey[]>(
+  port: FullProjectClientRemotePort,
+  keys: Keys,
+  guard: (id: SessionId) => void,
+): Pick<FullProjectClientRemotePort, Keys[number]> {
+  const entries = keys.map(key => [
+    key,
+    (request: { readonly sessionId: SessionId }, ...rest: unknown[]) => {
+      guard(request.sessionId)
+      return Reflect.apply(port[key] as (request: { readonly sessionId: SessionId }, ...rest: unknown[]) => unknown, port, [request, ...rest])
+    },
+  ] as const)
+  return Object.fromEntries(entries) as Pick<FullProjectClientRemotePort, Keys[number]>
+}
+
 /** Named façade methods stay on the real port; only this child's routing and admission are wrapped. */
 export function projectSubagentRemote(port: FullProjectClientRemotePort, capture: ProjectSubagentCapture): FullProjectClientRemotePort {
   const follow: FullProjectClientRemotePort['uiFollow'] = (request, signal) => {
@@ -81,6 +103,7 @@ export function projectSubagentRemote(port: FullProjectClientRemotePort, capture
         } finally { stream.dispose() }
       } }
   }
+  const childRead = (id: SessionId): void => { capture.assertChild(id) }
   const childWrite = (id: SessionId): void => { capture.assertChild(id); capture.assertWritable() }
   return {
     list: () => port.list(), get: request => port.get(request),
@@ -98,41 +121,29 @@ export function projectSubagentRemote(port: FullProjectClientRemotePort, capture
         } }
     },
     uiModelCatalog: () => port.uiModelCatalog(),
-    uiProjections: (request, signal) => { capture.assertChild(request.sessionId); return port.uiProjections(request, signal) },
     uiSearch: (request, signal) => port.uiSearch(request, signal),
-    uiCommandCatalog: (request, signal) => { capture.assertChild(request.sessionId); return port.uiCommandCatalog(request, signal) },
-    uiFileCandidates: (request, signal) => { capture.assertChild(request.sessionId); return port.uiFileCandidates(request, signal) },
-    uiSessionCandidates: (request, signal) => { capture.assertChild(request.sessionId); return port.uiSessionCandidates(request, signal) },
-    uiSubagentAddress: (request, signal) => { capture.assertChild(request.sessionId); return port.uiSubagentAddress(request, signal) },
-    uiSubagentCatalog: (request, signal) => { capture.assertChild(request.sessionId); return port.uiSubagentCatalog(request, signal) },
     uiPermissionCatalog: () => port.uiPermissionCatalog(), uiAgentPresetList: () => port.uiAgentPresetList(),
     uiSkills: (request, signal) => port.uiSkills(request, signal),
     uiJobList: (request, signal) => port.uiJobList(request, signal), uiJobFollow: (request, signal) => port.uiJobFollow(request, signal),
-    uiInteractions: (request, signal) => { childWrite(request.sessionId); return port.uiInteractions(request, signal) },
     uiFollow: follow, uiFollowReadonly: follow,
-    uiPage: ((request, signal) => { capture.assertAddress(request.address); return port.uiPage(request, signal) }) as FullProjectClientRemotePort['uiPage'],
-    uiAttachment: (request => { capture.assertChild(request.sessionId); return port.uiAttachment(request) }) as FullProjectClientRemotePort['uiAttachment'],
-    uiPrompt: ((request, signal) => { childWrite(request.sessionId); return port.uiPrompt(request, signal) }) as FullProjectClientRemotePort['uiPrompt'],
-    uiCancel: (request => { childWrite(request.sessionId); return port.uiCancel(request) }) as FullProjectClientRemotePort['uiCancel'],
-    uiUpdateQueue: (request => { childWrite(request.sessionId); return port.uiUpdateQueue(request) }) as FullProjectClientRemotePort['uiUpdateQueue'],
-    uiSelectModel: (request => { childWrite(request.sessionId); return port.uiSelectModel(request) }) as FullProjectClientRemotePort['uiSelectModel'],
-    uiRename: (request => { childWrite(request.sessionId); return port.uiRename(request) }) as FullProjectClientRemotePort['uiRename'],
-    uiExecuteCommand: ((request, signal) => { childWrite(request.sessionId); return port.uiExecuteCommand(request, signal) }) as FullProjectClientRemotePort['uiExecuteCommand'],
-    uiAnswerQuestion: (request => { childWrite(request.sessionId); return port.uiAnswerQuestion(request) }) as FullProjectClientRemotePort['uiAnswerQuestion'],
-    uiAttachQuestionWait: ((request, signal) => { childWrite(request.sessionId); return port.uiAttachQuestionWait(request, signal) }) as FullProjectClientRemotePort['uiAttachQuestionWait'],
-    uiSetPlan: (request => { childWrite(request.sessionId); return port.uiSetPlan(request) }) as FullProjectClientRemotePort['uiSetPlan'],
+    uiPage: (request, signal) => { capture.assertAddress(request.address); return port.uiPage(request, signal) },
+    ...guardSessionMethods(port, [
+      'uiProjections', 'uiCommandCatalog', 'uiFileCandidates', 'uiSessionCandidates',
+      'uiSubagentAddress', 'uiSubagentCatalog', 'uiAttachment',
+    ], childRead),
     // Upload's shim has already read the body; checking here closes its await-to-dispatch gap.
-    uiUpload: ((request, signal) => { childWrite(request.sessionId); return port.uiUpload(request, signal) }) as FullProjectClientRemotePort['uiUpload'],
-    uiRespondInteraction: (request => { childWrite(request.sessionId); return port.uiRespondInteraction(request) }) as FullProjectClientRemotePort['uiRespondInteraction'],
-    uiAgentPresetSelect: (request => { childWrite(request.sessionId); return port.uiAgentPresetSelect(request) }) as FullProjectClientRemotePort['uiAgentPresetSelect'],
-    uiJobKill: (request => { childWrite(request.sessionId); return port.uiJobKill(request) }) as FullProjectClientRemotePort['uiJobKill'],
-    uiSubagentPrompt: ((request, signal) => {
+    ...guardSessionMethods(port, [
+      'uiInteractions', 'uiPrompt', 'uiCancel', 'uiUpdateQueue', 'uiSelectModel', 'uiRename',
+      'uiExecuteCommand', 'uiAnswerQuestion', 'uiAttachQuestionWait', 'uiSetPlan', 'uiUpload',
+      'uiRespondInteraction', 'uiAgentPresetSelect', 'uiJobKill',
+    ], childWrite),
+    uiSubagentPrompt: (request, signal) => {
       if (!sameSubagentAddress({ ...request, mode: request.mode }, capture.address)) throw new Error('PROJECT_SUBAGENT_ADDRESS_CHANGED')
       capture.assertWritable(); return port.uiSubagentPrompt(request, signal)
-    }) as FullProjectClientRemotePort['uiSubagentPrompt'],
-    uiSubagentInterrupt: (request => {
+    },
+    uiSubagentInterrupt: request => {
       if (!sameSubagentAddress(request, capture.address)) throw new Error('PROJECT_SUBAGENT_ADDRESS_CHANGED')
       capture.assertWritable(); return port.uiSubagentInterrupt(request)
-    }) as FullProjectClientRemotePort['uiSubagentInterrupt'],
+    },
   }
 }

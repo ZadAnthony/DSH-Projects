@@ -1,7 +1,20 @@
-import { lstat, readFile, realpath, rmdir } from 'node:fs/promises'
+import { lstat, realpath, rmdir } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
-import { DurableMutationError, ensureDirectoryDurable, removeFileDurable, syncDirectory, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../shared/metadata-files.ts'
+import { DurableMutationError, StatCachedJsonStore, ensureDirectoryDurable, removeFileDurable, syncDirectory, withRootWriteLock, writeFileDurable, type RootWriteScope } from '../../shared/metadata-files.ts'
 import type { ExecutionDefaults, ModelSelection, ProjectInstructions, SessionInstructions, SessionInstructionsInitialization, SettingsWriteResult } from './types.ts'
+
+function deepFreezeRecord<T>(value: T): T {
+  if (value !== null && typeof value === 'object' && !Object.isFrozen(value)) {
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreezeRecord(child)
+    Object.freeze(value)
+  }
+  return value
+}
+
+const settingsCache = new StatCachedJsonStore<Record<string, unknown>>({
+  rejectSymlink: true,
+  onNonRegular: () => new Error('设置文件必须是项目内的普通文件。'),
+})
 
 /** 只标识初始化的来源读取失败；归属、取消与保存失败不归入此类。 */
 export class SessionInstructionsReadError extends Error {
@@ -78,7 +91,10 @@ export class ProjectSettingsStore {
       || current.instructions !== initial.instructions || current.updatedAt !== initial.updatedAt)) return false
     const parts = ['sessions', initial.sessionId, 'settings']
     const directory = await this.directory(parts, false)
-    if (directory !== undefined && current.revision !== 0) await removeFileDurable(join(directory, 'instructions.json'))
+    if (directory !== undefined && current.revision !== 0) {
+      const targetPath = join(directory, 'instructions.json')
+      try { await removeFileDurable(targetPath) } finally { settingsCache.invalidate(targetPath) }
+    }
     for (let length = parts.length; length > 0; length -= 1) {
       const path = await this.directory(parts.slice(0, length), false)
       if (path === undefined) continue
@@ -148,7 +164,7 @@ export class ProjectSettingsStore {
     try {
       await regular(path)
       await scope.assertCurrent()
-      return await removeFileDurable(path)
+      try { return await removeFileDurable(path) } finally { settingsCache.invalidate(path) }
     } catch (error) { if (missing(error)) return 'already-absent'; throw error }
   }
 
@@ -221,12 +237,10 @@ export class ProjectSettingsStore {
     const directory = await this.directory(parts, false)
     if (directory === undefined) return undefined
     const path = join(directory, file)
-    try {
-      await regular(path)
-      const value: unknown = JSON.parse(await readFile(path, 'utf8'))
+    return settingsCache.read(path, value => {
       if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('设置文件格式不合法。')
-      return value as Record<string, unknown>
-    } catch (error) { if (missing(error)) return undefined; throw error }
+      return deepFreezeRecord(value as Record<string, unknown>)
+    })
   }
 
   private async write(scope: RootWriteScope, parts: string[], file: string, value: object, signal?: AbortSignal): Promise<void> {
@@ -236,7 +250,15 @@ export class ProjectSettingsStore {
     try { await regular(path) } catch (error) { if (!missing(error)) throw error }
     signal?.throwIfAborted()
     await scope.assertCurrent()
-    await writeFileDurable(path, JSON.stringify({ version: 1, ...value }, null, 2) + '\n', { beforePublish: () => signal?.throwIfAborted() })
+    const payload = { version: 1, ...value }
+    let written = false
+    try {
+      await writeFileDurable(path, JSON.stringify(payload, null, 2) + '\n', { beforePublish: () => signal?.throwIfAborted() })
+      written = true
+    } finally {
+      if (!written) settingsCache.invalidate(path)
+    }
+    await settingsCache.prime(path, deepFreezeRecord(structuredClone(payload) as Record<string, unknown>))
   }
 }
 

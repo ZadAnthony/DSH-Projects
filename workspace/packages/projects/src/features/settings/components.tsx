@@ -34,7 +34,7 @@ function ExecutionDefaultsForm({ projectId, actions, registerUnsavedGuard, trans
   const [notice, setNotice] = useState('')
   const [saving, setSaving] = useState(false)
   const savingNow = useRef(false)
-  const pendingSelection = useRef<{ selection: ModelSelection | null }>()
+  const pendingSelection = useRef<{ selection: ModelSelection | null } | undefined>(undefined)
   const [readPending, setReadPending] = useState(true)
   const [readError, setReadError] = useState<string>()
   const readSequence = useRef(0)
@@ -199,7 +199,7 @@ function InstructionsForm({ projectId, sessionId, sessionTitle, actions, registe
   const [notice, setNoticeText] = useState('')
   const setNotice = setNoticeText
   const textarea = useRef<HTMLTextAreaElement>(null)
-  const pendingFocus = useRef<() => boolean>()
+  const pendingFocus = useRef<(() => boolean) | undefined>(undefined)
   const focusCaptures = useRef(new Set<() => boolean>())
   useEffect(() => () => { for (const finish of focusCaptures.current) finish(); focusCaptures.current.clear() }, [])
   const savingNow = useRef(false)

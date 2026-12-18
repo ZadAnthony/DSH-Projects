@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { basename, extname, isAbsolute, relative, resolve, sep } from 'node:path'
+import { realpath } from 'node:fs/promises'
+import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path'
 
 import type {
   LibraryAddRequest, LibraryCorePort, LibraryEntry, LibraryEntryRequest, LibraryFailureReason,
@@ -99,6 +100,7 @@ export class LibraryService {
     let location: LibraryFileLocation
     let target: LibraryTarget
     let name: string
+    let containmentRoot: string | undefined
     if (request.location.kind === 'reference') {
       const entryId = request.location.entryId
       const entry = (await this.options.store.list(scope.projectId)).find(candidate => candidate.id === entryId)
@@ -113,12 +115,14 @@ export class LibraryService {
         if (entry.target.kind !== 'directory') throw new Error('Only a directory reference has child locations')
         target = { kind: 'file', path: resolve(entry.target.path, relativePath) }
         name = basename(relativePath)
+        containmentRoot = entry.target.path
       }
     } else if (request.location.kind === 'project-file') {
       const relativePath = projectRelativePath(request.location.relativePath)
       location = { kind: 'project-file', relativePath }
       target = { kind: relativePath === '' ? 'directory' : 'file', path: resolve(scope.projectFilesRoot, relativePath) }
       name = basename(target.path)
+      containmentRoot = scope.projectFilesRoot
     } else {
       throw new Error('Unsupported Library file location')
     }
@@ -133,6 +137,10 @@ export class LibraryService {
       return { ...identity, target: { kind: 'directory', path: listing.absolutePath }, status: 'directory', entries: listing.entries, truncated: listing.truncated, readAt: this.#now() }
     }
     try {
+      if (containmentRoot !== undefined) {
+        await assertProjectFileContainment(containmentRoot, filePath)
+        signal?.throwIfAborted()
+      }
       if (target.kind === 'directory') return await readDirectory()
       let current: Awaited<ReturnType<LibraryNativeFiles['readBytes']>>
       try {
@@ -226,6 +234,35 @@ function ownership(target: LibraryTarget, scope: LibraryScope): LibraryEntry['ow
 function inside(root: string, path: string): boolean {
   const child = relative(resolve(root), path)
   return child === '' || (!isAbsolute(child) && child !== '..' && !child.startsWith(`..${sep}`))
+}
+
+async function assertProjectFileContainment(projectFilesRoot: string, targetPath: string): Promise<void> {
+  let canonicalRoot: string
+  try {
+    canonicalRoot = await realpath(projectFilesRoot)
+  } catch (error) {
+    if (errorCode(error) === 'ENOENT') return
+    throw error
+  }
+  const normalizedRoot = resolve(projectFilesRoot)
+  let probe = resolve(targetPath)
+  while (true) {
+    try {
+      const canonicalProbe = await realpath(probe)
+      if (!inside(canonicalRoot, canonicalProbe)) {
+        const outside = new Error('Project file path resolves outside the project files directory') as Error & { code: string }
+        outside.code = 'workspace-file/outside-workspace'
+        throw outside
+      }
+      return
+    } catch (error) {
+      if (errorCode(error) !== 'ENOENT') throw error
+      if (probe === normalizedRoot) return
+      const parent = dirname(probe)
+      if (parent === probe) return
+      probe = parent
+    }
+  }
 }
 
 function text(value: string, label: string): string {

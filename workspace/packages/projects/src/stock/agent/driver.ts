@@ -1,4 +1,3 @@
-import {preparedProjectImagePricing,preparedProjectConfigurationGeneration} from '../model/capture.ts'
 /*!
 MIT License
 
@@ -47,7 +46,7 @@ import type {
   RequestErrorAction,
 } from '@deepseek-ai/dsh-agent'
 import { AgentModel, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmCallConfig, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmCallConfig, MessageId, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import {
   LlmError,
   boundContextSummary,
@@ -61,14 +60,22 @@ import {
 import { assertNever, deepFreeze } from '@deepseek-ai/dsh-util-values'
 import type { Scope } from '@deepseek-ai/dsh-scope'
 import { createScope } from '@deepseek-ai/dsh-scope'
-import type { EpochHeader, RequestContext, Session, SessionId, SessionSeq, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
-import { canonicalHeader, headerEquals, SessionLogOffset, ToolCallRecovery } from '@deepseek-ai/dsh-session'
+import type { EpochHeader, RequestContext, Session, SessionId, TurnEndReason, UserMessage } from '@deepseek-ai/dsh-session'
+import { deriveEventMessage, SessionLogOffset, SessionSeq, ToolCallRecovery } from '@deepseek-ai/dsh-session'
+import { canonicalHeader, headerEquals } from '@deepseek-ai/dsh-session-store'
 import type { PromptAssembly } from '@deepseek-ai/dsh-system-prompt'
-import type { ResolvedToolSet } from '@deepseek-ai/dsh-tools'
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type { Context } from '@deepseek-ai/cordis'
 import { ReactLoopInbox } from './inbox.ts'
 import { AssistantStreamAttempt } from './assistant-stream.ts'
+import {
+  ProjectLoopGuard,
+  resolveProjectLoopGuardOptions,
+  type ProjectLoopGuardOptions,
+  type ResolvedProjectLoopGuardOptions,
+  type StepToolBatchObservation,
+} from './loop-guard.ts'
 import { SystemPromptProjection } from '../request/runtime-context.ts'
 import { commitProjectDispatch, bindCapturedProjectRequest, prepareProjectRequest, bindProjectRequestHooks, type ProjectDriverPersistence, type ProjectRequestHooks } from '../request/dispatch.ts'
 import { planAndCommitProjectRequest, renderProjectSystemPrompt } from '../request/pipeline.ts'
@@ -79,6 +86,7 @@ import { withProjectCallIdentity } from '../model/capture.ts'
 import { projectRecordingPolicy } from '../recording/index.ts'
 import { projectStreamRecording } from '../recording/index.ts'
 import { executeToolCalls } from '../tools/index.ts'
+import { emitProjectObservability, hasProjectObservabilitySink, withProjectLoopGuardActive } from '../observability.ts'
 import { withProjectAgentParent } from './ownership.ts'
 import { assertPrivateUiInputPublication } from '../ui-host/attachments.ts'
 
@@ -94,8 +102,32 @@ type Phase =
 
 type StepEndReason = Extract<TurnEndReason, { kind: 'completed' | 'max-tokens' }>
 
+interface StepExecutionOutcome {
+  readonly end: StepEndReason | null
+  readonly toolBatch?: StepToolBatchObservation
+  readonly repeatReminderIds?: readonly MessageId[]
+}
+
 /** Hard safety cap on consecutive request retries within a single step. */
 export const MAX_STEP_RETRIES = 12
+
+/** Default upper bound on steps per turn before ending with `MAX_STEPS_EXCEEDED`. */
+export const DEFAULT_MAX_STEPS_PER_TURN = 80
+
+export interface ProjectAgentLoopOptions {
+  /** Maximum steps allowed in a single turn (default {@link DEFAULT_MAX_STEPS_PER_TURN}). */
+  readonly maxStepsPerTurn?: number
+  /** Multi-step doom-loop detector and circuit-breaker thresholds. */
+  readonly loopGuard?: ProjectLoopGuardOptions
+}
+
+export function validateMaxStepsPerTurn(value: number | undefined): number {
+  const resolved = value ?? DEFAULT_MAX_STEPS_PER_TURN
+  if (!Number.isSafeInteger(resolved) || resolved < 1) {
+    throw new Error('invalid Project maxStepsPerTurn')
+  }
+  return resolved
+}
 
 type PreparedStep =
   | { kind: 'reject' }
@@ -104,7 +136,7 @@ type PreparedStep =
     messages: UserMessage[]
     startsRequestSeries?: true
     selection: Readonly<ModelSelection>
-    toolSet: ResolvedToolSet
+    toolStep: ToolStep
   }
 
 /** Remove adapter-derived values before plugins propose the next request config. */
@@ -186,6 +218,8 @@ export class ProjectAgent implements Agent {
   private wakeInvalidationRevision = 0
   private lastOwner?: { readonly projectId: string; readonly logicalSessionId: string }
   private lastRole?: 'work' | 'memory' | 'manager'
+  private readonly maxStepsPerTurn: number
+  private readonly loopGuardOptions: ResolvedProjectLoopGuardOptions
   private drivingPolicy: () => boolean = () => true
   setDrivingPolicy(policy: () => boolean): () => void {
     const previous = this.drivingPolicy; this.drivingPolicy = policy
@@ -201,8 +235,11 @@ export class ProjectAgent implements Agent {
     private readonly persistence: ProjectDriverPersistence,
     projections: { readonly modelSelection: () => ModelSelectionProjectionState; readonly inbox: () => InboxState },
     private readonly requestHooks?: ProjectRequestHooks,
-    private readonly maxParallelToolCalls = 4,
+    private readonly maxParallelToolCalls = 10,
+    loopOptions?: ProjectAgentLoopOptions,
   ) {
+    this.maxStepsPerTurn = validateMaxStepsPerTurn(loopOptions?.maxStepsPerTurn)
+    this.loopGuardOptions = resolveProjectLoopGuardOptions(loopOptions?.loopGuard)
     bindProjectRequestHooks(this, requestHooks)
     this.requestSurfaceGeneration = session.surface.contentGeneration
     this.dispatch = agentEvents(loopCtx, this)
@@ -412,19 +449,17 @@ export class ProjectAgent implements Agent {
     for (const message of claimed) emitProjectInboxClaimed({agent:this,message,turn:position.turn})
     const selection = this.model.current()
     if (selection === undefined) throw new Error(`agent "${this.id}" has no provider/model: record a complete model selection before preparing a step`)
-    const toolSet = await this.loopCtx.tools.resolve({ agent: this, modelSelection: selection, signal })
-    try {
-      const decision = await this.dispatch.waterfall(
-        'agent/pre-step', { messages: claimed, ...position, signal, modelSelection: selection },
-        (): Promise<PreStepDecision> => Promise.resolve<PreStepDecision>({
-          kind: 'enter',
-          messages: claimed,
-        }),
-      )
-      signal.throwIfAborted()
-      if (decision.kind === 'reject') { toolSet.dispose(); return decision }
-      return { ...decision, selection, toolSet }
-    } catch (error) { toolSet.dispose(); throw error }
+    const toolStep = ToolStep.capture(this.loopCtx.tools, this)
+    const decision = await this.dispatch.waterfall(
+      'agent/pre-step', { messages: claimed, ...position, signal, modelSelection: selection },
+      (): Promise<PreStepDecision> => Promise.resolve<PreStepDecision>({
+        kind: 'enter',
+        messages: claimed,
+      }),
+    )
+    signal.throwIfAborted()
+    if (decision.kind === 'reject') return decision
+    return { ...decision, selection, toolStep }
   }
 
   /** Preserve the original queue boundary without waking the stopped driver. */
@@ -448,11 +483,26 @@ export class ProjectAgent implements Agent {
     }
   }
 
-  /** Whether the assembled tool schemas differ from the logged request header's. */
-  private toolsChanged(tools: PromptAssembly['tools']): boolean {
+  /** Whether assembled tool schema changes break the provider's warm KV-cache prefix. */
+  private toolsBreakPrefix(
+    tools: PromptAssembly['tools'],
+    toolUpdate: PreparedLlmCall['toolUpdate'],
+  ): boolean {
     const baseline = this.session.requestHeader()
     if (baseline === undefined) return false
-    return !headerEquals(baseline, canonicalHeader({ ...baseline, tools: [...tools] }))
+    if (headerEquals(baseline, canonicalHeader({ ...baseline, tools: [...tools] }))) return false
+    if (toolUpdate === undefined) return true
+    if (toolUpdate === 'in-history') return false
+    // addition-only preserves prefix only when every previously declared tool
+    // stays present with its exact canonical definition.
+    const currentByName = new Map(tools.map(tool => [tool.name, tool]))
+    for (const previous of baseline.tools ?? []) {
+      const current = currentByName.get(previous.name)
+      if (current === undefined || nativeSourceDigest(previous) !== nativeSourceDigest(current)) {
+        return true
+      }
+    }
+    return false
   }
 
   /** Open one turn before claiming its first proposed step. */
@@ -475,6 +525,19 @@ export class ProjectAgent implements Agent {
     phase.turn = turn
     let turnEnds: TurnEndReason | null = null
     let target: InboxTarget = 'next-turn'
+    const loopGuard = new ProjectLoopGuard(this.loopGuardOptions)
+    let pendingLoopWarning: UserMessage | undefined
+    let observedReplaceGeneration = this.session.surface.replaceGeneration
+    const resetLoopGuardIfCompacted = (): void => {
+      if (this.session.surface.replaceGeneration === observedReplaceGeneration) return
+      observedReplaceGeneration = this.session.surface.replaceGeneration
+      loopGuard.reset()
+      pendingLoopWarning = undefined
+    }
+    const clearRepeatReminders = (ids: readonly MessageId[] | undefined): void => {
+      if (ids === undefined) return
+      for (const id of ids) this.inbox.remove(id)
+    }
     try {
       while (true) {
         signal.throwIfAborted()
@@ -484,68 +547,117 @@ export class ProjectAgent implements Agent {
           turnEnds = { kind: 'blocked' }
           return false
         }
-        try {
-          if (turnEnds && decision.messages.length === 0) break
-          // A removed waking message or an enter decision rewritten to empty
-          // still owns the initial turn boundary, but it spends no model call.
-          if (phase.step === 0 && decision.messages.length === 0) {
-            turnEnds = { kind: 'completed' }
-            return false
-          }
-          signal.throwIfAborted()
-          this.session.append('step/start', { turn, step })
-          phase.step = step
-          const toolRecovery = new ToolCallRecovery()
-          const stopRecovery = this.ctx.on('session/event', (session, event) => {
-            if (session === this.session) toolRecovery.observe(event)
-          })
-          try {
-            // max-tokens is sticky: once any step hits the ceiling, later steps
-            // that complete normally must not downgrade the turn outcome.
-            const stepEnd = await this.step(decision, turnStartSeq)
-            // max-tokens stays sticky: a later completed step must not
-            // downgrade the turn outcome.
-            if (turnEnds === null || turnEnds.kind !== 'max-tokens') turnEnds = stepEnd
-          } catch (error: unknown) {
-            try {
-              for (const event of toolRecovery.results()) {
-                this.session.append('tool/result', event.data, {
-                  surfaceOp: 'append',
-                  ...event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs },
-                })
-              }
-            } catch (recoveryError: unknown) {
-              throw new AggregateError([error, recoveryError], 'Step failed and its pending tool results could not be recorded', { cause: error })
-            }
-            throw error
-          } finally {
-            stopRecovery()
-            this.session.append('step/end', { turn, step })
-          }
-        } finally { decision.toolSet.dispose() }
+        let stepOutcome: StepExecutionOutcome | undefined
+        if (turnEnds && decision.messages.length === 0) break
+        // A removed waking message or an enter decision rewritten to empty
+        // still owns the initial turn boundary, but it spends no model call.
+        if (phase.step === 0 && decision.messages.length === 0) {
+          turnEnds = { kind: 'completed' }
+          return false
+        }
+        // Live human steering or mid-turn compaction changes context; reset per-turn loop counters and drop stale warnings.
+        resetLoopGuardIfCompacted()
+        if (phase.step > 0 && decision.messages.some(message => message.source.kind === 'user')) {
+          loopGuard.reset()
+          pendingLoopWarning = undefined
+        }
+        const stepWarning = pendingLoopWarning
+        pendingLoopWarning = undefined
         signal.throwIfAborted()
+        this.session.append('step/start', { turn, step })
+        phase.step = step
+        const toolRecovery = new ToolCallRecovery()
+        const stopRecovery = this.ctx.on('session/event', (session, event) => {
+          if (session === this.session) toolRecovery.observe(event)
+        })
+        try {
+          // max-tokens is sticky: once any step hits the ceiling, later steps
+          // that complete normally must not downgrade the turn outcome.
+          stepOutcome = await this.step(decision, turnStartSeq, stepWarning)
+          // max-tokens stays sticky: a later completed step must not
+          // downgrade the turn outcome.
+          if (turnEnds === null || turnEnds.kind !== 'max-tokens') turnEnds = stepOutcome.end
+        } catch (error: unknown) {
+          try {
+            for (const event of toolRecovery.results()) {
+              this.session.append('tool/result', event.data, {
+                surfaceOp: 'append',
+                ...event.sourceEventSeqs === undefined ? {} : { sourceEventSeqs: event.sourceEventSeqs },
+              })
+            }
+          } catch (recoveryError: unknown) {
+            throw new AggregateError([error, recoveryError], 'Step failed and its pending tool results could not be recorded', { cause: error })
+          }
+          throw error
+        } finally {
+          stopRecovery()
+          this.session.append('step/end', { turn, step })
+        }
+        signal.throwIfAborted()
+        resetLoopGuardIfCompacted()
+        if (turnEnds === null && stepOutcome?.toolBatch !== undefined) {
+          const guardDecision = loopGuard.observe(stepOutcome.toolBatch)
+          if (guardDecision.kind === 'break' || guardDecision.kind === 'warn') {
+            if (hasProjectObservabilitySink(this.ctx)) {
+              const owner = this.lastOwner ?? latestProjectDispatch(this.session)?.data.payload.owner
+              const toolNames = [...new Set(stepOutcome.toolBatch.toolCalls.map(call => call.name))]
+              emitProjectObservability(this.ctx, {
+                kind: 'loop.guard',
+                timestampMs: Date.now(),
+                ...(owner === undefined ? {} : { projectId: owner.projectId, logicalSessionId: owner.logicalSessionId }),
+                carrierId: String(this.session.id),
+                ...(this.lastRole === undefined ? {} : { role: this.lastRole }),
+                turn,
+                step,
+                action: guardDecision.kind,
+                pattern: guardDecision.pattern,
+                count: guardDecision.count,
+                ...(toolNames.length === 0 ? {} : { toolNames }),
+              })
+            }
+          }
+          if (guardDecision.kind === 'break') {
+            clearRepeatReminders(stepOutcome.repeatReminderIds)
+            throw LlmError.fromFailure({
+              code: 'LOOP_CIRCUIT_BREAKER',
+              message: guardDecision.message,
+            })
+          }
+          if (guardDecision.kind === 'warn') {
+            pendingLoopWarning = guardDecision.message
+          }
+        }
         if (turnEnds && this.inbox.nextStep.length === 0) {
           await this.dispatch.serial('agent/turn-stopping', { turn, signal })
           signal.throwIfAborted()
         }
         if (turnEnds && this.inbox.nextStep.length === 0) break
+        if (phase.step >= this.maxStepsPerTurn) {
+          clearRepeatReminders(stepOutcome?.repeatReminderIds)
+          throw LlmError.fromFailure({
+            code: 'MAX_STEPS_EXCEEDED',
+            message: `Turn ${turn} stopped after reaching the maximum step limit (${this.maxStepsPerTurn} steps).`,
+          })
+        }
         target = 'next-step'
       }
     } catch (error: unknown) {
       // A cause is present exactly while the signal is aborted.
       const cause = abortedCancelCause(signal)
-      if (cause !== undefined) {
-        turnEnds = { kind: 'aborted', reason: cause }
-        this.restoreClaimedInputs()
-        throw error
-      }
       // Every failure is structured: an `LlmError` keeps its facts, anything
       // else flattens to `errorChain` text under the `UNKNOWN` code.
-      turnEnds = {
-        kind: 'error',
-        error: error instanceof LlmError
-          ? error.failure
-          : { message: errorChain(error), code: 'UNKNOWN' },
+      turnEnds = cause === undefined
+        ? {
+          kind: 'error',
+          error: error instanceof LlmError
+            ? error.failure
+            : { message: errorChain(error), code: 'UNKNOWN' },
+        }
+        : { kind: 'aborted', reason: cause }
+      if (cause !== undefined) {
+        // Before `turn/end` settles the claim, return unadmitted inputs unless the queue was cleared.
+        this.restoreClaimedInputs()
+        throw error
       }
       this.throwError(error)
     } finally {
@@ -579,7 +691,11 @@ export class ProjectAgent implements Agent {
     return true
   }
 
-  private async step(decision: Extract<PreparedStep, { kind: 'enter' }>, turnStartSeq: SessionSeq): Promise<StepEndReason | null> {
+  private async step(
+    decision: Extract<PreparedStep, { kind: 'enter' }>,
+    turnStartSeq: SessionSeq,
+    loopWarning?: UserMessage,
+  ): Promise<StepExecutionOutcome> {
     /* v8 ignore next -- private callers establish the running phase before executing a step */
     if (this.phase.kind !== 'running') throw new Error(`agent "${this.id}": step outside running phase`)
     const { turn, step, abort: { signal } } = this.phase
@@ -589,22 +705,33 @@ export class ProjectAgent implements Agent {
     let retryCount = 0
     while (true) {
       this.persistence.assertHealthy()
+      const prepareStartedAtMs = hasProjectObservabilitySink(this.ctx) ? Date.now() : undefined
       const attempt = ++this.requestAttempt
       const lease = await this.requestHooks?.beforePrepare?.({agent:this,turn,step,attempt,signal})
+      let stepError: unknown
+      let hasStepError = false
       try {
       const { config, preparedCall } = await this.prepareRequest(turn, step, decision.selection, signal)
       const prepared = await prepareProjectRequest(this.requestHooks, { agent: this, turn, step, attempt, signal, purpose:'conversation',config,context:preparedCall?.context })
       this.lastRole = prepared.role
-      const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: decision.selection, toolSet: decision.toolSet })
+      const assembly = await this.loopCtx.systemPrompt.assemble({ ...assembleContextFor(this, signal), modelSelection: decision.selection, toolStep: decision.toolStep })
       signal.throwIfAborted()
       const admissionStartSeq = this.session.seq
       const renderedPrompt = renderProjectSystemPrompt(assembly, prepared.currentRequirements)
       const startsRequestSeries = firstAttempt && decision.startsRequestSeries === true
+      const surfaceChangedBeforeSystem = this.requestSurfaceGeneration !== this.session.surface.contentGeneration
+      const inHistorySystem = preparedCall?.systemPromptUpdate === 'in-history'
+      const hadSystemHeadBefore = this.session.surface.nodes.some(seq => {
+        const event = this.session.eventAt(seq)
+        return event?.type === 'system/message' && deriveEventMessage(event) !== null
+      })
+      const toolsBreakPrefix = this.toolsBreakPrefix(assembly.tools, preparedCall?.toolUpdate)
+      const systemStartsSeries = startsRequestSeries
+        || surfaceChangedBeforeSystem
+        || toolsBreakPrefix
       const commits = this.systemPrompt.project(renderedPrompt, {
-        inHistory: preparedCall?.systemPromptUpdate === 'in-history',
-        startsSeries: startsRequestSeries
-          || this.requestSurfaceGeneration !== this.session.surface.contentGeneration
-          || (preparedCall?.toolUpdate === undefined && this.toolsChanged(assembly.tools)),
+        inHistory: inHistorySystem,
+        startsSeries: systemStartsSeries,
       })
       for (const { message, intent } of commits) {
         this.session.append('system/message', { turn, step, message }, intent)
@@ -618,30 +745,54 @@ export class ProjectAgent implements Agent {
           this.session.append('user/message', message, { surfaceOp: 'append' })
           this.admitClaimedInput(message)
         }
+        if (loopWarning !== undefined) {
+          signal.throwIfAborted()
+          this.session.append('user/message', loopWarning, { surfaceOp: 'append' })
+        }
       }
       firstAttempt = false
       const previousDispatch = latestProjectDispatch(this.session)
       const priorPromptDigest = previousDispatch === undefined ? undefined : dispatchFacts(previousDispatch).systemContentDigest
-      const frontChanged = (priorPromptDigest!==undefined&&priorPromptDigest!==nativeSourceDigest(createSystemMessage(renderedPrompt).content)) || this.toolsChanged(assembly.tools)
-      const envelope = this.commitRequestEnvelope(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
+      const promptChanged = priorPromptDigest !== undefined
+        && priorPromptDigest !== nativeSourceDigest(createSystemMessage(renderedPrompt).content)
       const selected = prepared.historySeqs === undefined ? prepared.role === 'work' ? undefined : this.session.surface.nodes.filter(seq=>seq>=turnStartSeq) : prepared.historySeqs
+      const systemReplaced = commits.some(commit => commit.intent.surfaceOp !== 'append')
+      const systemHeadPreservedInHistory = inHistorySystem
+        && !systemStartsSeries
+        && !systemReplaced
+        && hadSystemHeadBefore
+        && renderedPrompt.length > 0
+        && (selected === undefined || selected.some(seq => {
+          if (seq >= admissionStartSeq) return false
+          const event = this.session.eventAt(seq)
+          return event?.type === 'system/message' && deriveEventMessage(event) !== null
+        }))
+      const frontChanged = (promptChanged && !systemHeadPreservedInHistory) || systemReplaced || toolsBreakPrefix
+      const startsSeries = startsRequestSeries || surfaceChangedBeforeSystem || systemReplaced
+      const envelope = this.commitRequestEnvelope(config, preparedCall, assembly.tools, { turn, step }, startsRequestSeries, signal)
+      // Re-read newly appended surface nodes AFTER commitRequestEnvelope so any
+      // developer/message tool-registry update committed there enters the plan.
+      const effectiveHistorySeqs = selected === undefined
+        ? undefined
+        : [...new Set([...selected, ...this.session.surface.nodes.filter(seq => seq >= admissionStartSeq)])]
       const { plan, context } = await planAndCommitProjectRequest({
         session: this.session,
         owner: { purpose: 'conversation', turn, step, attempt },
         header: this.session.requestHeader()!,
         ...(this.requestHeaderSeq === undefined ? {} : { headerSeq: this.requestHeaderSeq }),
-        ...(selected === undefined ? {} : { historySeqs: [...new Set([...selected, ...this.session.surface.nodes.filter(seq => seq >= admissionStartSeq)])] }),
+        ...(effectiveHistorySeqs === undefined ? {} : { historySeqs: effectiveHistorySeqs }),
         assembly,
         prepared,
         config,
         preparedCall,
         fallbackImagePricing: () => this.loopCtx.llm.imageRequestPricing(config.provider, config.model),
         signal,
+        ...(startsSeries ? { startsSeries: true } : {}),
         ...(frontChanged ? { allowNewOmissions: 'front-change' as const } : {}),
       })
       const candidate={...envelope,messages:plan.messages.map(item=>item.message),...plan.toolHistory===undefined?{}:{toolHistory:plan.toolHistory}}
       let captured: ProjectRequestPayload | undefined
-      const dispatch = commitProjectDispatch(this.session, candidate, { turn, step, attempt },context,lease?.preset,this.loopCtx.sessionPersistence as unknown as ProjectRequestPayloadStore, value => { captured = value }, { ctx: this.ctx, frontChanged, startsSeries: startsRequestSeries, role: prepared.role })
+      const dispatch = commitProjectDispatch(this.session, candidate, { turn, step, attempt },context,lease?.preset,this.loopCtx.sessionPersistence as unknown as ProjectRequestPayloadStore, value => { captured = value }, { ctx: this.ctx, frontChanged, startsSeries, role: prepared.role, ...(prepareStartedAtMs === undefined ? {} : { prepareMs: Math.max(0, Date.now() - prepareStartedAtMs) }) })
       this.lastOwner = { projectId: dispatch.data.payload.owner.projectId, logicalSessionId: dispatch.data.payload.owner.logicalSessionId }
       await this.persistence.flush()
       if (captured === undefined) throw new Error('PROJECT_REQUEST_CAPTURE_UNAVAILABLE')
@@ -762,15 +913,20 @@ export class ProjectAgent implements Agent {
             stream: live.stream,
           }, { surfaceOp: 'append' }).seq,
         )
-        if (finish.kind === 'max-tokens') return { kind: 'max-tokens' }
+        if (finish.kind === 'max-tokens') return { end: { kind: 'max-tokens' } }
 
         const toolCalls = message.content.filter(block => block.type === 'tool-call')
-        if (toolCalls.length === 0) return { kind: 'completed' }
-        const { concluded } = await executeToolCalls(
+        if (toolCalls.length === 0) return { end: { kind: 'completed' } }
+        const toolBatchStartSeq = this.session.seq
+        const repeatReminderIds: MessageId[] = []
+        const runToolCalls = () => executeToolCalls(
           this.loopCtx, turn, step, toolCalls, signal,
-          context => this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context]),
+          context => {
+            if (String(context.source.kind) === 'repeat-tool-reminder') repeatReminderIds.push(context.id)
+            this.inbox.splice('next-step', this.inbox.nextStep.length, 0, [context])
+          },
           this.maxParallelToolCalls, this.persistence,
-          decision.toolSet,
+          decision.toolStep,
           {
             projectId: dispatch.data.payload.owner.projectId,
             logicalSessionId: dispatch.data.payload.owner.logicalSessionId,
@@ -778,12 +934,52 @@ export class ProjectAgent implements Agent {
             requestId: dispatch.data.dispatchId,
           },
         )
-        return concluded ? { kind: 'completed' } : null
+        const { concluded } = loopWarning !== undefined && hasProjectObservabilitySink(this.ctx)
+          ? await withProjectLoopGuardActive(this.session.id, runToolCalls)
+          : await runToolCalls()
+        if (concluded) return { end: { kind: 'completed' } }
+        let resultCount = 0
+        let errorCount = 0
+        for (let seq = Number(toolBatchStartSeq); seq < Number(this.session.seq); seq++) {
+          const event = this.session.eventAt(SessionSeq(seq))
+          if (event?.type === 'tool/result' && event.data.turn === turn && event.data.step === step) {
+            resultCount++
+            if (event.data.message.isError === true) errorCount++
+          }
+        }
+        return {
+          end: null,
+          toolBatch: { toolCalls, allErrored: resultCount > 0 && errorCount === resultCount },
+          ...(repeatReminderIds.length === 0 ? {} : { repeatReminderIds }),
+        }
       } catch (error: unknown) {
         if (!live.ended) live.abandon()
         throw error
       }
-      } finally { try { await this.persistence.flush() } finally { await lease?.[Symbol.asyncDispose]() } }
+      } catch (error: unknown) {
+        stepError = error
+        hasStepError = true
+        throw error
+      } finally {
+        const cleanupErrors: unknown[] = []
+        try { await this.persistence.flush() } catch (flushError: unknown) { cleanupErrors.push(flushError) }
+        try { await lease?.[Symbol.asyncDispose]() } catch (disposeError: unknown) { cleanupErrors.push(disposeError) }
+        if (cleanupErrors.length > 0) {
+          if (hasStepError) {
+            throw new AggregateError(
+              [stepError, ...cleanupErrors],
+              'Step failed and its persistence flush or lease cleanup also failed',
+              { cause: stepError },
+            )
+          }
+          if (cleanupErrors.length === 1) throw cleanupErrors[0]
+          throw new AggregateError(
+            cleanupErrors,
+            'Step persistence flush and lease cleanup failed',
+            { cause: cleanupErrors[0] },
+          )
+        }
+      }
     }
   }
 

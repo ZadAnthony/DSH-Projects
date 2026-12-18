@@ -203,6 +203,7 @@ export class OperationAdmission {
       commit: () => {
         instructions.commit()
         cut.committed = true
+        this.projectOperationKeys.delete(projectId)
       },
       release: () => {
         instructions.release()

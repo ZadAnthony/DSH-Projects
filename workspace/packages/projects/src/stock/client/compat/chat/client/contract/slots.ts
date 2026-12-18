@@ -1,5 +1,5 @@
 /** Chat-owned Slot declarations and composed component props. */
-import type { MessageId } from '@deepseek-ai/dsh-llm/brand'
+import type { MessageId } from '@deepseek-ai/dsh-llm/types'
 import type { SessionId, SessionSeq } from '@deepseek-ai/dsh-session/types'
 import type {
   CommandNode, CompactionSummaryNode, ConversationLocationDataStore, ConversationTurnDataMap,
@@ -9,9 +9,9 @@ import type {
 import type {
   HostObservable, InjectFace, KeyedSnapshotSelectorHook, PropsLocale, PropsRenderSlots, PropsRuntime, PropsRenderFactories,
   PropsStore, SlotHookFactory, SnapshotSelectorHook,
-} from '@deepseek-ai/dsh-client-ui-slots'
+} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ObservableSnapshot } from '@deepseek-ai/dsh-client-store'
-import type { MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { MarkdownFileMentions } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {} from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { createChatStore } from '../stores.ts'
 import type { ChatPresentationPolicy } from '../presentation-policy.ts'
@@ -150,6 +150,7 @@ export interface ChatNodeHookContext {
   readonly turnData: ConversationLocationDataStore<ConversationTurnDataMap> | undefined
   readonly disclosureReset: ObservableSnapshot<number>
   readonly useGroupAction: import('@deepseek-ai/dsh-client-ui-chat/client').UseGroupAction
+  readonly usePresentation: UsePresentation
 }
 
 /** Slot-level Hook factories for keyed Chat renderers. */
@@ -158,6 +159,7 @@ export interface ChatNodeInjected {
     turnData: SlotHookFactory<'conversation.chat.node', UseChatNodeTurnData>
     disclosure: SlotHookFactory<'conversation.chat.node', UseDisclosure>
     groupAction: SlotHookFactory<'conversation.chat.node', import('@deepseek-ai/dsh-client-ui-chat/client').UseGroupAction>
+    presentation: SlotHookFactory<'conversation.chat.node', UsePresentation>
   }
 }
 
@@ -170,6 +172,7 @@ export interface ChatNodeOwnerProps {
   openSkill: (name: string) => void
   openFile: (path: string, options?: OpenFileOptions) => void
   inspectCall: ((callId: ToolCallId) => void) | undefined
+  inspectRequest: ((turn: number, step: number) => void) | undefined
   forkAt: (seq: number) => void
   /**
    * Session-authorized image loader, down-threaded from the Chat view so a
@@ -246,8 +249,12 @@ export interface ChatViewInjected {
   readonly projectStatusText: PropsLocale<'projects-chat-status'>['t']
   readonly projectFileImageRevision: ObservableSnapshot<number>
   readonly projectResolveFileImage: (path: string) => string
-  readonly projectFileDrag: import('@deepseek-ai/dsh-client-ui-primitives').FileDragActions
+  readonly projectFileDrag: import('@deepseek-ai/dsh-client-ui-primitives/client').FileDragActions
   readonly projectFocus?: import('../../../../read/install-chat.tsx').ProjectChatFocusRegistration | undefined
+  readonly projectFlowOnly?: boolean | undefined
+  readonly projectBeforeLoadOlder?: (() => void) | undefined
+  readonly projectOnHasMoreChange?: ((hasMore: boolean) => void) | undefined
+  readonly projectOnContentCommit?: (() => void) | undefined
   hooks: {
     /** Live presentation policy derived from the accepted work-details mode. */
     presentation: ObservableSnapshot<ChatPresentationPolicy>
@@ -280,7 +287,7 @@ export interface ChatViewInjected {
 /** Full Chat view props. */
 export type ChatViewSlotProps =
   PropsRuntime<'conversation.view'>
-  & PropsRenderSlots<'conversation.chat.node' | 'conversation.chat.message.images'>
+  & PropsRenderSlots<'conversation.chat.node' | 'conversation.chat.message.images' | 'conversation.chat.aside'>
   & PropsStore<ChatStore>
   & InjectFace<ChatViewInjected>
   & PropsLocale<'chat'>

@@ -48,7 +48,220 @@ export const PROJECT_HISTORY_LIMIT_MAX = 100;
 export const PROJECT_HISTORY_CONTEXT_MAX = 10;
 export const PROJECT_HISTORY_EXCERPT_MAX = 256;
 /** Shared by the History and Memory-source tools that expose the same saved versions. */
-export const PROJECT_HISTORY_RECORD_VERSIONS = 'Search groups saved stages sharing hostSessionId and messageId into one message candidate, ordered by its last saved stage within the frozen query cut. The displayed text and source are the latest actual matching event, which may be an earlier version; messageGroup identifies that fact and provides versionsCursor. Continue search with versionsCursor to page all stages of that same message and frozen cut; matchesSearch marks each exact version satisfying the original filters. A search nextCursor continues its own messages or versions view. Entries without messageId stay separate; equal text and attemptId do not merge messages. Exact read/read_content continue to return original event versions. saved-prefix entries are cumulative output for attemptId, and settlement can repeat that output. relatedSources links adjacent saved versions or one exact tool occurrence; each link keeps its own event locator, time and content. Multiple stages do not prove multiple sends or user confirmations.';
+export const PROJECT_HISTORY_RECORD_VERSIONS = 'Search groups saved stages sharing hostSessionId and messageId into one message candidate; messageGroup identifies that fact and provides versionsCursor (matchesSearch marks filter-matching versions). Entries without messageId stay separate; equal text and attemptId do not merge messages. Exact read/read_content continue to return original event versions; saved-prefix entries are cumulative output for attemptId. relatedSources links adjacent saved versions or one exact tool occurrence; each link keeps its own event locator, time and content.';
+
+const CARRIER_TEXT_CACHE_MAX_CARRIERS = 64;
+const CARRIER_TEXT_CACHE_MAX_CHARS = 8 * 1024 * 1024;
+const CARRIER_TEXT_CACHE_MAX_ENTRY_CHARS = 256 * 1024;
+
+interface CachedVisibleItem {
+  readonly positionKey: string;
+  readonly hasMessageId: boolean;
+  readonly lowerText: string;
+}
+
+interface CachedSeqText {
+  readonly eventDigest: string;
+  readonly items: readonly CachedVisibleItem[];
+  readonly chars: number;
+}
+
+interface CarrierTextCacheEntry {
+  readonly key: string;
+  readonly projectId: string;
+  readonly sessionId: string;
+  readonly hostSessionId: string;
+  readonly sessionCreatedAt: number;
+  readonly formatVersion: number;
+  readonly journalIdentity: string;
+  committedEventCount: number;
+  prefixByteEnd: number;
+  lastEventDigest: string;
+  readonly bySeq: Map<number, CachedSeqText>;
+  chars: number;
+}
+
+/**
+ * Bounded, zero-disk, in-memory immutable committed-prefix text cache scoped per Context.
+ * Keyed on project/carrier/journal identity and validated against committed prefix bounds
+ * and per-event digests on every search; invalidated immediately on mismatch or deletion.
+ */
+class CarrierPrefixTextCache {
+  private readonly entries = new Map<string, CarrierTextCacheEntry>();
+  private totalChars = 0;
+
+  openCarrier(directory: Extract<RetainedNativeDirectory, { readable: true }>): CarrierTextCacheEntry {
+    const key = `${directory.projectId}\u0000${directory.hostSessionId}`;
+    const nextSeq = directory.cut.nextSeq;
+    const tail = nextSeq > 0 ? recordAtSeq(directory.directory.records, nextSeq - 1) : undefined;
+    const prefixByteEnd = tail?.byteEnd ?? 0;
+    const lastEventDigest = tail?.eventDigest ?? '';
+    const existing = this.entries.get(key);
+    if (existing !== undefined) {
+      const sameIdentity = existing.projectId === directory.projectId
+        && existing.sessionId === directory.sessionId
+        && existing.hostSessionId === directory.hostSessionId
+        && existing.sessionCreatedAt === directory.sessionCreatedAt
+        && existing.formatVersion === directory.formatVersion
+        && existing.journalIdentity === directory.cut.journalIdentity;
+      let prefixIntact = sameIdentity && nextSeq >= existing.committedEventCount;
+      if (prefixIntact && existing.committedEventCount > 0) {
+        const boundary = recordAtSeq(directory.directory.records, existing.committedEventCount - 1);
+        prefixIntact = boundary !== undefined
+          && boundary.byteEnd === existing.prefixByteEnd
+          && boundary.eventDigest === existing.lastEventDigest;
+      }
+      if (prefixIntact) {
+        this.entries.delete(key);
+        this.entries.set(key, existing);
+        if (nextSeq > existing.committedEventCount) {
+          existing.committedEventCount = nextSeq;
+          existing.prefixByteEnd = prefixByteEnd;
+          existing.lastEventDigest = lastEventDigest;
+        }
+        return existing;
+      }
+      this.evictKey(key);
+    }
+    return {
+      key,
+      projectId: directory.projectId,
+      sessionId: directory.sessionId,
+      hostSessionId: directory.hostSessionId,
+      sessionCreatedAt: directory.sessionCreatedAt,
+      formatVersion: directory.formatVersion,
+      journalIdentity: directory.cut.journalIdentity,
+      committedEventCount: nextSeq,
+      prefixByteEnd,
+      lastEventDigest,
+      bySeq: new Map(),
+      chars: 0,
+    };
+  }
+
+  commit(entry: CarrierTextCacheEntry, pending: ReadonlyMap<number, CachedSeqText>): void {
+    if (pending.size === 0) return;
+    const existing = this.entries.get(entry.key);
+    if (existing !== undefined && existing !== entry) {
+      this.evictKey(entry.key);
+    }
+    if (existing === entry) {
+      this.entries.delete(entry.key);
+    }
+    for (const [seq, value] of pending) {
+      if (value.chars > CARRIER_TEXT_CACHE_MAX_ENTRY_CHARS) continue;
+      const previous = entry.bySeq.get(seq);
+      if (previous !== undefined) {
+        entry.chars = Math.max(0, entry.chars - previous.chars);
+        if (existing === entry) this.totalChars = Math.max(0, this.totalChars - previous.chars);
+      }
+      entry.bySeq.set(seq, value);
+      entry.chars += value.chars;
+      if (existing === entry) this.totalChars += value.chars;
+    }
+    if (existing !== entry) {
+      this.totalChars += entry.chars;
+    }
+    this.entries.set(entry.key, entry);
+    while (this.entries.size > CARRIER_TEXT_CACHE_MAX_CARRIERS || this.totalChars > CARRIER_TEXT_CACHE_MAX_CHARS) {
+      const oldest = this.entries.keys().next().value;
+      if (oldest === undefined || oldest === entry.key) break;
+      this.evictKey(oldest);
+    }
+    if (this.totalChars > CARRIER_TEXT_CACHE_MAX_CHARS) {
+      this.evictKey(entry.key);
+    }
+  }
+
+  evictHost(projectId: string, hostSessionId: string): void {
+    this.evictKey(`${projectId}\u0000${hostSessionId}`);
+  }
+
+  private evictKey(key: string): void {
+    const existing = this.entries.get(key);
+    if (existing === undefined) return;
+    this.entries.delete(key);
+    this.totalChars = Math.max(0, this.totalChars - existing.chars);
+  }
+}
+
+const contextTextCaches = new WeakMap<Context, CarrierPrefixTextCache>();
+
+function carrierTextCacheFor(ctx: Context): CarrierPrefixTextCache {
+  let cache = contextTextCaches.get(ctx);
+  if (cache === undefined) {
+    cache = new CarrierPrefixTextCache();
+    contextTextCaches.set(ctx, cache);
+  }
+  return cache;
+}
+
+function recordAtSeq(records: readonly ProjectRecordLocator[], seq: number): ProjectRecordLocator | undefined {
+  const direct = records[seq];
+  if (direct?.seq === seq) return direct;
+  return records.find(record => record.seq === seq);
+}
+
+/** Parse whitespace-separated AND terms, keeping `"quoted phrase"` as a single literal substring. */
+export function parseKeywordTerms(keyword: string): readonly string[] {
+  if (keyword.length === 0) return [];
+  const terms: string[] = [];
+  let index = 0;
+  while (index < keyword.length) {
+    while (index < keyword.length && /\s/.test(keyword[index]!)) index++;
+    if (index >= keyword.length) break;
+    if (keyword[index] === '"') {
+      const close = keyword.indexOf('"', index + 1);
+      if (close > index) {
+        const phrase = keyword.slice(index + 1, close);
+        if (phrase.length > 0) terms.push(phrase.toLowerCase());
+        index = close + 1;
+        continue;
+      }
+    }
+    let end = index;
+    while (end < keyword.length && !/\s/.test(keyword[end]!)) end++;
+    terms.push(keyword.slice(index, end).toLowerCase());
+    index = end;
+  }
+  return terms.length > 0 ? terms : [keyword.toLowerCase()];
+}
+
+function matchesKeywordTerms(lowerText: string, terms: readonly string[]): boolean {
+  for (const term of terms) {
+    if (!lowerText.includes(term)) return false;
+  }
+  return true;
+}
+
+function matchesKeyword(text: string, keyword: string | undefined): boolean {
+  if (keyword === undefined || keyword.length === 0) return true;
+  return matchesKeywordTerms(text.toLowerCase(), parseKeywordTerms(keyword));
+}
+
+function findFirstKeywordMatch(text: string, keyword: string | undefined): { start: number; end: number; term: string } | undefined {
+  if (keyword === undefined) return undefined;
+  const terms = parseKeywordTerms(keyword);
+  if (terms.length === 0) return { start: 0, end: 0, term: '' };
+  const folded = text.toLowerCase();
+  let bestOffset = -1;
+  let bestTerm = '';
+  for (const term of terms) {
+    const offset = folded.indexOf(term);
+    if (offset < 0) return undefined;
+    if (bestOffset < 0 || offset < bestOffset) {
+      bestOffset = offset;
+      bestTerm = term;
+    }
+  }
+  if (bestOffset < 0) return undefined;
+  const range = originalMatchRange(text, bestOffset, bestOffset + bestTerm.length);
+  return { ...range, term: bestTerm };
+}
+
+function positionKey(position: HistoryPosition): string {
+  return `${position.time}\u0000${position.eventIndex}\u0000${position.kind}\u0000${position.id}`;
+}
 
 export type * from './project-history-types.ts'
 import type { ProjectHistoryStatus, ProjectHistorySpeaker, ProjectHistoryMembership, ProjectHistoryMembershipResolver, ProjectHistorySearchRequest, ProjectHistoryReadRequest, ProjectHistorySearchItem, ProjectHistoryUnavailableSource, ProjectHistorySearchResult, ProjectHistoryReadResult } from './project-history-types.ts'
@@ -428,24 +641,70 @@ export class ProjectHistoryReader {
     signal?: AbortSignal,
   ): Promise<SourceRead> {
     const sourceRead = emptySourceRead();
-    for (const membership of memberships) {
-      signal?.throwIfAborted();
+    if (memberships.length === 0) return this.revalidateRead(projectId, sourceRead, signal);
+    const textCache = carrierTextCacheFor(this.ctx);
+    let batchedByHost: Map<string, ProjectSessionSource> | undefined;
+    if (this.readSessionSources !== undefined) {
       try {
-        const source = await this.availableSource(projectId, membership, sourceRead);
-        if (source === undefined) continue;
-        const directory = await readRetainedProjectNativeDirectory(this.ctx, projectId, membership.hostSessionId, this.readSessionSource, { signal, assertAdmitting: this.assertSourceAdmitting });
-        if (!directory.readable) throw new Error(directory.reason);
-        sourceRead.cuts.push(await directorySourceCut(membership, source.revision, directory));
-        sourceRead.readableSources += 1;
-        await appendGroupedDirectoryItems(sourceRead.items, membership, directory, query, undefined, signal);
-      } catch (error: unknown) {
         signal?.throwIfAborted();
-        // The native read can observe a deletion which started after the first
-        // availability check. Recheck only its existing source identity, not its body.
-        try { await this.availableSource(projectId, membership, sourceRead); }
-        catch { signal?.throwIfAborted(); }
-        sourceRead.limitations.push(`session "${membership.title}" is unavailable`);
-        sourceRead.brokenHosts.add(membership.hostSessionId);
+        const sources = await this.readSessionSources(projectId);
+        signal?.throwIfAborted();
+        batchedByHost = new Map<string, ProjectSessionSource>();
+        for (const source of sources) {
+          if (!batchedByHost.has(source.hostSessionId)) batchedByHost.set(source.hostSessionId, source);
+        }
+      } catch {
+        signal?.throwIfAborted();
+        batchedByHost = undefined;
+      }
+    }
+    const CAPTURE_INITIAL_CONCURRENCY = 8;
+    const slotReads = memberships.map(() => emptySourceRead());
+    let cursor = 0;
+    const workerCount = Math.min(CAPTURE_INITIAL_CONCURRENCY, memberships.length);
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      for (;;) {
+        signal?.throwIfAborted();
+        const index = cursor++;
+        if (index >= memberships.length) return;
+        const membership = memberships[index]!;
+        const slot = slotReads[index]!;
+        try {
+          const source = batchedByHost !== undefined
+            ? this.availableSourceFromRead(projectId, membership, slot, batchedByHost.get(membership.hostSessionId))
+            : await this.availableSource(projectId, membership, slot);
+          if (source === undefined) continue;
+          const directory = await readRetainedProjectNativeDirectory(this.ctx, projectId, membership.hostSessionId, this.readSessionSource, { signal, assertAdmitting: this.assertSourceAdmitting });
+          if (!directory.readable) throw new Error(directory.reason);
+          slot.cuts.push(await directorySourceCut(membership, source.revision, directory));
+          slot.readableSources += 1;
+          const cacheEntry = query.keyword !== undefined && query.keyword !== '' && query.chatView !== 'chat/v1'
+            ? textCache.openCarrier(directory)
+            : undefined;
+          await appendGroupedDirectoryItems(slot.items, membership, directory, query, undefined, signal, undefined, cacheEntry === undefined ? undefined : { cache: textCache, entry: cacheEntry });
+        } catch (error: unknown) {
+          signal?.throwIfAborted();
+          textCache.evictHost(projectId, membership.hostSessionId);
+          // The native read can observe a deletion which started after the first
+          // availability check. Recheck only its existing source identity, not its body.
+          try { await this.availableSource(projectId, membership, slot); }
+          catch { signal?.throwIfAborted(); }
+          slot.limitations.push(`session "${membership.title}" is unavailable`);
+          slot.brokenHosts.add(membership.hostSessionId);
+        }
+      }
+    }));
+    signal?.throwIfAborted();
+    for (const slot of slotReads) {
+      sourceRead.items.push(...slot.items);
+      sourceRead.cuts.push(...slot.cuts);
+      sourceRead.limitations.push(...slot.limitations);
+      sourceRead.readableSources += slot.readableSources;
+      for (const host of slot.brokenHosts) sourceRead.brokenHosts.add(host);
+      for (const unavailable of slot.unavailableSources) {
+        if (!sourceRead.unavailableSources.some(item => item.hostSessionId === unavailable.hostSessionId)) {
+          sourceRead.unavailableSources.push(unavailable);
+        }
       }
     }
     return this.revalidateRead(projectId, sourceRead, signal);
@@ -460,11 +719,13 @@ export class ProjectHistoryReader {
   ): Promise<{ readonly sourceRead: SourceRead; readonly limitations: readonly string[]; readonly invalid?: string }> {
     const current = new Map(membership.map(item => [`${item.id}\u0000${item.hostSessionId}`, item]));
     const sourceRead = emptySourceRead();
+    const textCache = carrierTextCacheFor(this.ctx);
     for (const cut of cursor.cuts) {
       signal?.throwIfAborted();
       const member = current.get(`${cut.id}\u0000${cut.hostSessionId}`);
       if (await this.availableSource(projectId, cut, sourceRead, cut.sourceRevision) === undefined) continue;
       if (member === undefined) {
+        textCache.evictHost(projectId, cut.hostSessionId);
         sourceRead.limitations.push(`session "${cut.title}" is no longer in this project`);
         sourceRead.brokenHosts.add(cut.hostSessionId);
         continue;
@@ -473,19 +734,24 @@ export class ProjectHistoryReader {
         const directory = await readRetainedProjectNativeDirectory(this.ctx, projectId, cut.hostSessionId, this.readSessionSource, { signal, assertAdmitting: this.assertSourceAdmitting });
         if (!directory.readable) throw new Error(directory.reason);
         if (!await sameDirectorySource(cut, directory)) {
+          textCache.evictHost(projectId, cut.hostSessionId);
           sourceRead.limitations.push(`session "${cut.title}" changed since the first history page`); sourceRead.brokenHosts.add(cut.hostSessionId); continue;
         }
         sourceRead.cuts.push(cut); sourceRead.readableSources += 1;
+        const cacheEntry = cursor.version === 3 && query.keyword !== undefined && query.keyword !== '' && query.chatView !== 'chat/v1'
+          ? textCache.openCarrier(directory)
+          : undefined;
         // This is a query scope inside the newly authorized cut, never a newly issued persistence receipt.
         const scope = { ...directory, endSeq: cut.eventCount - 1,
           directory: { ...directory.directory, records: directory.directory.records.filter(record => record.seq < cut.eventCount) },
           cut: { ...directory.cut, nextSeq: cut.eventCount } };
         const anchor = cursor.version === 3
-          ? await appendGroupedDirectoryItems(sourceRead.items, member, scope, query, cursor.after, signal, cursor.message)
+          ? await appendGroupedDirectoryItems(sourceRead.items, member, scope, query, cursor.after, signal, cursor.message, cacheEntry === undefined ? undefined : { cache: textCache, entry: cacheEntry })
           : await appendDirectoryItems(sourceRead.items, member, scope, query, cursor.after, signal);
         if (anchor) sourceRead.anchors.add(cut.hostSessionId);
       } catch (error: unknown) {
         signal?.throwIfAborted();
+        textCache.evictHost(projectId, cut.hostSessionId);
         // A failed prefix has no successful cut for revalidateRead to inspect.
         // Retain the same source owner's newly unavailable identity and revision.
         try { await this.availableSource(projectId, cut, sourceRead, cut.sourceRevision); }
@@ -533,6 +799,7 @@ export class ProjectHistoryReader {
       this.assertSourceAdmitting(membership.hostSessionId);
       return source;
     }
+    carrierTextCacheFor(this.ctx).evictHost(projectId, membership.hostSessionId);
     read.limitations.push(reason);
     read.brokenHosts.add(membership.hostSessionId);
     return undefined;
@@ -710,7 +977,7 @@ function matchesQuery(item: NativeProjectSourceItem, query: FixedQuery): boolean
   if (query.speaker !== undefined && (query.chatView === 'chat/v1' && item.chat?.kind === 'communication' ? 'project-delivery' : item.speaker) !== query.speaker) return false;
   if (query.producer !== undefined && item.sourceKind !== query.producer) return false;
   if (query.recordKinds !== undefined && !query.recordKinds.includes(item.kind)) return false;
-  return query.keyword === undefined || (query.chatView === 'chat/v1' ? item.chat?.text ?? '' : item.text).toLowerCase().includes(query.keyword.toLowerCase());
+  return matchesKeyword(query.chatView === 'chat/v1' ? item.chat?.text ?? '' : item.text, query.keyword);
 }
 
 async function directorySourceCut(membership: ProjectHistoryMembership, sourceRevision: number,
@@ -882,7 +1149,8 @@ async function appendChatDirectoryItems(destination: OrderedHistoryItem[], membe
 /** Group boundaries come from metadata, so a continuation never has to re-read earlier message bodies. */
 async function appendGroupedDirectoryItems(destination: OrderedHistoryItem[], membership: ProjectHistoryMembership,
   directory: Extract<RetainedNativeDirectory, { readable: true }>, query: FixedQuery, after?: HistoryPosition, signal?: AbortSignal,
-  selectedMessage?: { readonly hostSessionId: string; readonly messageId: string }): Promise<boolean> {
+  selectedMessage?: { readonly hostSessionId: string; readonly messageId: string },
+  textCache?: { readonly cache: CarrierPrefixTextCache; readonly entry: CarrierTextCacheEntry }): Promise<boolean> {
   if (query.chatView === 'chat/v1') return appendChatDirectoryItems(destination, membership, directory, query, after, signal, selectedMessage);
   if (selectedMessage !== undefined && selectedMessage.hostSessionId !== membership.hostSessionId) return false;
   const retained: OrderedHistoryItem[] = [];
@@ -891,16 +1159,17 @@ async function appendGroupedDirectoryItems(destination: OrderedHistoryItem[], me
     const relations = prepareNativeProjectDirectoryRelations(preparation, signal);
     const metadata = relations.metadata;
     let anchorPresent = false;
+    const pendingCache = new Map<number, CachedSeqText>();
     if (selectedMessage !== undefined) {
       const entries = metadata.filter(entry => entry.item.messageId === selectedMessage.messageId)
         .map(entry => ({ entry, position: historyPosition(entry, membership.hostSessionId) }))
         .sort((left, right) => comparePosition(left.position, right.position));
       anchorPresent = after === undefined || entries.some(entry => comparePosition(entry.position, after) === 0);
       const selected = entries.filter(entry => after === undefined || comparePosition(entry.position, after) > 0).slice(0, query.limit + 1);
-      const keys = new Set(selected.map(entry => JSON.stringify(entry.position)));
+      const keys = new Set(selected.map(entry => positionKey(entry.position)));
       await visitNativeProjectVisibleDirectoryEvents(directory, new Set(selected.map(entry => entry.entry.item.seq)), entry => {
         const position = historyPosition(entry, membership.hostSessionId);
-        if (keys.has(JSON.stringify(position))) retained.push({ position,
+        if (keys.has(positionKey(position))) retained.push({ position,
           item: { ...searchExcerpt({ ...entry.item, session: membership }, query), matchesSearch: matchesQuery(entry.item, query) } });
       }, signal, preparation, relations);
     } else {
@@ -928,7 +1197,28 @@ async function appendGroupedDirectoryItems(destination: OrderedHistoryItem[], me
         if (retained.length > query.limit + 1) retained.pop();
       };
       const keyword = query.keyword !== undefined && query.keyword !== '';
+      const keywordTerms = keyword ? parseKeywordTerms(query.keyword!) : undefined;
       const nonTextQuery = { ...query, keyword: undefined };
+      const lookupCachedSeq = (seq: number): CachedSeqText | undefined => {
+        if (textCache === undefined) return undefined;
+        const locator = preparation.bySeq.get(seq);
+        if (locator === undefined) return undefined;
+        const cached = pendingCache.get(seq) ?? textCache.entry.bySeq.get(seq);
+        return cached !== undefined && cached.eventDigest === locator.eventDigest ? cached : undefined;
+      };
+      const stageDecoded = (uncachedSeqs: ReadonlySet<number>, captured: ReadonlyMap<number, CachedVisibleItem[]>) => {
+        if (textCache === undefined || uncachedSeqs.size === 0) return;
+        for (const seq of uncachedSeqs) {
+          const locator = preparation.bySeq.get(seq);
+          if (locator === undefined) continue;
+          const items = captured.get(seq) ?? [];
+          let chars = 0;
+          for (const item of items) chars += item.lowerText.length;
+          if (chars <= CARRIER_TEXT_CACHE_MAX_ENTRY_CHARS) {
+            pendingCache.set(seq, { eventDigest: locator.eventDigest, items, chars });
+          }
+        }
+      };
       const progressGroup = (group: Group): boolean => {
         const type = group.record === undefined ? group.entries[0]?.item.kind : projectRecordSemanticType(group.record.type);
         return type === 'assistant/progress' || type === 'projects/assistant-progress' || type === 'assistant/attempt';
@@ -947,13 +1237,38 @@ async function appendGroupedDirectoryItems(destination: OrderedHistoryItem[], me
         // Output progress has no messageId. Keep its original single incremental
         // fold for both browse and keyword queries, rather than replaying its
         // cumulative prefix for each standalone candidate.
-        const seqs = new Set(folded.flatMap(group => group.record === undefined ? group.entries.map(entry => entry.item.seq) : [group.record.seq]));
-        await visitNativeProjectVisibleDirectoryEvents(directory, seqs, entry => {
-          if (entry.item.messageId !== undefined || !matchesQuery(entry.item, query)) return;
-          const position = historyPosition(entry, membership.hostSessionId);
-          if (after !== undefined && comparePosition(position, after) <= 0) return;
-          keep({ position, item: searchExcerpt({ ...entry.item, session: membership }, query) });
-        }, signal, preparation, relations);
+        const allFoldedSeqs = new Set(folded.flatMap(group => group.record === undefined ? group.entries.map(entry => entry.item.seq) : [group.record.seq]));
+        let seqsToDecode = allFoldedSeqs;
+        const uncachedSeqs = new Set<number>();
+        if (keywordTerms !== undefined && textCache !== undefined) {
+          seqsToDecode = new Set<number>();
+          for (const seq of allFoldedSeqs) {
+            const cached = lookupCachedSeq(seq);
+            if (cached !== undefined) {
+              if (cached.items.some(item => !item.hasMessageId && matchesKeywordTerms(item.lowerText, keywordTerms))) {
+                seqsToDecode.add(seq);
+              }
+            } else {
+              seqsToDecode.add(seq);
+              uncachedSeqs.add(seq);
+            }
+          }
+        }
+        if (seqsToDecode.size > 0) {
+          const captured = new Map<number, CachedVisibleItem[]>();
+          await visitNativeProjectVisibleDirectoryEvents(directory, seqsToDecode, entry => {
+            const position = historyPosition(entry, membership.hostSessionId);
+            if (uncachedSeqs.has(entry.item.seq)) {
+              let bucket = captured.get(entry.item.seq);
+              if (bucket === undefined) { bucket = []; captured.set(entry.item.seq, bucket); }
+              bucket.push({ positionKey: positionKey(position), hasMessageId: entry.item.messageId !== undefined, lowerText: entry.item.text.toLowerCase() });
+            }
+            if (entry.item.messageId !== undefined || !matchesQuery(entry.item, query)) return;
+            if (after !== undefined && comparePosition(position, after) <= 0) return;
+            keep({ position, item: searchExcerpt({ ...entry.item, session: membership }, query) });
+          }, signal, preparation, relations);
+          stageDecoded(uncachedSeqs, captured);
+        }
       }
       for (const group of ordered) {
         signal?.throwIfAborted();
@@ -968,15 +1283,42 @@ async function appendGroupedDirectoryItems(destination: OrderedHistoryItem[], me
           .sort((left, right) => comparePosition(historyPosition(left, membership.hostSessionId), historyPosition(right, membership.hostSessionId)));
         if (group.record === undefined && matchingMetadata.length === 0 || group.record !== undefined && !locatorMatchesQuery(group.record, query)) continue;
         const selectedMetadata = query.keyword === undefined ? matchingMetadata.slice(0, 1) : matchingMetadata;
-        const selectedKeys = new Set(selectedMetadata.map(entry => JSON.stringify(historyPosition(entry, membership.hostSessionId))));
-        const seqs = new Set(group.record === undefined ? selectedMetadata.map(entry => entry.item.seq) : [group.record.seq]);
+        const selectedKeys = new Set(selectedMetadata.map(entry => positionKey(historyPosition(entry, membership.hostSessionId))));
+        const allSeqs = new Set(group.record === undefined ? selectedMetadata.map(entry => entry.item.seq) : [group.record.seq]);
+        let seqsToDecode = allSeqs;
+        const uncachedSeqs = new Set<number>();
+        if (keywordTerms !== undefined && textCache !== undefined) {
+          seqsToDecode = new Set<number>();
+          for (const seq of allSeqs) {
+            const cached = lookupCachedSeq(seq);
+            if (cached !== undefined) {
+              const maybeMatches = cached.items.some(item =>
+                (group.record !== undefined || selectedKeys.has(item.positionKey))
+                && matchesKeywordTerms(item.lowerText, keywordTerms),
+              );
+              if (maybeMatches) seqsToDecode.add(seq);
+            } else {
+              seqsToDecode.add(seq);
+              uncachedSeqs.add(seq);
+            }
+          }
+          if (seqsToDecode.size === 0) continue;
+        }
         let representative: OrderedHistoryItem | undefined;
-        await visitNativeProjectVisibleDirectoryEvents(directory, seqs, entry => {
+        const captured = new Map<number, CachedVisibleItem[]>();
+        await visitNativeProjectVisibleDirectoryEvents(directory, seqsToDecode, entry => {
           const position = historyPosition(entry, membership.hostSessionId);
-          if (group.record === undefined && !selectedKeys.has(JSON.stringify(position)) || !matchesQuery(entry.item, query)) return;
+          const posKey = positionKey(position);
+          if (uncachedSeqs.has(entry.item.seq)) {
+            let bucket = captured.get(entry.item.seq);
+            if (bucket === undefined) { bucket = []; captured.set(entry.item.seq, bucket); }
+            bucket.push({ positionKey: posKey, hasMessageId: entry.item.messageId !== undefined, lowerText: entry.item.text.toLowerCase() });
+          }
+          if (group.record === undefined && !selectedKeys.has(posKey) || !matchesQuery(entry.item, query)) return;
           if (representative === undefined || comparePosition(position, representative.position) < 0)
             representative = { position, item: searchExcerpt({ ...entry.item, session: membership }, query) };
         }, signal, preparation, relations);
+        stageDecoded(uncachedSeqs, captured);
         if (representative === undefined) continue;
         const latest = group.entries.find(entry => comparePosition(historyPosition(entry, membership.hostSessionId), group.position) === 0);
         const messageId = latest?.item.messageId;
@@ -994,6 +1336,9 @@ async function appendGroupedDirectoryItems(destination: OrderedHistoryItem[], me
     const decorate = relations.decorate();
     for (let index = 0; index < retained.length; index++) retained[index] = { ...retained[index]!, item: { ...retained[index]!.item, ...decorate(retained[index]!.item) } };
     await directory.revalidate();
+    if (textCache !== undefined && pendingCache.size > 0) {
+      textCache.cache.commit(textCache.entry, pendingCache);
+    }
     return anchorPresent;
   });
   signal?.throwIfAborted(); destination.push(...retained);
@@ -1128,22 +1473,21 @@ function unique(values: readonly string[]): string[] {
 function searchExcerpt(item: ProjectHistorySearchItem, query: FixedQuery): ProjectHistorySearchItem {
   if (query.chatView === 'chat/v1' && item.chat !== undefined) {
     const raw = searchExcerpt(item, { ...query, chatView: undefined, displaySummary: false, keyword: undefined });
-    const text = item.chat.text, keyword = query.keyword?.toLowerCase(), offset = keyword === undefined ? -1 : text.toLowerCase().indexOf(keyword);
-    const match = offset < 0 ? undefined : originalMatchRange(text, offset, offset + keyword!.length);
+    const text = item.chat.text, found = findFirstKeywordMatch(text, query.keyword);
+    const match = found === undefined ? undefined : { start: found.start, end: found.end };
     const total = codePointLength(text), start = Math.max(0, (match?.start ?? 0) - 64), end = Math.min(total, start + PROJECT_HISTORY_EXCERPT_MAX);
     const { visibleBlocks: _blocks, ...chat } = item.chat;
     let communication = chat.communication;
     if (communication !== undefined) { const { parts: _parts, ...routing } = communication; communication = routing; }
-    const summary = query.displaySummary ? historyDisplaySummary(text, match?.start ?? 0, PROJECT_HISTORY_EXCERPT_MAX, query.keyword, item.partial === true) : undefined;
+    const summary = query.displaySummary ? historyDisplaySummary(text, match?.start ?? 0, PROJECT_HISTORY_EXCERPT_MAX, found?.term ?? query.keyword, item.partial === true) : undefined;
     return { ...raw, chat: { ...chat, ...(communication === undefined ? {} : { communication }), text: sliceCodePoints(text, start, end), excerpt: { unit: 'unicode-code-points', start, end, total } },
       ...(summary === undefined ? {} : { displaySummary: summary }), ...(match === undefined ? {} : { match: { method: 'literal-case-insensitive', field: 'chat.text', ...match } }) };
   }
-  const keyword = query.keyword?.toLowerCase();
-  const offset = keyword === undefined ? -1 : item.text.toLowerCase().indexOf(keyword);
-  const match = offset < 0 ? undefined : originalMatchRange(item.text, offset, offset + keyword!.length);
+  const found = findFirstKeywordMatch(item.text, query.keyword);
+  const match = found === undefined ? undefined : { start: found.start, end: found.end };
   const total = codePointLength(item.text), start = Math.max(0, (match?.start ?? 0) - 64), end = Math.min(total, start + PROJECT_HISTORY_EXCERPT_MAX);
   const { visibleBlocks: _blocks, ...rest } = item;
-  const displaySummary = query.displaySummary === true ? historyDisplaySummary(item.text, match?.start ?? 0, PROJECT_HISTORY_EXCERPT_MAX, query.keyword, item.partial === true) : undefined;
+  const displaySummary = query.displaySummary === true ? historyDisplaySummary(item.text, match?.start ?? 0, PROJECT_HISTORY_EXCERPT_MAX, found?.term ?? query.keyword, item.partial === true) : undefined;
   return { ...rest, text: sliceCodePoints(item.text, start, end), excerpt: {unit:'unicode-code-points',start,end,total},
     ...(displaySummary === undefined ? {} : { displaySummary }),
     ...(match === undefined ? {} : {match:{method:'literal-case-insensitive',field:'text',...match}}) };
